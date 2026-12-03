@@ -230,6 +230,31 @@ export interface BchatRoomPendingSessionInfo {
     action_type: BchatPendingSessionActionType
 }
 
+export type BchatDeviceEvictionMode =
+    | 'PENDING_REMOVE_COMMIT'
+    | 'COMMIT_PENDING_ACKS'
+    | 'FALLBACK_SESSION_REQUIRED'
+    | 'REQUIRES_DEVICE_ONBOARDING'
+    | 'EVICTED_BY_REMOVE_COMMIT'
+    | 'SUPERSEDED_BY_NEW_SESSION'
+
+export interface BchatPendingEvictionItem {
+    eviction_uuid: string
+    target_device_uuid: string | null
+    target_user_id: number
+    resolution_mode: BchatDeviceEvictionMode | string
+    fallback_reason: string | null
+    removed_leaf_index: number | null
+    created_at: string | null
+}
+
+export interface BchatEvictionGate {
+    has_blocking_eviction: boolean
+    blocking_mode: BchatDeviceEvictionMode | string | null
+    fallback_required: boolean
+    requires_device_onboarding: boolean
+}
+
 export interface BchatRoomDetail {
     room_uuid: string
     status: BchatRoomStatus | string
@@ -245,6 +270,8 @@ export interface BchatRoomDetail {
     capabilities: BchatRoomCapabilities
     active_session?: BchatRoomActiveSessionInfo | null
     pending_session?: BchatRoomPendingSessionInfo | null
+    pending_evictions?: BchatPendingEvictionItem[]
+    eviction_gate?: BchatEvictionGate
     created_at?: string | null
     updated_at?: string | null
 }
@@ -469,12 +496,23 @@ export interface BchatDeviceRegisterWithReplacementRequest extends BchatDeviceRe
     expected_active_device_uuid?: string
 }
 
+export interface BchatDeviceEvictionSummary {
+    eviction_uuid: string
+    room_uuid: string
+    session_uuid: string
+    target_device_uuid: string
+    resolution_mode: BchatDeviceEvictionMode | string
+    fallback_reason: string | null
+    recorded_at?: string
+}
+
 export interface BchatDeviceRevokeResponseData {
     device_uuid: string
     device_name: string
     status: string
     revocation_reason: string
     revoked_at: string
+    evictions?: BchatDeviceEvictionSummary[]
 }
 
 // -----------------------------------------------------------------------------
@@ -556,29 +594,38 @@ export interface BchatPairingApprovalResultData {
 
 export interface BchatPublishCommitRequest {
     device_uuid: string
+    commit_type?: 'ADD' | 'REMOVE'
     from_epoch: number
     to_epoch: number
     commit_wire_base64: string
     added_device_uuid?: string
+    removed_device_uuid?: string
+    removed_leaf_index?: number
     key_package_hash?: string
     welcome_wire_base64?: string
     commit_uuid?: string
+    sender_ack_signature?: string
 }
 
 export interface BchatPublishCommitResponseData {
     commit_uuid: string
     room_uuid: string
+    commit_type?: 'ADD' | 'REMOVE'
     from_epoch: string
     to_epoch: string
     commit_hash: string
     status: 'PENDING_ACKS' | 'ACTIVE' | 'ABORTED' | 'SUPERSEDED'
     added_device_uuid?: string | null
+    removed_device_uuid?: string | null
+    removed_leaf_index?: number | null
     welcome_operation_uuid?: string | null
     created_at?: string | null
 }
 
 export interface BchatCommitItem {
     commit_uuid: string
+    session_uuid?: string | null
+    commit_type?: 'ADD' | 'REMOVE'
     from_epoch: string
     to_epoch: string
     commit_wire_base64: string
@@ -588,6 +635,8 @@ export interface BchatCommitItem {
     status: 'PENDING_ACKS' | 'ACTIVE' | 'ABORTED' | 'SUPERSEDED'
     sender_device_uuid?: string | null
     added_device_uuid?: string | null
+    removed_device_uuid?: string | null
+    removed_leaf_index?: number | null
     welcome_operation_uuid?: string | null
     created_at?: string | null
 }
@@ -596,6 +645,19 @@ export interface BchatCommitAckRequest {
     device_uuid: string
     acked_epoch: number
     signature: string
+    removed_device_uuid?: string | null
+    removal_verified?: boolean
+}
+
+export interface BchatMarkEvictionFallbackRequest {
+    device_uuid: string
+    reason?: string
+}
+
+export interface BchatMarkEvictionFallbackResponseData {
+    eviction_uuid: string
+    resolution_mode: BchatDeviceEvictionMode | string
+    fallback_reason: string | null
 }
 
 export interface BchatCommitAckResponseData {

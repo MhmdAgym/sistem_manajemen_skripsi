@@ -214,9 +214,12 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dos2 = $this->createTestUser('dosen');
         $data2 = $this->createTestRoomWithMembers($mhs2, $dos2);
 
+        $mhs1Dev = $this->createTestDevice($mhs1, 'ACTIVE');
         Sanctum::actingAs($mhs1);
 
-        $response = $this->getJson('/api/bchat/rooms');
+        $response = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $mhs1Dev->device_uuid,
+        ]);
 
         $response->assertStatus(200);
         $response->assertJson([
@@ -243,9 +246,12 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dos2 = $this->createTestUser('dosen');
         $data2 = $this->createTestRoomWithMembers($mhs2, $dos2);
 
+        $dos1Dev = $this->createTestDevice($dos1, 'ACTIVE');
         Sanctum::actingAs($dos1);
 
-        $response = $this->getJson('/api/bchat/rooms');
+        $response = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $dos1Dev->device_uuid,
+        ]);
 
         $response->assertStatus(200);
         $rooms = $response->json('data');
@@ -263,9 +269,12 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $stranger = $this->createTestUser('mahasiswa');
         $data = $this->createTestRoomWithMembers($mhs, $dosen);
 
+        $strangerDev = $this->createTestDevice($stranger, 'ACTIVE');
         Sanctum::actingAs($stranger);
 
-        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $strangerDev->device_uuid,
+        ]);
 
         $response->assertStatus(403);
         $response->assertJson([
@@ -283,13 +292,18 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         $data = $this->createTestRoomWithMembers($mhs, $dosen, 'AKTIF', 'SUSPENDED');
 
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
 
-        $responseList = $this->getJson('/api/bchat/rooms');
+        $responseList = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $responseList->assertStatus(200);
         $this->assertCount(0, $responseList->json('data'));
 
-        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $responseDetail->assertStatus(403);
     }
 
@@ -302,13 +316,18 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         $data = $this->createTestRoomWithMembers($mhs, $dosen, 'AKTIF', 'TERMINATED');
 
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
 
-        $responseList = $this->getJson('/api/bchat/rooms');
+        $responseList = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $responseList->assertStatus(200);
         $this->assertCount(0, $responseList->json('data'));
 
-        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $responseDetail->assertStatus(403);
     }
 
@@ -321,13 +340,18 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         $data = $this->createTestRoomWithMembers($mhs, $dosen, 'AKTIF', 'PENDING_OFFICIAL_SK');
 
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
 
-        $responseList = $this->getJson('/api/bchat/rooms');
+        $responseList = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $responseList->assertStatus(200);
         $this->assertCount(0, $responseList->json('data'));
 
-        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $responseDetail->assertStatus(403);
     }
 
@@ -340,13 +364,18 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         $data = $this->createTestRoomWithMembers($mhs, $dosen, 'DIBATALKAN', 'PENDING_WELCOME_ACK');
 
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
 
-        $responseList = $this->getJson('/api/bchat/rooms');
+        $responseList = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $responseList->assertStatus(200);
         $this->assertCount(0, $responseList->json('data'));
 
-        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $responseDetail->assertStatus(403);
     }
 
@@ -368,14 +397,19 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
             false
         );
 
+        $dosDev = $this->createTestDevice($dosen, 'ACTIVE');
         Sanctum::actingAs($dosen);
 
-        $responseList = $this->getJson('/api/bchat/rooms');
+        $responseList = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $dosDev->device_uuid,
+        ]);
         $responseList->assertStatus(200);
         $this->assertCount(1, $responseList->json('data'));
         $this->assertEquals($data['room']->room_uuid, $responseList->json('data.0.room_uuid'));
 
-        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $responseDetail = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $dosDev->device_uuid,
+        ]);
         $responseDetail->assertStatus(200);
         $responseDetail->assertJson([
             'status' => 'success',
@@ -408,15 +442,20 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         );
 
         // Dosen Baru bertindak pada penugasan baru
+        $dosenNewDev = $this->createTestDevice($dosenNew, 'ACTIVE');
         Sanctum::actingAs($dosenNew);
 
         // Dosen Baru tidak melihat room lama di list
-        $responseList = $this->getJson('/api/bchat/rooms');
+        $responseList = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $dosenNewDev->device_uuid,
+        ]);
         $responseList->assertStatus(200);
         $this->assertCount(0, $responseList->json('data'));
 
         // Dosen Baru diblokir dengan 403 jika mencoba mengakses room lama
-        $responseDetail = $this->getJson("/api/bchat/rooms/{$oldData['room']->room_uuid}");
+        $responseDetail = $this->getJson("/api/bchat/rooms/{$oldData['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $dosenNewDev->device_uuid,
+        ]);
         $responseDetail->assertStatus(403);
     }
 
@@ -431,9 +470,12 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $data = $this->createTestRoomWithMembers($mhs, $dosen);
         $challenge = $this->createTestChallenge($data['room'], $dosen, $device);
 
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $response->assertStatus(200);
 
         $body = $response->getContent();
@@ -458,9 +500,12 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         $data = $this->createTestRoomWithMembers($mhs, $dosen);
 
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $response->assertStatus(200);
 
         $epoch = $response->json('data.current_epoch');
@@ -477,17 +522,22 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         $data = $this->createTestRoomWithMembers($mhs, $dosen);
 
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
 
         // Sebelum dosen memiliki device
-        $response1 = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $response1 = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $response1->assertStatus(200);
         $this->assertFalse($response1->json('data.partner.has_active_device'));
 
         // Setelah dosen mendaftarkan device ACTIVE
         $this->createTestDevice($dosen, 'ACTIVE');
 
-        $response2 = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $response2 = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $response2->assertStatus(200);
         $this->assertTrue($response2->json('data.partner.has_active_device'));
     }
@@ -501,9 +551,12 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         $data = $this->createTestRoomWithMembers($mhs, $dosen);
 
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $response->assertStatus(200);
 
         $response->assertJson([
@@ -526,9 +579,12 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         $data = $this->createTestRoomWithMembers($mhs, $dosen);
 
+        $dosDev = $this->createTestDevice($dosen, 'ACTIVE');
         Sanctum::actingAs($dosen);
 
-        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $response = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $dosDev->device_uuid,
+        ]);
         $response->assertStatus(200);
 
         $response->assertJson([
@@ -555,7 +611,9 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
 
         // Dosen (penerima tantangan) wajib mengambil challenge dan kirim ACK
         Sanctum::actingAs($dosen);
-        $resDosen = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $resDosen = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $device->device_uuid,
+        ]);
         $resDosen->assertStatus(200);
         $resDosen->assertJson([
             'data' => [
@@ -567,8 +625,11 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         ]);
 
         // Mahasiswa (inisiator) menunggu konfirmasi ACK rekan
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
-        $resMhs = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}");
+        $resMhs = $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $mhsDev->device_uuid,
+        ]);
         $resMhs->assertStatus(200);
         $resMhs->assertJson([
             'data' => [
@@ -589,10 +650,11 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         $data = $this->createTestRoomWithMembers($mhs, $dosen);
 
+        $mhsDev = $this->createTestDevice($mhs, 'ACTIVE');
         Sanctum::actingAs($mhs);
 
-        $this->getJson('/api/bchat/rooms')->assertStatus(200);
-        $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}")->assertStatus(200);
+        $this->getJson('/api/bchat/rooms', ['X-Bchat-Device-Uuid' => $mhsDev->device_uuid])->assertStatus(200);
+        $this->getJson("/api/bchat/rooms/{$data['room']->room_uuid}", ['X-Bchat-Device-Uuid' => $mhsDev->device_uuid])->assertStatus(200);
 
         // Verifikasi tidak ada perubahan is_initiator di database
         $mhsMemberFresh = BchatRoomMember::find($data['mhsMember']->id);
@@ -734,9 +796,12 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
         $otherDosen = $this->createTestUser('dosen');
         $otherData = $this->createTestRoomWithMembers($otherMhs, $otherDosen);
 
+        $dosenDev = $this->createTestDevice($dosenUser, 'ACTIVE');
         Sanctum::actingAs($dosenUser);
 
-        $response = $this->getJson('/api/bchat/rooms');
+        $response = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $dosenDev->device_uuid,
+        ]);
         $response->assertStatus(200);
 
         $rooms = collect($response->json('data'));
@@ -831,6 +896,7 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
             ]);
         }
 
+        $dosenDev = $this->createTestDevice($dosenUser, 'ACTIVE');
         Sanctum::actingAs($dosenUser);
 
         $executedQueries = [];
@@ -842,7 +908,9 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
             ];
         });
 
-        $response = $this->getJson('/api/bchat/rooms');
+        $response = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $dosenDev->device_uuid,
+        ]);
         $response->assertStatus(200);
 
         $data = $response->json('data');

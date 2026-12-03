@@ -25,7 +25,10 @@ class BchatCommit extends Model
         'to_epoch',
         'commit_message',
         'commit_hash',
+        'commit_type',
         'added_device_id',
+        'removed_device_id',
+        'removed_leaf_index',
         'key_package_id',
         'welcome_operation_uuid',
         'status',
@@ -42,6 +45,8 @@ class BchatCommit extends Model
             'from_epoch'              => 'integer',
             'to_epoch'                => 'integer',
             'added_device_id'         => 'integer',
+            'removed_device_id'       => 'integer',
+            'removed_leaf_index'      => 'integer',
             'key_package_id'          => 'integer',
             'transition_completed_at' => 'datetime',
         ];
@@ -70,6 +75,11 @@ class BchatCommit extends Model
     public function addedDevice(): BelongsTo
     {
         return $this->belongsTo(BchatUserDevice::class, 'added_device_id');
+    }
+
+    public function removedDevice(): BelongsTo
+    {
+        return $this->belongsTo(BchatUserDevice::class, 'removed_device_id');
     }
 
     public function keyPackage(): BelongsTo

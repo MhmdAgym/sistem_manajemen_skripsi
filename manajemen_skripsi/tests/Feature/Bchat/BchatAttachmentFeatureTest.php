@@ -10,6 +10,7 @@ use App\Models\BchatAttachmentChunk;
 use App\Models\BchatRoom;
 use App\Models\BchatRoomMember;
 use App\Models\BchatUploadSession;
+use App\Models\BchatUserDevice;
 use App\Models\Dosen;
 use App\Models\Mahasiswa;
 use App\Models\PenugasanPembimbing;
@@ -49,6 +50,25 @@ class BchatAttachmentFeatureTest extends TestCase
         return User::factory()->create([
             'role'        => $role,
             'nomor_induk' => (string) rand(1000000000, 9999999999),
+        ]);
+    }
+
+    private function createTestDevice(User $user, string $status = 'ACTIVE'): BchatUserDevice
+    {
+        $keypair = sodium_crypto_sign_keypair();
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+
+        return BchatUserDevice::create([
+            'user_id'                => $user->id,
+            'device_uuid'            => (string) Str::uuid(),
+            'device_name'            => 'Feature Test Browser Device',
+            'key_version'            => 1,
+            'public_key'             => bin2hex($publicKey),
+            'public_key_fingerprint' => hash('sha256', $publicKey),
+            'status'                 => $status,
+            'is_trusted'             => ($status === 'ACTIVE'),
+            'trusted_at'             => ($status === 'ACTIVE') ? now() : null,
+            'last_active_at'         => now(),
         ]);
     }
 
@@ -182,15 +202,18 @@ class BchatAttachmentFeatureTest extends TestCase
     {
         $mhs1 = $this->createTestUser('mahasiswa');
         $dos1 = $this->createTestUser('dosen');
+        $mhs1Dev = $this->createTestDevice($mhs1);
         $fixture1 = $this->createTestRoomWithMembers($mhs1, $dos1);
 
         $mhs2 = $this->createTestUser('mahasiswa');
         $dos2 = $this->createTestUser('dosen');
+        $mhs2Dev = $this->createTestDevice($mhs2);
         $fixture2 = $this->createTestRoomWithMembers($mhs2, $dos2);
 
         // Mahasiswa 1 membuat sesi di Room 1
         Sanctum::actingAs($mhs1);
-        $resSess = $this->postJson("/api/bchat/rooms/{$fixture1['room']->room_uuid}/attachments/upload-session", [
+        $resSess = $this->withHeader('X-Bchat-Device-Uuid', $mhs1Dev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture1['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => (string) Str::uuid(),
             'total_chunks'     => 1,
             'ciphertext_bytes' => 1048604,
@@ -201,13 +224,14 @@ class BchatAttachmentFeatureTest extends TestCase
 
         // Mahasiswa 2 mencoba upload chunk ke sesi Room 1 melalui endpoint Room 2
         Sanctum::actingAs($mhs2);
-        $resCross = $this->call(
+        $resCross = $this->withHeader('X-Bchat-Device-Uuid', $mhs2Dev->device_uuid)
+            ->call(
             'PUT',
             "/api/bchat/rooms/{$fixture2['room']->room_uuid}/attachments/upload-session/{$sessUuid}/chunks/0",
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream'],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_BCHAT_DEVICE_UUID' => $mhs2Dev->device_uuid],
             str_repeat('x', 100)
         );
         $resCross->assertStatus(404);
@@ -221,11 +245,14 @@ class BchatAttachmentFeatureTest extends TestCase
     {
         $mhs = $this->createTestUser('mahasiswa');
         $dos = $this->createTestUser('dosen');
+        $mhsDev = $this->createTestDevice($mhs);
+        $dosDev = $this->createTestDevice($dos);
         $fixture = $this->createTestRoomWithMembers($mhs, $dos);
 
         // Mahasiswa membuat sesi di room
         Sanctum::actingAs($mhs);
-        $resSess = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
+        $resSess = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => (string) Str::uuid(),
             'total_chunks'     => 1,
             'ciphertext_bytes' => 1048604,
@@ -235,13 +262,14 @@ class BchatAttachmentFeatureTest extends TestCase
 
         // Dosen (anggota room yang sama) mencoba mengunggah ke sesi milik mahasiswa
         Sanctum::actingAs($dos);
-        $resUpload = $this->call(
+        $resUpload = $this->withHeader('X-Bchat-Device-Uuid', $dosDev->device_uuid)
+            ->call(
             'PUT',
             "/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/chunks/0",
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream'],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_BCHAT_DEVICE_UUID' => $dosDev->device_uuid],
             str_repeat('x', 100)
         );
         $resUpload->assertStatus(403);
@@ -256,9 +284,11 @@ class BchatAttachmentFeatureTest extends TestCase
         $mhs = $this->createTestUser('mahasiswa');
         $dos = $this->createTestUser('dosen');
         $fixture = $this->createTestRoomWithMembers($mhs, $dos, 'PENDING_WELCOME_ACK');
+        $mhsDev = $this->createTestDevice($mhs);
 
         Sanctum::actingAs($mhs);
-        $response = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => (string) Str::uuid(),
             'total_chunks'     => 1,
             'ciphertext_bytes' => 1048604,
@@ -276,6 +306,7 @@ class BchatAttachmentFeatureTest extends TestCase
     {
         $mhs = $this->createTestUser('mahasiswa');
         $dos = $this->createTestUser('dosen');
+        $mhsDev = $this->createTestDevice($mhs);
         $fixture = $this->createTestRoomWithMembers($mhs, $dos);
 
         Sanctum::actingAs($mhs);
@@ -285,7 +316,8 @@ class BchatAttachmentFeatureTest extends TestCase
         $chunk0Bytes = random_bytes($chunk0PayloadLength);
         $chunk0Hash = hash('sha256', $chunk0Bytes);
 
-        $resSess = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
+        $resSess = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => (string) Str::uuid(),
             'total_chunks'     => 1,
             'ciphertext_bytes' => $chunk0PayloadLength,
@@ -294,13 +326,14 @@ class BchatAttachmentFeatureTest extends TestCase
         $sessUuid = $resSess->json('data.session_uuid');
 
         // 6. Upload chunk pertama kali -> 201 Created
-        $resChunk = $this->call(
+        $resChunk = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->call(
             'PUT',
             "/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/chunks/0",
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_PAYLOAD_HASH' => $chunk0Hash],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_PAYLOAD_HASH' => $chunk0Hash, 'HTTP_X_BCHAT_DEVICE_UUID' => $mhsDev->device_uuid],
             $chunk0Bytes
         );
         $resChunk->assertStatus(201);
@@ -321,7 +354,7 @@ class BchatAttachmentFeatureTest extends TestCase
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_PAYLOAD_HASH' => $chunk0Hash],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_PAYLOAD_HASH' => $chunk0Hash, 'HTTP_X_BCHAT_DEVICE_UUID' => $mhsDev->device_uuid],
             $chunk0Bytes
         );
         $resRetry->assertStatus(200);
@@ -341,7 +374,7 @@ class BchatAttachmentFeatureTest extends TestCase
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream'],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_BCHAT_DEVICE_UUID' => $mhsDev->device_uuid],
             $differentBytes
         );
         $resConflict->assertStatus(409);
@@ -355,6 +388,7 @@ class BchatAttachmentFeatureTest extends TestCase
     {
         $mhs = $this->createTestUser('mahasiswa');
         $dos = $this->createTestUser('dosen');
+        $mhsDev = $this->createTestDevice($mhs);
         $fixture = $this->createTestRoomWithMembers($mhs, $dos);
 
         Sanctum::actingAs($mhs);
@@ -364,7 +398,8 @@ class BchatAttachmentFeatureTest extends TestCase
         $totalChunks = 2;
         $cipherTotal = $plainTotal + (2 * 28);
 
-        $resSess = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
+        $resSess = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => (string) Str::uuid(),
             'total_chunks'     => $totalChunks,
             'ciphertext_bytes' => $cipherTotal,
@@ -374,36 +409,40 @@ class BchatAttachmentFeatureTest extends TestCase
 
         // Upload chunk 0 saja (chunk 1 sengaja belum diunggah)
         $chunk0Bytes = random_bytes($chunkSize + 28);
-        $this->call(
+        $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->call(
             'PUT',
             "/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/chunks/0",
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream'],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_BCHAT_DEVICE_UUID' => $mhsDev->device_uuid],
             $chunk0Bytes
         )->assertStatus(201);
 
         // 9. Coba finalisasi saat chunk 1 masih hilang -> 422 MISSING_CHUNKS
-        $resFailComplete = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/complete");
+        $resFailComplete = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/complete");
         $resFailComplete->assertStatus(422);
         $resFailComplete->assertJson(['error_code' => 'MISSING_CHUNKS']);
 
         // Upload chunk 1 (500 + 28 B)
         $chunk1Bytes = random_bytes(500 + 28);
-        $this->call(
+        $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->call(
             'PUT',
             "/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/chunks/1",
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream'],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_BCHAT_DEVICE_UUID' => $mhsDev->device_uuid],
             $chunk1Bytes
         )->assertStatus(201);
 
         // 10. Finalisasi sekarang sukses -> 200 OK
         $fileHash = hash('sha256', $chunk0Bytes . $chunk1Bytes);
-        $resSuccess = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/complete", [
+        $resSuccess = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/complete", [
             'file_hash_sha256' => $fileHash,
         ]);
         $resSuccess->assertStatus(200);
@@ -425,6 +464,8 @@ class BchatAttachmentFeatureTest extends TestCase
     {
         $mhs = $this->createTestUser('mahasiswa');
         $dos = $this->createTestUser('dosen');
+        $mhsDev = $this->createTestDevice($mhs);
+        $dosDev = $this->createTestDevice($dos);
         $fixture = $this->createTestRoomWithMembers($mhs, $dos);
 
         Sanctum::actingAs($mhs);
@@ -433,7 +474,8 @@ class BchatAttachmentFeatureTest extends TestCase
         $payloadHash = hash('sha256', $payloadBytes);
         $attUuid = (string) Str::uuid();
 
-        $resSess = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
+        $resSess = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => $attUuid,
             'total_chunks'     => 1,
             'ciphertext_bytes' => 1028,
@@ -441,22 +483,25 @@ class BchatAttachmentFeatureTest extends TestCase
         ]);
         $sessUuid = $resSess->json('data.session_uuid');
 
-        $this->call(
+        $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->call(
             'PUT',
             "/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/chunks/0",
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream'],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_BCHAT_DEVICE_UUID' => $mhsDev->device_uuid],
             $payloadBytes
         )->assertStatus(201);
 
-        $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/complete")
+        $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/complete")
             ->assertStatus(200);
 
         // Dosen (penerima bimbingan yang sah) mengunduh chunk 0
         Sanctum::actingAs($dos);
-        $resDownload = $this->get("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/{$attUuid}/chunks/0");
+        $resDownload = $this->withHeader('X-Bchat-Device-Uuid', $dosDev->device_uuid)
+            ->get("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/{$attUuid}/chunks/0");
 
         $resDownload->assertStatus(200);
         $this->assertSame($payloadBytes, $resDownload->getContent());
@@ -475,10 +520,12 @@ class BchatAttachmentFeatureTest extends TestCase
     {
         $mhs = $this->createTestUser('mahasiswa');
         $dos = $this->createTestUser('dosen');
+        $mhsDev = $this->createTestDevice($mhs);
         $fixture = $this->createTestRoomWithMembers($mhs, $dos);
 
         Sanctum::actingAs($mhs);
-        $resSess = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
+        $resSess = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => (string) Str::uuid(),
             'total_chunks'     => 1,
             'ciphertext_bytes' => 1028,
@@ -487,13 +534,14 @@ class BchatAttachmentFeatureTest extends TestCase
         $sessUuid = $resSess->json('data.session_uuid');
 
         // Total chunk adalah 1 (indeks sah hanya 0), indeks 1 harus ditolak
-        $resInvalidIndex = $this->call(
+        $resInvalidIndex = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->call(
             'PUT',
             "/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/chunks/1",
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream'],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_BCHAT_DEVICE_UUID' => $mhsDev->device_uuid],
             random_bytes(1028)
         );
         $resInvalidIndex->assertStatus(422);
@@ -507,10 +555,12 @@ class BchatAttachmentFeatureTest extends TestCase
     {
         $mhs = $this->createTestUser('mahasiswa');
         $dos = $this->createTestUser('dosen');
+        $mhsDev = $this->createTestDevice($mhs);
         $fixture = $this->createTestRoomWithMembers($mhs, $dos);
 
         Sanctum::actingAs($mhs);
-        $resSess = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
+        $resSess = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => (string) Str::uuid(),
             'total_chunks'     => 1,
             'ciphertext_bytes' => 1028,
@@ -523,13 +573,14 @@ class BchatAttachmentFeatureTest extends TestCase
             'expires_at' => now()->subMinutes(10),
         ]);
 
-        $resUpload = $this->call(
+        $resUpload = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->call(
             'PUT',
             "/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/chunks/0",
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream'],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_BCHAT_DEVICE_UUID' => $mhsDev->device_uuid],
             random_bytes(1028)
         );
         $resUpload->assertStatus(410);
@@ -543,10 +594,12 @@ class BchatAttachmentFeatureTest extends TestCase
     {
         $mhs = $this->createTestUser('mahasiswa');
         $dos = $this->createTestUser('dosen');
+        $mhsDev = $this->createTestDevice($mhs);
         $fixture = $this->createTestRoomWithMembers($mhs, $dos);
 
         Sanctum::actingAs($mhs);
-        $resSess = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
+        $resSess = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => (string) Str::uuid(),
             'total_chunks'     => 1,
             'ciphertext_bytes' => 1028,
@@ -554,13 +607,14 @@ class BchatAttachmentFeatureTest extends TestCase
         ]);
         $sessUuid = $resSess->json('data.session_uuid');
 
-        $resEmpty = $this->call(
+        $resEmpty = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->call(
             'PUT',
             "/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/chunks/0",
             [],
             [],
             [],
-            ['CONTENT_TYPE' => 'application/octet-stream'],
+            ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_BCHAT_DEVICE_UUID' => $mhsDev->device_uuid],
             ''
         );
         $resEmpty->assertStatus(422);
@@ -585,12 +639,14 @@ class BchatAttachmentFeatureTest extends TestCase
     {
         $mhs = $this->createTestUser('mahasiswa');
         $dos = $this->createTestUser('dosen');
+        $mhsDev = $this->createTestDevice($mhs);
         $fixture = $this->createTestRoomWithMembers($mhs, $dos);
 
         Sanctum::actingAs($mhs);
         $attUuid = (string) Str::uuid();
 
-        $resSess = $this->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
+        $resSess = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session", [
             'attachment_uuid'  => $attUuid,
             'total_chunks'     => 1,
             'ciphertext_bytes' => 1028,

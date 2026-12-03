@@ -5,21 +5,24 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Api\Bchat;
 
 use App\Exceptions\BchatAttachmentException;
+use App\Http\Controllers\Api\Bchat\Concerns\ResolvesBchatCallingDevice;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Bchat\BchatCreateUploadSessionRequest;
 use App\Http\Requests\Bchat\BchatUploadChunkRequest;
 use App\Models\BchatAttachment;
 use App\Models\BchatAttachmentChunk;
+use App\Models\BchatCommit;
+use App\Models\BchatDeviceEviction;
 use App\Models\BchatRoom;
 use App\Models\BchatRoomSession;
 use App\Models\BchatUploadSession;
-use App\Models\BchatUserDevice;
 use App\Policies\BchatAttachmentPolicy;
 use App\Services\BchatAttachmentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Throwable;
 
@@ -40,6 +43,7 @@ use Throwable;
  */
 class BchatAttachmentController extends Controller
 {
+    use ResolvesBchatCallingDevice;
     public function __construct(
         protected readonly BchatAttachmentService $attachmentService,
         protected readonly BchatAttachmentPolicy $attachmentPolicy = new BchatAttachmentPolicy()
@@ -624,12 +628,6 @@ class BchatAttachmentController extends Controller
             return $this->errorResponse('Ruang obrolan tidak ditemukan.', 'ROOM_NOT_FOUND', 404);
         }
 
-        // Validasi perangkat aktif (B-CHAT Tahap 1B)
-        $deviceError = $this->validateActiveDevice($user);
-        if ($deviceError instanceof JsonResponse) {
-            return $deviceError;
-        }
-
         $isAuthorized = match ($action) {
             'upload'   => $this->attachmentPolicy->upload($user, $room),
             'download' => $this->attachmentPolicy->viewAny($user, $room),
@@ -642,6 +640,56 @@ class BchatAttachmentController extends Controller
                 'FORBIDDEN',
                 403
             );
+        }
+
+        // Validasi perangkat aktif & tepercaya (fail-closed)
+        $deviceError = $this->validateActiveDevice($user);
+        if ($deviceError instanceof JsonResponse) {
+            return $deviceError;
+        }
+
+        // Blokir unggahan baru jika sesi aktif sedang menunggu PENDING_ACKS atau eviksi perangkat belum selesai
+        if ($action === 'upload') {
+            $activeSession = BchatRoomSession::where('room_id', $room->id)
+                ->where('status', 'ACTIVE')
+                ->first();
+
+            if ($activeSession) {
+                if (Schema::hasTable('bchat_commits')) {
+                    $pendingCommit = BchatCommit::where('room_id', $room->id)
+                        ->where('session_id', $activeSession->id)
+                        ->where('status', 'PENDING_ACKS')
+                        ->first();
+                    if ($pendingCommit) {
+                        return $this->errorResponse(
+                            'Ruang obrolan sedang dalam proses transisi epoch. Unggahan lampiran ditangguhkan hingga sinkronisasi Commit selesai.',
+                            'ROOM_TRANSITIONING_EPOCH',
+                            409
+                        );
+                    }
+                }
+
+                if (Schema::hasTable('bchat_device_evictions')) {
+                    $pendingEviction = BchatDeviceEviction::where('room_id', $room->id)
+                        ->where('session_id', $activeSession->id)
+                        ->whereIn('resolution_mode', BchatDeviceEviction::UNRESOLVED_MODES)
+                        ->orderBy('id', 'asc')
+                        ->first();
+                    if ($pendingEviction) {
+                        $errorCode = match ($pendingEviction->resolution_mode) {
+                            BchatDeviceEviction::MODE_REQUIRES_DEVICE_ONBOARDING => 'ROOM_REQUIRES_DEVICE_ONBOARDING',
+                            BchatDeviceEviction::MODE_FALLBACK_SESSION_REQUIRED  => 'ROOM_REQUIRES_SESSION_ROTATION',
+                            default                                              => 'ROOM_TRANSITIONING_EVICTION',
+                        };
+
+                        return $this->errorResponse(
+                            'Unggahan lampiran ditangguhkan hingga perangkat yang dicabut selesai dikeluarkan melalui Remove Commit atau rotasi sesi.',
+                            $errorCode,
+                            409
+                        );
+                    }
+                }
+            }
         }
 
         return $room;
@@ -660,65 +708,14 @@ class BchatAttachmentController extends Controller
     }
 
     /**
-     * Memvalidasi bahwa pengguna memiliki perangkat aktif dan tepercaya,
-     * serta perangkat pemanggil tidak berstatus REVOKED atau UNTRUSTED.
+     * Memvalidasi bahwa perangkat pemanggil teridentifikasi via X-Bchat-Device-Uuid,
+     * berstatus ACTIVE, dan terverifikasi is_trusted = true (fail-closed).
      */
     protected function validateActiveDevice($user): ?JsonResponse
     {
-        $requestDeviceUuid = request()->header('X-Bchat-Device-Uuid');
-        if ($requestDeviceUuid !== null && trim($requestDeviceUuid) !== '') {
-            $cleanUuid = strtolower(trim($requestDeviceUuid));
-            $device = BchatUserDevice::where('user_id', $user->id)
-                ->where('device_uuid', $cleanUuid)
-                ->first();
+        $deviceOrError = $this->resolveCallingDeviceOrResponse(request(), $user, 'Akses lampiran ditolak.');
 
-            if (!$device || $device->status !== 'ACTIVE') {
-                return $this->errorResponse(
-                    'Perangkat tidak valid atau telah dicabut (REVOKED). Akses lampiran ditolak.',
-                    'DEVICE_NOT_ACTIVE',
-                    403
-                );
-            }
-
-            if (!$device->is_trusted) {
-                return $this->errorResponse(
-                    'Perangkat belum berstatus tepercaya. Lakukan pairing terlebih dahulu.',
-                    'DEVICE_NOT_TRUSTED',
-                    403
-                );
-            }
-
-            return null;
-        }
-
-        if (BchatUserDevice::where('user_id', $user->id)->exists()) {
-            $hasActive = BchatUserDevice::where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->exists();
-
-            if (!$hasActive) {
-                return $this->errorResponse(
-                    'Pengguna tidak memiliki perangkat berstatus aktif. Akses lampiran ditolak.',
-                    'DEVICE_NOT_ACTIVE',
-                    403
-                );
-            }
-
-            $hasTrusted = BchatUserDevice::where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->where('is_trusted', true)
-                ->exists();
-
-            if (!$hasTrusted) {
-                return $this->errorResponse(
-                    'Pengguna tidak memiliki perangkat tepercaya yang aktif. Lakukan pairing terlebih dahulu.',
-                    'DEVICE_NOT_TRUSTED',
-                    403
-                );
-            }
-        }
-
-        return null;
+        return $deviceOrError instanceof JsonResponse ? $deviceOrError : null;
     }
 }
 

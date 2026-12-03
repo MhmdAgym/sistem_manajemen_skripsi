@@ -196,14 +196,15 @@ class BchatWelcomeChallengeFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $challenge = $this->createTestChallenge($room, $recipient, $recipientDevice);
 
         Sanctum::actingAs($recipient);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $recipientDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
 
         $response->assertStatus(200);
         $response->assertJson([
@@ -234,14 +235,15 @@ class BchatWelcomeChallengeFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $this->createTestChallenge($room, $recipient, $recipientDevice);
 
         Sanctum::actingAs($initiator);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $initDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
 
         $response->assertStatus(403);
         $response->assertJson([
@@ -259,14 +261,16 @@ class BchatWelcomeChallengeFeatureTest extends TestCase
         $recipient = $this->createTestUser('dosen');
         $stranger = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $this->createTestChallenge($room, $recipient, $recipientDevice);
 
+        $strangerDevice = $this->createTestDevice($stranger, 'ACTIVE');
         Sanctum::actingAs($stranger);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $strangerDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
 
         $response->assertStatus(403);
         $response->assertJson([
@@ -283,14 +287,15 @@ class BchatWelcomeChallengeFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $revokedDevice = $this->createTestDevice($recipient, 'REVOKED');
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $this->createTestChallenge($room, $recipient, $revokedDevice);
 
         Sanctum::actingAs($recipient);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $revokedDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
 
         $response->assertStatus(422);
         $response->assertJson([
@@ -307,15 +312,17 @@ class BchatWelcomeChallengeFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $challenge = $this->createTestChallenge($room, $recipient, $recipientDevice, now()->addSeconds(180));
 
         Sanctum::actingAs($recipient);
 
-        $responseA = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
-        $responseB = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
+        $responseA = $this->withHeader('X-Bchat-Device-Uuid', $recipientDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
+        $responseB = $this->withHeader('X-Bchat-Device-Uuid', $recipientDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
 
         $responseA->assertStatus(200);
         $responseB->assertStatus(200);
@@ -338,14 +345,15 @@ class BchatWelcomeChallengeFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $challenge = $this->createTestChallenge($room, $recipient, $recipientDevice, now()->addSeconds(30));
 
         Sanctum::actingAs($recipient);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $recipientDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
 
         $response->assertStatus(200);
         $data = $response->json('data');
@@ -363,7 +371,7 @@ class BchatWelcomeChallengeFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -376,7 +384,8 @@ class BchatWelcomeChallengeFeatureTest extends TestCase
 
         Sanctum::actingAs($recipient);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $recipientDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
 
         $response->assertStatus(200);
         $data = $response->json('data');
@@ -405,14 +414,16 @@ class BchatWelcomeChallengeFeatureTest extends TestCase
         $recipient = $this->createTestUser('dosen');
         $unrelatedUser = $this->createTestUser('mahasiswa');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $challenge = $this->createTestChallenge($room, $recipient, $recipientDevice);
 
+        $unrelatedDevice = $this->createTestDevice($unrelatedUser, 'ACTIVE');
         Sanctum::actingAs($unrelatedUser);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $unrelatedDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-challenge");
 
         $response->assertStatus(403);
 

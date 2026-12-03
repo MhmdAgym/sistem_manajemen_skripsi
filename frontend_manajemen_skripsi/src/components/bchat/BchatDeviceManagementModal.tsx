@@ -45,6 +45,7 @@ import {
 } from '@/lib/bchat/api/bchat-api-client';
 import type {
   BchatActiveDeviceInfo,
+  BchatDeviceEvictionSummary,
   BchatDeviceStatusData,
   BchatPairingLookupData,
 } from '@/lib/bchat/api/bchat-api-types';
@@ -58,7 +59,7 @@ export interface BchatDeviceManagementModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentDeviceUuid: string | null;
-  onDeviceRevoked?: (revokedUuid: string) => void;
+  onDeviceRevoked?: (revokedUuid: string, evictions?: BchatDeviceEvictionSummary[]) => void;
   onRequestHistoryTransfer?: (sourceDevice: BchatActiveDeviceInfo) => void;
   onDevicesChanged?: () => void;
 }
@@ -213,24 +214,34 @@ export function BchatDeviceManagementModal({
 
     try {
       const reason = revocationReason.trim() || 'Dicabut oleh pengguna melalui Manajemen Perangkat';
-      await revokeDevice(targetDevice.device_uuid, {
+      const revokeRes = await revokeDevice(targetDevice.device_uuid, {
         password: accountPassword,
         reason,
       });
 
       const revokedName = targetDevice.device_name;
       const revokedUuid = targetDevice.device_uuid;
+      const evictions = revokeRes.data?.evictions ?? [];
+      const hasOnboardingRequired = evictions.some(
+        (ev) => ev.resolution_mode === 'REQUIRES_DEVICE_ONBOARDING'
+      );
 
       // Reset state form konfirmasi
       setTargetDevice(null);
       setAccountPassword('');
-      setSuccessMsg(`Akses perangkat "${revokedName}" berhasil dicabut.`);
+      setSuccessMsg(
+        hasOnboardingRequired
+          ? `Akses perangkat "${revokedName}" dicabut. Pengguna tidak memiliki perangkat tepercaya tersisa pada ruang aktif, sehingga diperlukan penautan perangkat baru dan rotasi sesi.`
+          : evictions.length > 0
+            ? `Akses perangkat "${revokedName}" berhasil dicabut dan eviksi MLS untuk ${evictions.length} ruang aktif telah dijadwalkan.`
+            : `Akses perangkat "${revokedName}" berhasil dicabut.`
+      );
 
       // Muat ulang daftar perangkat
       await loadDevices();
 
       if (onDeviceRevoked) {
-        onDeviceRevoked(revokedUuid);
+        onDeviceRevoked(revokedUuid, evictions);
       }
       if (onDevicesChanged) {
         onDevicesChanged();
@@ -241,6 +252,10 @@ export function BchatDeviceManagementModal({
           setRevokeError('Kata sandi salah. Harap periksa kembali kata sandi akun Anda.');
         } else if (err.errorCode === 'STEP_UP_REQUIRED') {
           setRevokeError('Otorisasi kata sandi akun diperlukan.');
+        } else if (err.errorCode === 'REVOKE_BLOCKED_PENDING_COMMIT') {
+          setRevokeError(
+            'Pencabutan perangkat ditahan sementara karena terdapat transisi MLS Commit berstatus PENDING_ACKS yang sedang berlangsung. Selesaikan sinkronisasi terlebih dahulu.'
+          );
         } else {
           setRevokeError(err.message || 'Gagal mencabut akses perangkat.');
         }

@@ -8,6 +8,7 @@ use App\Events\BchatMessageSent;
 use App\Exceptions\BchatMessageException;
 use App\Models\BchatAttachment;
 use App\Models\BchatCommit;
+use App\Models\BchatDeviceEviction;
 use App\Models\BchatMessage;
 use App\Models\BchatRoom;
 use App\Models\BchatRoomSession;
@@ -181,6 +182,7 @@ class BchatMessageService
                 // pengiriman pesan DIBLOKIR secara fail-closed hingga seluruh perangkat memberikan ACK valid.
                 if (Schema::hasTable('bchat_commits')) {
                     $pendingCommit = BchatCommit::where('room_id', $lockedRoom->id)
+                        ->where('session_id', $activeSession->id)
                         ->where('status', 'PENDING_ACKS')
                         ->first();
 
@@ -188,6 +190,30 @@ class BchatMessageService
                         throw new BchatMessageException(
                             "Ruang obrolan sedang dalam proses transisi epoch [{$pendingCommit->from_epoch} -> {$pendingCommit->to_epoch}]. Pengiriman pesan ditangguhkan hingga seluruh anggota menyelesaikan sinkronisasi.",
                             'ROOM_TRANSITIONING_EPOCH',
+                            409
+                        );
+                    }
+                }
+
+                // A.3 Validasi Gate Eviksi Perangkat (Remove Commit / Fallback Session Rotation / Device Onboarding)
+                if (Schema::hasTable('bchat_device_evictions')) {
+                    $pendingEviction = BchatDeviceEviction::where('room_id', $lockedRoom->id)
+                        ->where('session_id', $activeSession->id)
+                        ->whereIn('resolution_mode', BchatDeviceEviction::UNRESOLVED_MODES)
+                        ->orderBy('id', 'asc')
+                        ->lockForUpdate()
+                        ->first();
+
+                    if ($pendingEviction) {
+                        $errorCode = match ($pendingEviction->resolution_mode) {
+                            BchatDeviceEviction::MODE_REQUIRES_DEVICE_ONBOARDING => 'ROOM_REQUIRES_DEVICE_ONBOARDING',
+                            BchatDeviceEviction::MODE_FALLBACK_SESSION_REQUIRED  => 'ROOM_REQUIRES_SESSION_ROTATION',
+                            default                                              => 'ROOM_TRANSITIONING_EVICTION',
+                        };
+
+                        throw new BchatMessageException(
+                            'Pengiriman pesan ditangguhkan sampai pencabutan perangkat dikeluarkan dari grup kriptografis ruang obrolan (Remove Commit atau rotasi sesi baru).',
+                            $errorCode,
                             409
                         );
                     }

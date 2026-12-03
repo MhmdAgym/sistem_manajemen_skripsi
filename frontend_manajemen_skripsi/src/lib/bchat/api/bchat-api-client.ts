@@ -53,6 +53,8 @@ import type {
     BchatCommitAckRequest,
     BchatCommitAckResponseData,
     BchatDeviceKeyPackageResponseData,
+    BchatMarkEvictionFallbackRequest,
+    BchatMarkEvictionFallbackResponseData,
 } from './bchat-api-types'
 
 function buildDeviceHeaders(deviceUuid?: string): Record<string, string> | undefined {
@@ -282,12 +284,14 @@ export async function uploadKeyPackages(
  * 5. Discover authorized pairwise chat rooms.
  * Endpoint: GET /api/bchat/rooms
  */
-export async function fetchRooms(): Promise<
+export async function fetchRooms(deviceUuid?: string): Promise<
     BchatSuccessResponse<BchatRoomSummary[]>
 > {
     try {
+        const headers = buildDeviceHeaders(deviceUuid)
         const res = await axios.get<BchatSuccessResponse<BchatRoomSummary[]>>(
-            '/api/bchat/rooms'
+            '/api/bchat/rooms',
+            headers ? { headers } : undefined
         )
         return res.data
     } catch (err) {
@@ -300,11 +304,14 @@ export async function fetchRooms(): Promise<
  * Endpoint: GET /api/bchat/rooms/{roomUuid}
  */
 export async function fetchRoomDetail(
-    roomUuid: string
+    roomUuid: string,
+    deviceUuid?: string
 ): Promise<BchatSuccessResponse<BchatRoomDetail>> {
     try {
+        const headers = buildDeviceHeaders(deviceUuid)
         const res = await axios.get<BchatSuccessResponse<BchatRoomDetail>>(
-            `/api/bchat/rooms/${encodeURIComponent(roomUuid)}`
+            `/api/bchat/rooms/${encodeURIComponent(roomUuid)}`,
+            headers ? { headers } : undefined
         )
         return res.data
     } catch (err) {
@@ -524,12 +531,15 @@ export async function submitSessionWelcomeAck(
  */
 export async function sendMessage(
     roomUuid: string,
-    payload: BchatSendMessageRequest
+    payload: BchatSendMessageRequest,
+    deviceUuid?: string
 ): Promise<BchatSuccessResponse<BchatMessageData>> {
     try {
+        const headers = buildDeviceHeaders(deviceUuid)
         const res = await axios.post<BchatSuccessResponse<BchatMessageData>>(
             `/api/bchat/rooms/${encodeURIComponent(roomUuid)}/messages`,
-            payload
+            payload,
+            headers ? { headers } : undefined
         )
         return res.data
     } catch (err) {
@@ -543,13 +553,16 @@ export async function sendMessage(
  */
 export async function fetchMessages(
     roomUuid: string,
-    query?: BchatFetchMessagesQuery
+    query?: BchatFetchMessagesQuery,
+    deviceUuid?: string
 ): Promise<BchatSuccessResponse<BchatMessageData[]>> {
     try {
+        const headers = buildDeviceHeaders(deviceUuid)
         const res = await axios.get<BchatSuccessResponse<BchatMessageData[]>>(
             `/api/bchat/rooms/${encodeURIComponent(roomUuid)}/messages`,
             {
                 params: query,
+                ...(headers ? { headers } : {}),
             }
         )
         return res.data
@@ -564,14 +577,16 @@ export async function fetchMessages(
 
 export async function fetchDeviceKeyPackage(
     roomUuid: string,
-    deviceUuid: string
+    targetDeviceUuid: string,
+    callerDeviceUuid?: string
 ): Promise<BchatSuccessResponse<BchatDeviceKeyPackageResponseData>> {
     const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid')
-    const cleanDeviceUuid = normalizeCanonicalUuid(deviceUuid, 'deviceUuid')
+    const cleanTargetDeviceUuid = normalizeCanonicalUuid(targetDeviceUuid, 'targetDeviceUuid')
+    const headers = buildDeviceHeaders(callerDeviceUuid)
     try {
         const res = await axios.get<BchatSuccessResponse<BchatDeviceKeyPackageResponseData>>(
-            `/api/bchat/rooms/${cleanRoomUuid}/devices/${cleanDeviceUuid}/key-package`,
-            { headers: buildDeviceHeaders(deviceUuid) }
+            `/api/bchat/rooms/${cleanRoomUuid}/devices/${cleanTargetDeviceUuid}/key-package`,
+            headers ? { headers } : undefined
         )
         return res.data
     } catch (err) {
@@ -660,6 +675,25 @@ export async function submitCommitWelcomeAck(
     }
 }
 
+export async function markEvictionFallback(
+    roomUuid: string,
+    evictionUuid: string,
+    payload: BchatMarkEvictionFallbackRequest
+): Promise<BchatSuccessResponse<BchatMarkEvictionFallbackResponseData>> {
+    const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid')
+    const cleanEvictionUuid = normalizeCanonicalUuid(evictionUuid, 'evictionUuid')
+    try {
+        const res = await axios.post<BchatSuccessResponse<BchatMarkEvictionFallbackResponseData>>(
+            `/api/bchat/rooms/${cleanRoomUuid}/evictions/${cleanEvictionUuid}/fallback-session`,
+            payload,
+            { headers: buildDeviceHeaders(payload.device_uuid) }
+        )
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // UNIFIED CLIENT EXPORT
 // -----------------------------------------------------------------------------
@@ -689,6 +723,7 @@ export const bchatApiClient = {
     fetchPendingCommits,
     submitCommitAck,
     submitCommitWelcomeAck,
+    markEvictionFallback,
 }
 
 export default bchatApiClient

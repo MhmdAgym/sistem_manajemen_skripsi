@@ -188,7 +188,8 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => $groupIdHash,
                 'epoch'                 => 1,
                 'welcome_message'       => $base64Welcome,
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
         $this->assertEquals('success', $result['status']);
@@ -223,7 +224,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -240,7 +241,8 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_exact_256k'),
                 'epoch'                 => 1,
                 'welcome_message'       => $base64Welcome,
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
         $this->assertEquals('success', $result['status']);
@@ -253,7 +255,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -274,7 +276,8 @@ class BchatWelcomeServiceTest extends TestCase
                     'group_id_hash'         => hash('sha256', 'group_overflow'),
                     'epoch'                 => 1,
                     'welcome_message'       => $base64Welcome,
-                ]
+                ],
+                callerDeviceUuid: $initDev->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('PAYLOAD_SIZE_EXCEEDED', $e->getErrorCode());
@@ -290,7 +293,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -307,7 +310,8 @@ class BchatWelcomeServiceTest extends TestCase
                     'group_id_hash'         => hash('sha256', 'group_bad_b64'),
                     'epoch'                 => 1,
                     'welcome_message'       => '!!!NOT_VALID_BASE64_CHARACTERS@@@',
-                ]
+                ],
+                callerDeviceUuid: $initDev->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertContains($e->getErrorCode(), ['INVALID_BASE64_ENCODING', 'NON_CANONICAL_BASE64']);
@@ -323,7 +327,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -343,7 +347,8 @@ class BchatWelcomeServiceTest extends TestCase
                     'group_id_hash'         => hash('sha256', 'group_non_canonical'),
                     'epoch'                 => 1,
                     'welcome_message'       => $nonCanonicalBase64,
-                ]
+                ],
+                callerDeviceUuid: $initDev->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('NON_CANONICAL_BASE64', $e->getErrorCode());
@@ -360,7 +365,7 @@ class BchatWelcomeServiceTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
         $otherUser = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $otherDev = $this->createTestDevice($otherUser);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -380,7 +385,8 @@ class BchatWelcomeServiceTest extends TestCase
                     'group_id_hash'         => hash('sha256', 'group_foreign'),
                     'epoch'                 => 1,
                     'welcome_message'       => base64_encode('welcome_data'),
-                ]
+                ],
+                callerDeviceUuid: $initDev->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('KEY_PACKAGE_USER_MISMATCH', $e->getErrorCode());
@@ -396,7 +402,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDevOld = $this->createTestDevice($recipient, status: 'REVOKED');
         $recipDevActive = $this->createTestDevice($recipient, status: 'ACTIVE');
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -416,7 +422,8 @@ class BchatWelcomeServiceTest extends TestCase
                     'group_id_hash'         => hash('sha256', 'group_dev_mismatch'),
                     'epoch'                 => 1,
                     'welcome_message'       => base64_encode('welcome_data'),
-                ]
+                ],
+                callerDeviceUuid: $initDev->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('KEY_PACKAGE_DEVICE_MISMATCH', $e->getErrorCode());
@@ -432,7 +439,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -450,7 +457,8 @@ class BchatWelcomeServiceTest extends TestCase
                     'group_id_hash'         => hash('sha256', 'group_consumed'),
                     'epoch'                 => 1,
                     'welcome_message'       => base64_encode('welcome_data'),
-                ]
+                ],
+                callerDeviceUuid: $initDev->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('KEY_PACKAGE_ALREADY_CONSUMED', $e->getErrorCode());
@@ -466,7 +474,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient, assignmentStatus: 'DIBATALKAN');
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -483,7 +491,8 @@ class BchatWelcomeServiceTest extends TestCase
                     'group_id_hash'         => hash('sha256', 'group_inactive_assign'),
                     'epoch'                 => 1,
                     'welcome_message'       => base64_encode('welcome_data'),
-                ]
+                ],
+                callerDeviceUuid: $initDev->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('ASSIGNMENT_INACTIVE', $e->getErrorCode());
@@ -499,7 +508,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage1 = $this->createTestKeyPackage($recipient, $recipDev);
@@ -515,7 +524,8 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_first'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data_first'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
         // Publikasi kedua pada room yang sama harus ditolak
@@ -531,7 +541,8 @@ class BchatWelcomeServiceTest extends TestCase
                     'group_id_hash'         => hash('sha256', 'group_second'),
                     'epoch'                 => 1,
                     'welcome_message'       => base64_encode('welcome_data_second'),
-                ]
+                ],
+                callerDeviceUuid: $initDev->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('ACTIVE_WELCOME_OPERATION_EXISTS', $e->getErrorCode());
@@ -547,7 +558,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -561,7 +572,8 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_init_check'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
         $initMember = BchatRoomMember::where('room_id', $room->id)->where('user_id', $initiator->id)->first();
@@ -580,7 +592,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -596,7 +608,8 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => $groupIdHash,
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
         $room->refresh();
@@ -616,7 +629,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -631,12 +644,14 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_challenge_first'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode($rawWelcome),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
         $challengeResult = $this->service->issueOrRotateChallenge(
             requestingUser: $recipient,
-            roomUuid: $room->room_uuid
+            roomUuid: $room->room_uuid,
+            callerDeviceUuid: $recipDev->device_uuid
         );
 
         $this->assertEquals('success', $challengeResult['status']);
@@ -656,7 +671,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -670,15 +685,16 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_ttl_test'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
-        $firstChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $firstChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
 
         // Waktu maju 60 detik (Sisa TTL = 240 detik > 60 detik)
         Carbon::setTestNow(now()->addSeconds(60));
 
-        $secondChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $secondChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
 
         $this->assertEquals($firstChallenge['challenge_uuid'], $secondChallenge['challenge_uuid']);
         $this->assertEquals($firstChallenge['challenge_nonce'], $secondChallenge['challenge_nonce']);
@@ -693,7 +709,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -707,15 +723,16 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_ttl_1_60'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
-        $firstChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $firstChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
 
         // Waktu maju 4 menit 30 detik (Sisa TTL = 30 detik, berada pada rentang 1-60 detik)
         Carbon::setTestNow(now()->addSeconds(270));
 
-        $secondChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $secondChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
 
         // Tetap identik, rotasi prematur dilarang
         $this->assertEquals($firstChallenge['challenge_uuid'], $secondChallenge['challenge_uuid']);
@@ -731,7 +748,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -745,15 +762,16 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_rotation'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
-        $firstChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $firstChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
 
         // Waktu maju melewati 5 menit (5 menit 2 detik) -> Benar-benar expired
         Carbon::setTestNow(now()->addMinutes(5)->addSeconds(2));
 
-        $rotatedChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $rotatedChallenge = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
 
         // Generasi bertambah 1
         $this->assertEquals(2, $rotatedChallenge['challenge_generation']);
@@ -773,7 +791,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -787,18 +805,19 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_gen_mono'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
-        $gen1 = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $gen1 = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
         $this->assertEquals(1, $gen1['challenge_generation']);
 
         Carbon::setTestNow(now()->addMinutes(6));
-        $gen2 = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $gen2 = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
         $this->assertEquals(2, $gen2['challenge_generation']);
 
         Carbon::setTestNow(now()->addMinutes(6));
-        $gen3 = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $gen3 = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
         $this->assertEquals(3, $gen3['challenge_generation']);
     }
 
@@ -809,7 +828,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -826,13 +845,14 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => $groupIdHash,
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode($rawWelcome),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
-        $beforeRotation = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $beforeRotation = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
 
         Carbon::setTestNow(now()->addMinutes(6));
-        $afterRotation = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+        $afterRotation = $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
 
         $this->assertEquals($beforeRotation['welcome_operation_uuid'], $afterRotation['welcome_operation_uuid']);
         $this->assertEquals($beforeRotation['welcome_message'], $afterRotation['welcome_message']);
@@ -848,7 +868,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -862,7 +882,8 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_overflow_test'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
         $challenge = BchatWelcomeChallenge::where('room_id', $room->id)->first();
@@ -874,7 +895,7 @@ class BchatWelcomeServiceTest extends TestCase
         $this->expectException(BchatWelcomeException::class);
 
         try {
-            $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+            $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('CHALLENGE_GENERATION_OVERFLOW', $e->getErrorCode());
             $this->assertEquals(409, $e->getHttpStatus());
@@ -890,9 +911,9 @@ class BchatWelcomeServiceTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
         $otherUser = $this->createTestUser('mahasiswa');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
-        $this->createTestDevice($otherUser);
+        $otherDev = $this->createTestDevice($otherUser);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
 
@@ -905,12 +926,13 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_auth_test'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
         // 1. Inisiator mencoba meminta challenge
         try {
-            $this->service->issueOrRotateChallenge($initiator, $room->room_uuid);
+            $this->service->issueOrRotateChallenge($initiator, $room->room_uuid, $initDev->device_uuid);
             $this->fail('Inisiator seharusnya ditolak saat meminta challenge.');
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('INITIATOR_NOT_ALLOWED_CHALLENGE', $e->getErrorCode());
@@ -919,7 +941,7 @@ class BchatWelcomeServiceTest extends TestCase
 
         // 2. Pengguna lain bukan anggota mencoba meminta challenge
         try {
-            $this->service->issueOrRotateChallenge($otherUser, $room->room_uuid);
+            $this->service->issueOrRotateChallenge($otherUser, $room->room_uuid, $otherDev->device_uuid);
             $this->fail('Pengguna non-anggota seharusnya ditolak.');
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('UNAUTHORIZED_NOT_MEMBER', $e->getErrorCode());
@@ -934,7 +956,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -948,7 +970,8 @@ class BchatWelcomeServiceTest extends TestCase
                 'group_id_hash'         => hash('sha256', 'group_revoked_dev'),
                 'epoch'                 => 1,
                 'welcome_message'       => base64_encode('welcome_data'),
-            ]
+            ],
+            callerDeviceUuid: $initDev->device_uuid
         );
 
         // Cabut status aktif perangkat penerima
@@ -959,7 +982,7 @@ class BchatWelcomeServiceTest extends TestCase
         $this->expectException(BchatWelcomeException::class);
 
         try {
-            $this->service->issueOrRotateChallenge($recipient, $room->room_uuid);
+            $this->service->issueOrRotateChallenge($recipient, $room->room_uuid, $recipDev->device_uuid);
         } catch (BchatWelcomeException $e) {
             $this->assertEquals('RECIPIENT_DEVICE_NOT_ACTIVE', $e->getErrorCode());
             $this->assertEquals(422, $e->getHttpStatus());
@@ -974,7 +997,7 @@ class BchatWelcomeServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev);
@@ -990,7 +1013,8 @@ class BchatWelcomeServiceTest extends TestCase
                     'group_id_hash'         => hash('sha256', 'group_fail_rollback'),
                     'epoch'                 => 2, // Salah, harus 1
                     'welcome_message'       => base64_encode('welcome_data'),
-                ]
+                ],
+                callerDeviceUuid: $initDev->device_uuid
             );
             $this->fail('Harus gagal karena epoch tidak valid.');
         } catch (BchatWelcomeException $e) {

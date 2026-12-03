@@ -5,11 +5,11 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Api\Bchat;
 
 use App\Exceptions\BchatRoomSessionException;
+use App\Http\Controllers\Api\Bchat\Concerns\ResolvesBchatCallingDevice;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Bchat\BchatRoomSessionResource;
 use App\Models\BchatRoom;
 use App\Models\BchatRoomSession;
-use App\Models\BchatUserDevice;
 use App\Services\BchatRoomSessionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -18,6 +18,7 @@ use Throwable;
 
 class BchatRoomSessionController extends Controller
 {
+    use ResolvesBchatCallingDevice;
     public function __construct(
         protected readonly BchatRoomSessionService $sessionService
     ) {
@@ -39,9 +40,9 @@ class BchatRoomSessionController extends Controller
             ], 401);
         }
 
-        $deviceError = $this->validateActiveDevice($request, $user);
-        if ($deviceError instanceof JsonResponse) {
-            return $deviceError;
+        $callingDevice = $this->resolveCallingDeviceOrResponse($request, $user, 'Operasi sesi ditolak.');
+        if ($callingDevice instanceof JsonResponse) {
+            return $callingDevice;
         }
 
         $validated = $request->validate([
@@ -52,7 +53,8 @@ class BchatRoomSessionController extends Controller
             $session = $this->sessionService->createNextSession(
                 creator: $user,
                 roomOrUuid: $roomUuid,
-                groupIdHash: $validated['group_id_hash'] ?? null
+                groupIdHash: $validated['group_id_hash'] ?? null,
+                callerDeviceUuid: $callingDevice->device_uuid
             );
 
             return response()->json([
@@ -91,8 +93,18 @@ class BchatRoomSessionController extends Controller
             ], 401);
         }
 
+        $authorizedRoom = $this->resolveAuthorizedRoomForView($user, $roomUuid);
+        if ($authorizedRoom instanceof JsonResponse) {
+            return $authorizedRoom;
+        }
+
+        $deviceError = $this->validateActiveDevice($request, $user);
+        if ($deviceError instanceof JsonResponse) {
+            return $deviceError;
+        }
+
         try {
-            $sessions = $this->sessionService->getSessionHistory($roomUuid);
+            $sessions = $this->sessionService->getSessionHistory($authorizedRoom);
 
             return response()->json([
                 'status'  => 'success',
@@ -130,8 +142,18 @@ class BchatRoomSessionController extends Controller
             ], 401);
         }
 
+        $authorizedRoom = $this->resolveAuthorizedRoomForView($user, $roomUuid);
+        if ($authorizedRoom instanceof JsonResponse) {
+            return $authorizedRoom;
+        }
+
+        $deviceError = $this->validateActiveDevice($request, $user);
+        if ($deviceError instanceof JsonResponse) {
+            return $deviceError;
+        }
+
         try {
-            $session = $this->sessionService->getActiveSession($roomUuid);
+            $session = $this->sessionService->getActiveSession($authorizedRoom);
             if (!$session) {
                 return response()->json([
                     'status'     => 'error',
@@ -176,8 +198,18 @@ class BchatRoomSessionController extends Controller
             ], 401);
         }
 
+        $authorizedRoom = $this->resolveAuthorizedRoomForView($user, $roomUuid);
+        if ($authorizedRoom instanceof JsonResponse) {
+            return $authorizedRoom;
+        }
+
+        $deviceError = $this->validateActiveDevice($request, $user);
+        if ($deviceError instanceof JsonResponse) {
+            return $deviceError;
+        }
+
         try {
-            $session = $this->sessionService->getPendingSession($roomUuid);
+            $session = $this->sessionService->getPendingSession($authorizedRoom);
             if (!$session) {
                 return response()->json([
                     'status'     => 'error',
@@ -207,6 +239,40 @@ class BchatRoomSessionController extends Controller
     }
 
     /**
+     * Memastikan pemanggil (selain admin/non-anggota) diizinkan melihat metadata room.
+     */
+    protected function resolveAuthorizedRoomForView($user, string $roomUuid): BchatRoom|JsonResponse
+    {
+        $cleanUuid = strtolower(trim($roomUuid));
+        if (!Str::isUuid($cleanUuid)) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Ruang obrolan tidak ditemukan.',
+                'error_code' => 'ROOM_NOT_FOUND',
+            ], 404);
+        }
+
+        $room = BchatRoom::where('room_uuid', $cleanUuid)->first();
+        if (!$room) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Ruang obrolan tidak ditemukan.',
+                'error_code' => 'ROOM_NOT_FOUND',
+            ], 404);
+        }
+
+        if (!$user->can('view', $room)) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Anda tidak memiliki akses ke ruang obrolan ini.',
+                'error_code' => 'FORBIDDEN',
+            ], 403);
+        }
+
+        return $room;
+    }
+
+    /**
      * [GET /api/bchat/rooms/{roomUuid}/sessions/{sessionUuid}/welcome-challenge]
      *
      * Mengambil tantangan Welcome E2EE untuk sesi generasi tertentu oleh penerima.
@@ -222,9 +288,9 @@ class BchatRoomSessionController extends Controller
             ], 401);
         }
 
-        $deviceError = $this->validateActiveDevice($request, $user);
-        if ($deviceError instanceof JsonResponse) {
-            return $deviceError;
+        $callingDevice = $this->resolveCallingDeviceOrResponse($request, $user, 'Operasi sesi ditolak.');
+        if ($callingDevice instanceof JsonResponse) {
+            return $callingDevice;
         }
 
         $session = BchatRoomSession::with('room')
@@ -241,7 +307,8 @@ class BchatRoomSessionController extends Controller
         try {
             $data = $this->sessionService->getSessionWelcomeChallenge(
                 recipient: $user,
-                session: $session
+                session: $session,
+                callerDeviceUuid: $callingDevice->device_uuid
             );
 
             return response()->json([
@@ -280,9 +347,9 @@ class BchatRoomSessionController extends Controller
             ], 401);
         }
 
-        $deviceError = $this->validateActiveDevice($request, $user);
-        if ($deviceError instanceof JsonResponse) {
-            return $deviceError;
+        $callingDevice = $this->resolveCallingDeviceOrResponse($request, $user, 'Operasi sesi ditolak.');
+        if ($callingDevice instanceof JsonResponse) {
+            return $callingDevice;
         }
 
         $session = BchatRoomSession::with('room')
@@ -307,7 +374,8 @@ class BchatRoomSessionController extends Controller
             $challenge = $this->sessionService->publishSessionWelcome(
                 initiator: $user,
                 session: $session,
-                payloadData: $validated
+                payloadData: $validated,
+                callerDeviceUuid: $callingDevice->device_uuid
             );
 
             return response()->json([
@@ -351,9 +419,9 @@ class BchatRoomSessionController extends Controller
             ], 401);
         }
 
-        $deviceError = $this->validateActiveDevice($request, $user);
-        if ($deviceError instanceof JsonResponse) {
-            return $deviceError;
+        $callingDevice = $this->resolveCallingDeviceOrResponse($request, $user, 'Operasi sesi ditolak.');
+        if ($callingDevice instanceof JsonResponse) {
+            return $callingDevice;
         }
 
         $session = BchatRoomSession::with('room')
@@ -378,7 +446,8 @@ class BchatRoomSessionController extends Controller
                 session: $session,
                 payloadData: $validated,
                 ipAddress: $request->ip(),
-                userAgent: $request->userAgent()
+                userAgent: $request->userAgent(),
+                callerDeviceUuid: $callingDevice->device_uuid
             );
 
             return response()->json([
@@ -404,61 +473,11 @@ class BchatRoomSessionController extends Controller
     /**
      * Validasi status aktif dan tepercaya perangkat pemanggil.
      */
-    protected function validateActiveDevice(Request $request, $user): ?JsonResponse
+    protected function validateActiveDevice(Request $request, $user): BchatUserDevice|JsonResponse|null
     {
-        $requestDeviceUuid = $request->header('X-Bchat-Device-Uuid');
-        if ($requestDeviceUuid !== null && trim($requestDeviceUuid) !== '') {
-            $cleanUuid = strtolower(trim($requestDeviceUuid));
-            $device = BchatUserDevice::where('user_id', $user->id)
-                ->where('device_uuid', $cleanUuid)
-                ->first();
+        $deviceOrError = $this->resolveCallingDeviceOrResponse($request, $user, 'Operasi sesi ditolak.');
 
-            if (!$device || $device->status !== 'ACTIVE') {
-                return response()->json([
-                    'status'     => 'error',
-                    'message'    => 'Perangkat klien tidak valid atau telah dicabut (REVOKED). Operasi sesi ditolak.',
-                    'error_code' => 'DEVICE_NOT_ACTIVE',
-                ], 403);
-            }
-
-            if (!$device->is_trusted) {
-                return response()->json([
-                    'status'     => 'error',
-                    'message'    => 'Perangkat belum berstatus tepercaya. Lakukan pairing terlebih dahulu.',
-                    'error_code' => 'DEVICE_NOT_TRUSTED',
-                ], 403);
-            }
-
-            return null;
-        }
-
-        // Cek perangkat fallback
-        $hasActive = BchatUserDevice::where('user_id', $user->id)
-            ->where('status', 'ACTIVE')
-            ->exists();
-
-        if (!$hasActive) {
-            return response()->json([
-                'status'     => 'error',
-                'message'    => 'Pengguna tidak memiliki perangkat berstatus aktif. Operasi sesi ditolak.',
-                'error_code' => 'DEVICE_NOT_ACTIVE',
-            ], 403);
-        }
-
-        $hasTrusted = BchatUserDevice::where('user_id', $user->id)
-            ->where('status', 'ACTIVE')
-            ->where('is_trusted', true)
-            ->exists();
-
-        if (!$hasTrusted) {
-            return response()->json([
-                'status'     => 'error',
-                'message'    => 'Pengguna tidak memiliki perangkat tepercaya yang aktif. Lakukan pairing terlebih dahulu.',
-                'error_code' => 'DEVICE_NOT_TRUSTED',
-            ], 403);
-        }
-
-        return null;
+        return $deviceOrError instanceof JsonResponse ? $deviceOrError : null;
     }
 }
 

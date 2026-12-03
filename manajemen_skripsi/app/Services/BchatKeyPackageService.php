@@ -45,8 +45,12 @@ class BchatKeyPackageService
      *
      * @throws BchatKeyPackageException Jika validasi gagal, terjadi konflik, atau kesalahan transaksi
      */
-    public function uploadKeyPackages(User $user, string $deviceUuid, array $packages): array
-    {
+    public function uploadKeyPackages(
+        User $user,
+        string $deviceUuid,
+        array $packages,
+        ?string $headerDeviceUuid = null
+    ): array {
         // 1. Validasi batas ukuran total payload string Base64
         $totalBytes = 0;
         foreach ($packages as $pkg) {
@@ -81,13 +85,22 @@ class BchatKeyPackageService
             );
         }
 
-        // 3. Validasi format Device UUID
+        // 3. Validasi format Device UUID & konsistensi header X-Bchat-Device-Uuid (jika disertakan)
         $cleanDeviceUuid = strtolower(trim($deviceUuid));
         if (!Str::isUuid($cleanDeviceUuid)) {
             throw new BchatKeyPackageException(
                 'Format Device UUID harus berupa UUID v4 yang valid.',
                 'INVALID_DEVICE_UUID',
                 422
+            );
+        }
+
+        $effectiveHeaderUuid = $headerDeviceUuid ?? request()->header('X-Bchat-Device-Uuid');
+        if ($effectiveHeaderUuid !== null && trim($effectiveHeaderUuid) !== '' && strtolower(trim($effectiveHeaderUuid)) !== $cleanDeviceUuid) {
+            throw new BchatKeyPackageException(
+                'Header X-Bchat-Device-Uuid tidak cocok dengan device_uuid unggahan.',
+                'DEVICE_UUID_MISMATCH',
+                403
             );
         }
 
@@ -337,8 +350,11 @@ class BchatKeyPackageService
      *
      * @throws BchatKeyPackageException Jika otorisasi atau validasi kondisi ruang obrolan gagal
      */
-    public function fetchPartnerKeyPackage(User $user, string $roomUuid): array
-    {
+    public function fetchPartnerKeyPackage(
+        User $user,
+        string $roomUuid,
+        ?string $callerDeviceUuid = null
+    ): array {
         // 1. Validasi format Room UUID
         $cleanRoomUuid = strtolower(trim($roomUuid));
         if (!Str::isUuid($cleanRoomUuid)) {
@@ -382,6 +398,22 @@ class BchatKeyPackageService
                 403
             );
         }
+
+        // 4b. Otorisasi peran inisiator sebelum mengekspos status room / perangkat
+        if ($callerMember->role !== 'mahasiswa') {
+            throw new BchatKeyPackageException(
+                'Hanya inisiator ruang obrolan (mahasiswa) yang diizinkan mengambil KeyPackage partner.',
+                'NOT_ROOM_INITIATOR',
+                403
+            );
+        }
+
+        // 4c. Verifikasi perangkat aktif & tepercaya milik pemanggil (fail-closed, sebelum INVALID_ROOM_STATUS)
+        $this->ensureVerifiedCallerDevice(
+            $user,
+            $callerDeviceUuid,
+            'Pengambilan KeyPackage partner ditolak.'
+        );
 
         // 5. Verifikasi status lifecycle room (diizinkan pada PENDING_WELCOME_ACK atau room ACTIVE dengan sesi PENDING)
         $hasPendingSession = $room->sessions()->where('status', 'PENDING')->exists();
@@ -428,39 +460,7 @@ class BchatKeyPackageService
             );
         }
 
-        // 8. Otorisasi peran inisiator: pada inisiasi proposal, mahasiswa adalah inisiator default
-        // Dosen sebagai penerima default dilarang mengambil paket sebelum Welcome diterbitkan
-        if ($callerMember->role !== 'mahasiswa') {
-            throw new BchatKeyPackageException(
-                'Hanya inisiator ruang obrolan (mahasiswa) yang diizinkan mengambil KeyPackage partner.',
-                'NOT_ROOM_INITIATOR',
-                403
-            );
-        }
-
-        // 8b. Verifikasi perangkat aktif milik pemanggil (inisiator)
-        $callerDeviceQuery = BchatUserDevice::where('user_id', $user->id);
-        $requestDeviceUuid = request()->header('X-Bchat-Device-Uuid');
-        if ($requestDeviceUuid !== null && trim($requestDeviceUuid) !== '') {
-            $callerDeviceQuery->where('device_uuid', strtolower(trim($requestDeviceUuid)));
-        }
-        $callerDevice = $callerDeviceQuery->where('status', 'ACTIVE')->first();
-
-        if (!$callerDevice && BchatUserDevice::where('user_id', $user->id)->exists()) {
-            throw new BchatKeyPackageException(
-                'Perangkat pemanggil tidak aktif atau telah dicabut (REVOKED).',
-                'CALLER_DEVICE_NOT_ACTIVE',
-                403
-            );
-        }
-
-        if ($callerDevice && !$callerDevice->is_trusted) {
-            throw new BchatKeyPackageException(
-                'Perangkat pemanggil belum berstatus tepercaya. Lakukan pairing terlebih dahulu.',
-                'DEVICE_NOT_TRUSTED',
-                403
-            );
-        }
+        // 8. Peran inisiator dan perangkat pemanggil telah tervalidasi pada langkah 4b & 4c
 
         // 9. Verifikasi ketersediaan perangkat aktif dan tepercaya milik mitra
         $partnerId = (int) $partnerMember->user_id;
@@ -472,14 +472,11 @@ class BchatKeyPackageService
             ?? BchatUserDevice::where('user_id', $partnerId)
                 ->where('status', 'ACTIVE')
                 ->where('is_trusted', true)
-                ->first()
-            ?? BchatUserDevice::where('user_id', $partnerId)
-                ->where('status', 'ACTIVE')
                 ->first();
 
         if (!$partnerDevice) {
             throw new BchatKeyPackageException(
-                'Perangkat aktif mitra bimbingan tidak ditemukan.',
+                'Perangkat aktif dan tepercaya mitra bimbingan tidak ditemukan.',
                 'PARTNER_DEVICE_NOT_ACTIVE',
                 422
             );
@@ -527,8 +524,12 @@ class BchatKeyPackageService
     /**
      * Mengambil satu KeyPackage aktif milik perangkat spesifik anggota room (untuk Multi-Device Commit Relay).
      */
-    public function fetchDeviceKeyPackage(User $user, string $roomUuid, string $deviceUuid): array
-    {
+    public function fetchDeviceKeyPackage(
+        User $user,
+        string $roomUuid,
+        string $deviceUuid,
+        ?string $callerDeviceUuid = null
+    ): array {
         $cleanRoomUuid = strtolower(trim($roomUuid));
         if (!Str::isUuid($cleanRoomUuid)) {
             throw new BchatKeyPackageException('Format Room UUID tidak valid.', 'INVALID_ROOM_UUID', 422);
@@ -539,7 +540,9 @@ class BchatKeyPackageService
             throw new BchatKeyPackageException('Format Device UUID tidak valid.', 'INVALID_DEVICE_UUID', 422);
         }
 
-        $room = BchatRoom::where('room_uuid', $cleanRoomUuid)->first();
+        $room = BchatRoom::with(['penugasanPembimbing'])
+            ->where('room_uuid', $cleanRoomUuid)
+            ->first();
         if (!$room) {
             throw new BchatKeyPackageException('Ruang obrolan tidak ditemukan.', 'ROOM_NOT_FOUND', 404);
         }
@@ -550,6 +553,38 @@ class BchatKeyPackageService
             ->exists();
         if (!$isCallerMember) {
             throw new BchatKeyPackageException('Pengguna bukan anggota aktif pada ruang obrolan ini.', 'UNAUTHORIZED_NOT_MEMBER', 403);
+        }
+
+        $penugasan = $room->penugasanPembimbing;
+        if (!$penugasan || $penugasan->status_penugasan !== 'AKTIF') {
+            throw new BchatKeyPackageException(
+                'Penugasan pembimbing akademik untuk ruang obrolan ini tidak aktif.',
+                'ASSIGNMENT_INACTIVE',
+                403
+            );
+        }
+
+        // Verifikasi perangkat pemanggil secara fail-closed sebelum mengekspos status ruang obrolan
+        $this->ensureVerifiedCallerDevice(
+            $user,
+            $callerDeviceUuid,
+            'Pengambilan KeyPackage perangkat ditolak.'
+        );
+
+        if (in_array($room->status, ['ARCHIVED_READONLY', 'TERMINATED', 'SUSPENDED'], true)) {
+            throw new BchatKeyPackageException(
+                'Pengambilan KeyPackage perangkat tidak diizinkan pada ruang obrolan yang diarsipkan atau ditutup.',
+                'INVALID_ROOM_STATUS',
+                403
+            );
+        }
+
+        if ($room->status !== 'ACTIVE' || !$user->can('view', $room)) {
+            throw new BchatKeyPackageException(
+                'Pengambilan KeyPackage perangkat hanya diizinkan pada ruang obrolan aktif.',
+                'INVALID_ROOM_STATUS',
+                409
+            );
         }
 
         $targetDevice = BchatUserDevice::where('device_uuid', $cleanDeviceUuid)->first();
@@ -582,6 +617,38 @@ class BchatKeyPackageService
             'key_package_hash' => (string) $kp->key_package_hash,
             'key_package_data' => base64_encode((string) $rawBlob),
         ];
+    }
+
+    /**
+     * Memastikan pemanggil menyertakan perangkat ACTIVE & is_trusted secara fail-closed.
+     *
+     * @throws BchatKeyPackageException
+     */
+    protected function ensureVerifiedCallerDevice(
+        User $user,
+        ?string $callerDeviceUuid,
+        string $contextMessage
+    ): BchatUserDevice {
+        try {
+            return BchatDeviceService::requireVerifiedDevice(
+                user: $user,
+                rawDeviceUuid: $callerDeviceUuid ?? request()->header('X-Bchat-Device-Uuid'),
+                requireTrusted: true,
+                inactiveErrorCode: 'CALLER_DEVICE_NOT_ACTIVE',
+                inactiveHttpStatus: 403,
+                missingHeaderHttpStatus: 403,
+                missingHeaderErrorCode: 'CALLER_DEVICE_NOT_ACTIVE',
+                untrustedErrorCode: 'DEVICE_NOT_TRUSTED',
+                inactiveMessagePrefix: $contextMessage
+            );
+        } catch (\App\Exceptions\BchatDeviceException $e) {
+            throw new BchatKeyPackageException(
+                $e->getMessage(),
+                $e->getErrorCode(),
+                $e->getHttpStatus(),
+                $e
+            );
+        }
     }
 }
 

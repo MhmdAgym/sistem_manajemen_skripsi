@@ -16,8 +16,10 @@ export type WorkerRpcAction =
   | 'GENERATE_KEY_PACKAGE'
   | 'CREATE_GROUP'
   | 'COMMIT_ADD_MEMBER'
+  | 'COMMIT_REMOVE_MEMBER'
   | 'JOIN_WELCOME'
   | 'PROCESS_COMMIT'
+  | 'INSPECT_GROUP_MEMBERS'
   | 'ENCRYPT_MESSAGE'
   | 'DECRYPT_MESSAGE'
   | 'RESTORE_GROUP_STATE'
@@ -48,10 +50,20 @@ export interface GenerateKeyPackagePayload {
   fencing?: FencingRpcInput;
 }
 
+export interface MlsSessionTransitionContext {
+  targetSessionUuid: string;
+  targetSessionGeneration: number;
+  expectedFloorSequence?: number;
+}
+
 export interface CreateGroupPayload {
   roomUuid: string;
   deviceUuid?: string;
   fencing?: FencingRpcInput;
+  expectedPreviousRevision?: string | null;
+  sessionUuid?: string;
+  sessionGeneration?: number;
+  sessionTransition?: MlsSessionTransitionContext;
 }
 
 export interface CommitAddMemberPayload {
@@ -62,6 +74,31 @@ export interface CommitAddMemberPayload {
   deviceUuid?: string;
   roomUuid?: string;
   fencing?: FencingRpcInput;
+  sessionUuid?: string;
+  sessionGeneration?: number;
+  sessionTransition?: MlsSessionTransitionContext;
+}
+
+export interface VerifiedLegacyKeyPackageHintInput {
+  deviceUuid: string;
+  publicKeyPackageBase64: string;
+}
+
+export interface CommitRemoveMemberPayload {
+  targetDeviceUuid: string;
+  roomUuid?: string;
+  deviceUuid?: string;
+  fencing?: FencingRpcInput;
+  clientMessageUuidCommit?: string;
+  operationId?: string;
+  sessionUuid?: string;
+  sessionGeneration?: number;
+  sessionTransition?: MlsSessionTransitionContext;
+  verifiedLegacyKeyPackages?: VerifiedLegacyKeyPackageHintInput[];
+}
+
+export interface InspectGroupMembersPayload {
+  roomUuid?: string;
 }
 
 export interface JoinWelcomePayload {
@@ -71,6 +108,10 @@ export interface JoinWelcomePayload {
   deviceUuid?: string;
   fencing?: FencingRpcInput;
   isRecovery?: boolean;
+  expectedPreviousRevision?: string | null;
+  sessionUuid?: string;
+  sessionGeneration?: number;
+  sessionTransition?: MlsSessionTransitionContext;
 }
 
 export interface ProcessCommitPayload {
@@ -81,6 +122,10 @@ export interface ProcessCommitPayload {
   expectedFromEpoch?: string;
   expectedToEpoch?: string;
   commitUuid?: string;
+  expectedCommitType?: 'ADD' | 'REMOVE';
+  expectedRemovedDeviceUuid?: string | null;
+  expectedRemovedLeafIndex?: number | null;
+  verifiedLegacyKeyPackages?: VerifiedLegacyKeyPackageHintInput[];
 }
 
 export interface EncryptMessagePayload {
@@ -176,6 +221,25 @@ export interface CommitAddMemberResult {
   stateRevision?: string;
 }
 
+export interface CommitRemoveMemberResult {
+  commitWireBase64: string;
+  removedDeviceUuid: string;
+  removedLeafIndex: number;
+  mappingSource: 'leaf_extension' | 'verified_key_package';
+  clientMessageUuidCommit: string;
+  operationId: string;
+  epoch: string;
+  stateRevision: string;
+}
+
+export interface InspectGroupMembersResult {
+  groupActiveStateKind: 'active' | 'suspendedPendingReinit' | 'removedFromGroup';
+  members: Array<{
+    leafIndex: number;
+    deviceUuid: string | null;
+  }>;
+}
+
 export interface JoinWelcomeResult {
   epoch: string;
   groupIdHash: string;
@@ -188,6 +252,10 @@ export interface ProcessCommitResult {
   epoch: string;
   stateRevision: string;
   actionTaken: string;
+  selfRemoved?: boolean;
+  groupActiveStateKind?: 'active' | 'suspendedPendingReinit' | 'removedFromGroup';
+  removalVerified?: boolean;
+  removedLeafIndex?: number | null;
 }
 
 export interface EncryptMessageResult {
@@ -259,6 +327,9 @@ export interface RestoreGroupStateResult {
   quarantineReason?: string;
   message?: string;
   lastProcessedSequence?: number;
+  sessionUuid?: string | null;
+  sessionGeneration?: number | null;
+  groupActiveStateKind?: 'active' | 'suspendedPendingReinit' | 'removedFromGroup';
 }
 
 export interface DeriveAttachmentKeyResult {

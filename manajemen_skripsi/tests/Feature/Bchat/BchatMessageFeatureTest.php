@@ -64,6 +64,25 @@ class BchatMessageFeatureTest extends TestCase
         ]);
     }
 
+    private function createTestDevice(User $user, string $status = 'ACTIVE'): BchatUserDevice
+    {
+        $keypair = sodium_crypto_sign_keypair();
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+
+        return BchatUserDevice::create([
+            'user_id'                => $user->id,
+            'device_uuid'            => (string) Str::uuid(),
+            'device_name'            => 'Feature Test Browser Device',
+            'key_version'            => 1,
+            'public_key'             => bin2hex($publicKey),
+            'public_key_fingerprint' => hash('sha256', $publicKey),
+            'status'                 => $status,
+            'is_trusted'             => ($status === 'ACTIVE'),
+            'trusted_at'             => ($status === 'ACTIVE') ? now() : null,
+            'last_active_at'         => now(),
+        ]);
+    }
+
     private function createActiveRoomWithMembers(
         User $initiator,
         User $recipient,
@@ -157,13 +176,15 @@ class BchatMessageFeatureTest extends TestCase
 
         $mhs = $this->createTestUser('mahasiswa');
         $dosen = $this->createTestUser('dosen');
+        $mhsDev = $this->createTestDevice($mhs);
         $room = $this->createActiveRoomWithMembers($mhs, $dosen);
 
         Sanctum::actingAs($mhs);
 
         $payload = $this->generatePayload('test_mls_application_message');
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
 
         $response->assertStatus(201)
             ->assertJson([
@@ -226,10 +247,12 @@ class BchatMessageFeatureTest extends TestCase
         $room = $this->createActiveRoomWithMembers($mhs, $dosen);
 
         Sanctum::actingAs($outsider);
+        $outsiderDev = $this->createTestDevice($outsider);
 
         $payload = $this->generatePayload();
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $outsiderDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
 
         $response->assertStatus(403)
             ->assertJson([
@@ -244,12 +267,14 @@ class BchatMessageFeatureTest extends TestCase
         $dosen = $this->createTestUser('dosen');
         // Room status PENDING_WELCOME_ACK
         $room = $this->createActiveRoomWithMembers($mhs, $dosen, 'AKTIF', 'PENDING_WELCOME_ACK');
+        $mhsDev = $this->createTestDevice($mhs);
 
         Sanctum::actingAs($mhs);
 
         $payload = $this->generatePayload();
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
 
         $response->assertStatus(403)
             ->assertJson([
@@ -263,6 +288,7 @@ class BchatMessageFeatureTest extends TestCase
         $mhs = $this->createTestUser('mahasiswa');
         $dosen = $this->createTestUser('dosen');
         $room = $this->createActiveRoomWithMembers($mhs, $dosen);
+        $mhsDev = $this->createTestDevice($mhs);
 
         Sanctum::actingAs($mhs);
 
@@ -270,7 +296,8 @@ class BchatMessageFeatureTest extends TestCase
         // Tamper hash
         $payload['payload_hash_sha256'] = str_repeat('a', 64);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
 
         $response->assertStatus(422)
             ->assertJsonValidationErrors(['payload_hash_sha256']);
@@ -281,18 +308,22 @@ class BchatMessageFeatureTest extends TestCase
         $mhs = $this->createTestUser('mahasiswa');
         $dosen = $this->createTestUser('dosen');
         $room = $this->createActiveRoomWithMembers($mhs, $dosen);
+        $mhsDev = $this->createTestDevice($mhs);
+        $dosDev = $this->createTestDevice($dosen);
 
         Sanctum::actingAs($mhs);
 
         $payload1 = $this->generatePayload('first_message');
-        $res1 = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload1);
+        $res1 = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload1);
         $res1->assertStatus(201);
         $this->assertEquals(1, $res1->json('data.server_sequence'));
 
         Sanctum::actingAs($dosen);
 
         $payload2 = $this->generatePayload('second_reply');
-        $res2 = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload2);
+        $res2 = $this->withHeader('X-Bchat-Device-Uuid', $dosDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload2);
         $res2->assertStatus(201);
         $this->assertEquals(2, $res2->json('data.server_sequence'));
 
@@ -304,17 +335,20 @@ class BchatMessageFeatureTest extends TestCase
         $mhs = $this->createTestUser('mahasiswa');
         $dosen = $this->createTestUser('dosen');
         $room = $this->createActiveRoomWithMembers($mhs, $dosen);
+        $mhsDev = $this->createTestDevice($mhs);
 
         Sanctum::actingAs($mhs);
 
         $payload = $this->generatePayload('idempotent_test_message');
 
         // Pengiriman pertama
-        $res1 = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
+        $res1 = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
         $res1->assertStatus(201);
 
         // Pengiriman ulang identik (retry aman)
-        $res2 = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
+        $res2 = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload);
         $res2->assertStatus(200)
             ->assertJson([
                 'status'  => 'success',
@@ -334,18 +368,21 @@ class BchatMessageFeatureTest extends TestCase
         $mhs = $this->createTestUser('mahasiswa');
         $dosen = $this->createTestUser('dosen');
         $room = $this->createActiveRoomWithMembers($mhs, $dosen);
+        $mhsDev = $this->createTestDevice($mhs);
 
         Sanctum::actingAs($mhs);
 
         $payloadOriginal = $this->generatePayload('original_message_body');
-        $res1 = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payloadOriginal);
+        $res1 = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payloadOriginal);
         $res1->assertStatus(201);
 
         // Kirim payload berbeda dengan UUID sama
         $payloadModified = $this->generatePayload('tampered_different_body');
         $payloadModified['message_uuid'] = $payloadOriginal['message_uuid'];
 
-        $res2 = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payloadModified);
+        $res2 = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payloadModified);
         $res2->assertStatus(409)
             ->assertJson([
                 'status'     => 'error',
@@ -358,28 +395,33 @@ class BchatMessageFeatureTest extends TestCase
         $mhs = $this->createTestUser('mahasiswa');
         $dosen = $this->createTestUser('dosen');
         $room = $this->createActiveRoomWithMembers($mhs, $dosen);
+        $mhsDev = $this->createTestDevice($mhs);
 
         Sanctum::actingAs($mhs);
 
         for ($i = 1; $i <= 3; $i++) {
             $payload = $this->generatePayload("message_number_{$i}");
-            $this->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload)->assertStatus(201);
+            $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+                ->postJson("/api/bchat/rooms/{$room->room_uuid}/messages", $payload)->assertStatus(201);
         }
 
         // Ambil semua pesan
-        $resAll = $this->getJson("/api/bchat/rooms/{$room->room_uuid}/messages");
+        $resAll = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->getJson("/api/bchat/rooms/{$room->room_uuid}/messages");
         $resAll->assertStatus(200)
             ->assertJsonCount(3, 'data');
 
         // Ambil dengan cursor after_sequence=1
-        $resAfter1 = $this->getJson("/api/bchat/rooms/{$room->room_uuid}/messages?after_sequence=1");
+        $resAfter1 = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->getJson("/api/bchat/rooms/{$room->room_uuid}/messages?after_sequence=1");
         $resAfter1->assertStatus(200)
             ->assertJsonCount(2, 'data');
         $this->assertEquals(2, $resAfter1->json('data.0.server_sequence'));
         $this->assertEquals(3, $resAfter1->json('data.1.server_sequence'));
 
         // Ambil dengan limit 1
-        $resLimit1 = $this->getJson("/api/bchat/rooms/{$room->room_uuid}/messages?after_sequence=2&limit=1");
+        $resLimit1 = $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->getJson("/api/bchat/rooms/{$room->room_uuid}/messages?after_sequence=2&limit=1");
         $resLimit1->assertStatus(200)
             ->assertJsonCount(1, 'data');
         $this->assertEquals(3, $resLimit1->json('data.0.server_sequence'));
@@ -393,8 +435,10 @@ class BchatMessageFeatureTest extends TestCase
         $room = $this->createActiveRoomWithMembers($mhs, $dosen);
 
         Sanctum::actingAs($outsider);
+        $outsiderDev = $this->createTestDevice($outsider);
 
-        $response = $this->getJson("/api/bchat/rooms/{$room->room_uuid}/messages");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $outsiderDev->device_uuid)
+            ->getJson("/api/bchat/rooms/{$room->room_uuid}/messages");
 
         $response->assertStatus(403)
             ->assertJson([

@@ -242,11 +242,13 @@ class BchatTrustedPairingHardeningFeatureTest extends TestCase
         string $channelName,
         string $socketId = '1234.5678'
     ): \Illuminate\Testing\TestResponse {
-        $challengeRes = $this->actingAs($user, 'sanctum')->postJson('/api/bchat/broadcasting/challenge', [
-            'device_uuid'  => $deviceUuid,
-            'socket_id'    => $socketId,
-            'channel_name' => $channelName,
-        ]);
+        $challengeRes = $this->actingAs($user, 'sanctum')
+            ->withHeader('X-Bchat-Device-Uuid', $deviceUuid)
+            ->postJson('/api/bchat/broadcasting/challenge', [
+                'device_uuid'  => $deviceUuid,
+                'socket_id'    => $socketId,
+                'channel_name' => $channelName,
+            ]);
 
         if ($challengeRes->status() !== 201) {
             return $this->actingAs($user, 'sanctum')

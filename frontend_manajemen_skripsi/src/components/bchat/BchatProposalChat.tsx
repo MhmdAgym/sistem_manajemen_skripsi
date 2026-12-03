@@ -47,6 +47,7 @@ import {
   fetchRoomDetail,
   getDeviceStatus,
   fetchPendingCommits,
+  BchatApiError,
 } from '@/lib/bchat/api/bchat-api-client';
 import type {
   BchatRoomSummary,
@@ -68,8 +69,10 @@ import {
   evaluateActiveRoomFoundState,
   shouldPollIncomingHistoryTransfers,
   checkAndInitiateMultiDeviceCommitRelayFlow,
+  initiateRemoveDeviceCommitRelayFlow,
   processPendingCommitRelayFlow,
   recoverActiveWelcomeFlow,
+  syncSubsequentCommitsFlow,
   BchatHandshakeCoordinatorError,
 } from '@/lib/bchat/handshake/bchat-handshake-coordinator';
 import type {
@@ -247,7 +250,13 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
   } | null>(null);
   const [hasLocalGroupState, setHasLocalGroupState] = useState<boolean>(false);
   const hasLocalGroupStateRef = useRef<boolean>(false);
+  const [isRemovedFromGroup, setIsRemovedFromGroup] = useState<boolean>(false);
+  const isRemovedFromGroupRef = useRef<boolean>(false);
   const [isTransitioningEpoch, setIsTransitioningEpoch] = useState<boolean>(false);
+  const [sessionDivergenceInfo, setSessionDivergenceInfo] = useState<{
+    reason: string;
+    canInitiateNewSession: boolean;
+  } | null>(null);
   const isTransitioningEpochRef = useRef<boolean>(false);
   const commitRelayInProgressRef = useRef<boolean>(false);
   const hasAttemptedRecoveryRef = useRef<boolean>(false);
@@ -337,6 +346,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
     setConnectionStatus('INITIALIZING');
     setStatusDetail('Mendeteksi perangkat aktif...');
     setInitError(null);
+    setSessionDivergenceInfo(null);
     setWaitingState(null);
     setIsUnrecoverableActiveRoom(false);
     setUnrecoverableMode('NONE');
@@ -406,7 +416,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
 
       // 2. Ambil Daftar Room B-CHAT dari REST API
       setStatusDetail('Mengambil data ruang bimbingan...');
-      const roomsRes = await fetchRooms();
+      const roomsRes = await fetchRooms(activeDevUuid);
       if (sessionIdRef.current !== currentSessionId) return;
       const allRooms = roomsRes.data || [];
       const proposalRooms = allRooms.filter((r) => r.tahap?.toLowerCase() === 'proposal');
@@ -465,7 +475,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       setStatusDetail('Mengambil status ruang obrolan...');
       let detailRes;
       try {
-        detailRes = await fetchRoomDetail(roomUuid);
+        detailRes = await fetchRoomDetail(roomUuid, activeDevUuid);
       } catch (apiErr: any) {
         if (sessionIdRef.current !== currentSessionId) return;
         setConnectionStatus('ERROR');
@@ -556,7 +566,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             return;
           }
           try {
-            const checkRes = await fetchRoomDetail(roomUuid);
+            const checkRes = await fetchRoomDetail(roomUuid, activeDevUuid);
             if (sessionIdRef.current !== currentSessionId) return;
             const updated = checkRes.data;
 
@@ -634,7 +644,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             if (sessionIdRef.current !== currentSessionId) return;
 
             // Refresh status room setelah publikasi Welcome
-            const refreshedDetail = await fetchRoomDetail(roomUuid);
+            const refreshedDetail = await fetchRoomDetail(roomUuid, activeDevUuid);
             if (sessionIdRef.current !== currentSessionId) return;
             currentDetail = refreshedDetail.data;
             setRoomDetail(currentDetail);
@@ -697,7 +707,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             if (sessionIdRef.current !== currentSessionId) return;
 
             // Refresh status room setelah ACK terkirim
-            const refreshedDetail = await fetchRoomDetail(roomUuid);
+            const refreshedDetail = await fetchRoomDetail(roomUuid, activeDevUuid);
             if (sessionIdRef.current !== currentSessionId) return;
             currentDetail = refreshedDetail.data;
             setRoomDetail(currentDetail);
@@ -828,7 +838,55 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
           outboxMessages,
         });
 
-        if (foundDecision.action === 'AWAIT_PARTNER_SESSION_ACK') {
+        if (foundDecision.action === 'COMPLETE_PENDING_SESSION_WELCOME_ACK') {
+          setStatusDetail(`Memproses Welcome sesi baru Generasi #${foundDecision.generationNumber}...`);
+          try {
+            await completePendingSessionHandshakeFlow(
+              workerClient,
+              roomUuid,
+              activeDevUuid,
+              {
+                fencing,
+                userId: Number(currentUser.id),
+                expectedSessionUuid: foundDecision.sessionUuid,
+              }
+            );
+            const refreshedDetailRes = await fetchRoomDetail(roomUuid, activeDevUuid);
+            if (sessionIdRef.current !== currentSessionId) return;
+            currentDetail = refreshedDetailRes.data;
+            setRoomDetail(currentDetail);
+            restoreRes = await workerClient.restoreGroupState({
+              roomUuid,
+              deviceUuid: activeDevUuid,
+              fencing,
+            });
+            if (sessionIdRef.current !== currentSessionId) return;
+
+            const activeUuidAfterAck = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
+            const restoredUuidAfterAck = restoreRes.sessionUuid?.toLowerCase() ?? null;
+            if (
+              restoreRes.status !== 'FOUND' ||
+              String(restoreRes.epoch) !== '1' ||
+              (restoredUuidAfterAck && activeUuidAfterAck && restoredUuidAfterAck !== activeUuidAfterAck)
+            ) {
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setSessionDivergenceInfo({
+                reason: 'Sinkronisasi GroupState sesi baru belum konsisten setelah Welcome ACK.',
+                canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+              });
+              return;
+            }
+          } catch (ackErr: any) {
+            setHasLocalGroupState(false);
+            hasLocalGroupStateRef.current = false;
+            setSessionDivergenceInfo({
+              reason: ackErr?.message || 'Gagal menyelesaikan Welcome ACK sesi baru.',
+              canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+            });
+            return;
+          }
+        } else if (foundDecision.action === 'AWAIT_PARTNER_SESSION_ACK') {
           setHasLocalGroupState(false);
           setWaitingState({
             type: 'AWAIT_PARTNER_ACK',
@@ -866,45 +924,271 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
           return;
         }
 
-        setHasLocalGroupState(true);
-        hasLocalGroupStateRef.current = true;
+        let localEpoch = parseInt(String(restoreRes.epoch), 10);
+        const serverEpoch = parseInt(String(currentDetail.current_epoch), 10);
+        let activeSessionUuid = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
+        let restoredSessionUuid = restoreRes.sessionUuid?.toLowerCase() ?? null;
+        const hasSessionMismatch = Boolean(
+          restoredSessionUuid && activeSessionUuid && restoredSessionUuid !== activeSessionUuid
+        );
 
-        // Periksa apakah terdapat transisi Commit Relay Opsi B yang sedang berlangsung
-        try {
-          const pendingCommitsRes = await fetchPendingCommits(roomUuid, activeDevUuid);
-          const pendingCommits = pendingCommitsRes.data || [];
-          const activeTransition = pendingCommits.find((c) => c.status === 'PENDING_ACKS');
-          if (activeTransition) {
-            setIsTransitioningEpoch(true);
-            await processPendingCommitRelayFlow(
-              workerClient,
-              roomUuid,
-              activeDevUuid,
-              { fencing, activeSessionUuid: currentDetail.active_session?.session_uuid, userId: Number(currentUser.id) }
+        // Bila GroupState sesi aktif saat ini sudah berstatus removedFromGroup, hentikan pengiriman & handshake
+        // tetapi pertahankan pemuatan riwayat lokal terenkripsi (Read-Only).
+        if (restoreRes.groupActiveStateKind === 'removedFromGroup' && !hasSessionMismatch) {
+          setIsRemovedFromGroup(true);
+          isRemovedFromGroupRef.current = true;
+          setHasLocalGroupState(false);
+          hasLocalGroupStateRef.current = false;
+          setIsTransitioningEpoch(false);
+          setSessionDivergenceInfo(null);
+          setStatusDetail('Perangkat ini telah dicabut dari sesi B-CHAT aktif');
+        } else {
+          setIsRemovedFromGroup(false);
+          isRemovedFromGroupRef.current = false;
+
+        // Jika terjadi ketidakcocokan sesi atau epoch, periksa terlebih dahulu apakah ada Welcome
+        // Commit Relay (PENDING_ACKS atau ACTIVE) yang menargetkan perangkat ini agar dapat bergabung.
+        let isDiverged = false;
+        let divergenceReason = '';
+
+        if (hasSessionMismatch || (!isNaN(localEpoch) && !isNaN(serverEpoch) && localEpoch !== serverEpoch)) {
+          try {
+            const commitCheckRes = await fetchPendingCommits(roomUuid, activeDevUuid, undefined, true);
+            const allRoomCommits = commitCheckRes.data || [];
+            const pendingRelayForMe = allRoomCommits.find(
+              (c) =>
+                c.status === 'PENDING_ACKS' &&
+                c.added_device_uuid?.toLowerCase() === activeDevUuid.toLowerCase()
             );
-          } else {
-            // Jika tidak ada transisi berjalan, cek apakah ada perangkat kedua terverifikasi yang perlu di-relay (Opsi B)
-            if (!commitRelayInProgressRef.current) {
-              commitRelayInProgressRef.current = true;
-              checkAndInitiateMultiDeviceCommitRelayFlow(
+            const activeRelayForMe = allRoomCommits.find(
+              (c) =>
+                c.status === 'ACTIVE' &&
+                c.added_device_uuid?.toLowerCase() === activeDevUuid.toLowerCase() &&
+                !!(c as any).welcome_wire_base64
+            );
+
+            if (pendingRelayForMe) {
+              setStatusDetail('Memproses Welcome Commit Relay untuk sinkronisasi sesi aktif...');
+              const relayRes = await processPendingCommitRelayFlow(
                 workerClient,
                 roomUuid,
                 activeDevUuid,
-                { fencing, userId: Number(currentUser.id) }
-              ).then((initResult) => {
-                if (initResult.initiated) {
-                  setIsTransitioningEpoch(true);
-                  setStatusDetail('Menerbitkan transisi penambahan perangkat multi-device (MLS Commit)...');
+                { fencing, activeSessionUuid: currentDetail.active_session?.session_uuid, userId: Number(currentUser.id) }
+              );
+              if (relayRes.processed) {
+                const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                if (refreshed?.data && sessionIdRef.current === currentSessionId) {
+                  currentDetail = refreshed.data;
+                  setRoomDetail(currentDetail);
+                  activeSessionUuid = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
                 }
-              }).catch((_initErr) => {
-                // Abaikan kesalahan inisiasi jika prasyarat belum terpenuhi
-              }).finally(() => {
-                commitRelayInProgressRef.current = false;
-              });
+                restoreRes = await workerClient.restoreGroupState({
+                  roomUuid,
+                  deviceUuid: activeDevUuid,
+                  fencing,
+                });
+                localEpoch = restoreRes.status === 'FOUND' ? parseInt(String(restoreRes.epoch), 10) : NaN;
+                restoredSessionUuid = restoreRes.status === 'FOUND' ? (restoreRes.sessionUuid?.toLowerCase() ?? null) : null;
+              }
+            } else if (activeRelayForMe && (hasSessionMismatch || !restoredSessionUuid)) {
+              const recRes = await recoverActiveWelcomeFlow(
+                workerClient,
+                roomUuid,
+                activeDevUuid,
+                {
+                  fencing,
+                  activeSessionUuid: currentDetail.active_session?.session_uuid,
+                  expectedEpoch: parseInt(String(currentDetail.current_epoch), 10),
+                }
+              );
+              if (recRes.recovered) {
+                const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                if (refreshed?.data && sessionIdRef.current === currentSessionId) {
+                  currentDetail = refreshed.data;
+                  setRoomDetail(currentDetail);
+                  activeSessionUuid = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
+                }
+                restoreRes = await workerClient.restoreGroupState({
+                  roomUuid,
+                  deviceUuid: activeDevUuid,
+                  fencing,
+                });
+                localEpoch = restoreRes.status === 'FOUND' ? parseInt(String(restoreRes.epoch), 10) : NaN;
+                restoredSessionUuid = restoreRes.status === 'FOUND' ? (restoreRes.sessionUuid?.toLowerCase() ?? null) : null;
+              }
             }
+          } catch (relayCheckErr: any) {
+            console.warn('[B-CHAT] Pemeriksaan Welcome Commit Relay lintas sesi:', relayCheckErr?.message);
           }
-        } catch {
-          // Abaikan kegagalan jaringan awal
+        }
+
+        const updatedServerEpoch = parseInt(String(currentDetail.current_epoch), 10);
+        const stillHasSessionMismatch = Boolean(
+          restoredSessionUuid && activeSessionUuid && restoredSessionUuid !== activeSessionUuid
+        );
+
+        if (stillHasSessionMismatch) {
+          isDiverged = true;
+          divergenceReason =
+            'Perangkat ini masih menyimpan GroupState dari generasi sesi sebelumnya. Diperlukan sinkronisasi atau rotasi sesi aman generasi baru.';
+        } else if (!isNaN(localEpoch) && !isNaN(updatedServerEpoch) && updatedServerEpoch > localEpoch) {
+          // 1. Periksa apakah Worker GroupState lokal tertinggal di belakang epoch aktif server
+          setIsTransitioningEpoch(true);
+          setStatusDetail(`Menyelaraskan epoch MLS (${localEpoch} -> ${updatedServerEpoch})...`);
+          try {
+            const syncRes = await syncSubsequentCommitsFlow(
+              workerClient,
+              roomUuid,
+              activeDevUuid,
+              localEpoch,
+              {
+                fencing,
+                activeSessionUuid: currentDetail.active_session?.session_uuid,
+                targetEpoch: updatedServerEpoch,
+              }
+            );
+            if (syncRes.synced && syncRes.finalEpoch === updatedServerEpoch) {
+              localEpoch = syncRes.finalEpoch;
+              const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+              if (refreshed?.data && sessionIdRef.current === currentSessionId) {
+                currentDetail = refreshed.data;
+                setRoomDetail(currentDetail);
+              }
+              restoreRes = await workerClient.restoreGroupState({
+                roomUuid,
+                deviceUuid: activeDevUuid,
+                fencing,
+              });
+              localEpoch = restoreRes.status === 'FOUND' ? parseInt(String(restoreRes.epoch), 10) : NaN;
+            } else if (syncRes.selfRemoved) {
+              setIsRemovedFromGroup(true);
+              isRemovedFromGroupRef.current = true;
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setStatusDetail('Perangkat ini telah dicabut dari sesi B-CHAT aktif');
+            } else {
+              isDiverged = true;
+              divergenceReason =
+                syncRes.reason ||
+                `Gagal menyelaraskan epoch lokal [${localEpoch}] ke epoch server [${updatedServerEpoch}].`;
+            }
+          } catch (syncErr: any) {
+            isDiverged = true;
+            divergenceReason = syncErr?.message || 'Gagal menyelaraskan epoch MLS dengan server.';
+          } finally {
+            setIsTransitioningEpoch(false);
+          }
+        } else if (!isNaN(localEpoch) && !isNaN(updatedServerEpoch) && localEpoch > updatedServerEpoch) {
+          isDiverged = true;
+          divergenceReason = `Epoch MLS lokal [${localEpoch}] melebihi epoch aktif server [${updatedServerEpoch}] (kemungkinan commit sebelumnya dibatalkan). Diperlukan sesi aman generasi baru.`;
+        }
+
+        if (isRemovedFromGroupRef.current) {
+          setHasLocalGroupState(false);
+          hasLocalGroupStateRef.current = false;
+        } else if (isDiverged) {
+          setHasLocalGroupState(false);
+          hasLocalGroupStateRef.current = false;
+          setIsTransitioningEpoch(false);
+          setSessionDivergenceInfo({
+            reason: divergenceReason,
+            canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+          });
+        } else {
+          setHasLocalGroupState(true);
+          hasLocalGroupStateRef.current = true;
+          setSessionDivergenceInfo(null);
+
+          // 2. Periksa apakah terdapat transisi Commit Relay Opsi B atau eviksi perangkat tertunda
+          try {
+            const pendingCommitsRes = await fetchPendingCommits(roomUuid, activeDevUuid);
+            const pendingCommits = pendingCommitsRes.data || [];
+            const activeTransition = pendingCommits.find((c) => c.status === 'PENDING_ACKS');
+            if (activeTransition) {
+              setIsTransitioningEpoch(true);
+              const procRes = await processPendingCommitRelayFlow(
+                workerClient,
+                roomUuid,
+                activeDevUuid,
+                { fencing, activeSessionUuid: currentDetail.active_session?.session_uuid, userId: Number(currentUser.id) }
+              );
+              if (procRes.selfRemoved) {
+                setIsRemovedFromGroup(true);
+                isRemovedFromGroupRef.current = true;
+                setHasLocalGroupState(false);
+                hasLocalGroupStateRef.current = false;
+                setIsTransitioningEpoch(false);
+                setStatusDetail('Perangkat ini telah dicabut dari sesi B-CHAT aktif');
+              } else if (procRes.isComplete || procRes.status === 'ACTIVE') {
+                setIsTransitioningEpoch(false);
+              } else if (!procRes.processed) {
+                setIsTransitioningEpoch(false);
+                if (procRes.reason?.startsWith('LOCAL_EPOCH_MISMATCH')) {
+                  setHasLocalGroupState(false);
+                  hasLocalGroupStateRef.current = false;
+                  setSessionDivergenceInfo({
+                    reason: `State MLS lokal tidak cocok dengan transisi commit aktif (${procRes.reason}).`,
+                    canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+                  });
+                }
+              }
+            } else {
+              const pendingRemoveEviction = (currentDetail.pending_evictions ?? []).find(
+                (ev) => ev.resolution_mode === 'PENDING_REMOVE_COMMIT'
+              );
+              if (pendingRemoveEviction && !commitRelayInProgressRef.current) {
+                commitRelayInProgressRef.current = true;
+                initiateRemoveDeviceCommitRelayFlow(
+                  workerClient,
+                  roomUuid,
+                  activeDevUuid,
+                  pendingRemoveEviction,
+                  { fencing }
+                )
+                  .then(async (removeRes) => {
+                    if (removeRes.selfRemoved) {
+                      setIsRemovedFromGroup(true);
+                      isRemovedFromGroupRef.current = true;
+                      setHasLocalGroupState(false);
+                      hasLocalGroupStateRef.current = false;
+                    } else if (removeRes.initiated) {
+                      setIsTransitioningEpoch(true);
+                      setStatusDetail('Mengeluarkan perangkat yang dicabut (MLS Remove Commit)...');
+                    } else if (removeRes.requiresFallback) {
+                      const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                      if (refreshed?.data && sessionIdRef.current === currentSessionId) {
+                        setRoomDetail(refreshed.data);
+                      }
+                    }
+                  })
+                  .catch(() => {})
+                  .finally(() => {
+                    commitRelayInProgressRef.current = false;
+                  });
+              } else if (!currentDetail.eviction_gate?.has_blocking_eviction && !commitRelayInProgressRef.current) {
+                // Jika tidak ada transisi berjalan & tidak ada eviksi memblokir, cek penambahan perangkat multi-device
+                commitRelayInProgressRef.current = true;
+                checkAndInitiateMultiDeviceCommitRelayFlow(
+                  workerClient,
+                  roomUuid,
+                  activeDevUuid,
+                  { fencing, userId: Number(currentUser.id) }
+                ).then((initResult) => {
+                  if (initResult.initiated) {
+                    setIsTransitioningEpoch(true);
+                    setStatusDetail('Menerbitkan transisi penambahan perangkat multi-device (MLS Commit)...');
+                  }
+                }).catch((_initErr) => {
+                  // Abaikan kesalahan inisiasi jika prasyarat belum terpenuhi
+                }).finally(() => {
+                  commitRelayInProgressRef.current = false;
+                });
+              }
+            }
+          } catch {
+            // Abaikan kegagalan jaringan awal
+          }
+        }
         }
       } else if (restoreRes.status === 'NOT_FOUND') {
         // Periksa apakah terdapat Welcome dari Commit Relay Opsi B yang menargetkan perangkat ini
@@ -1010,7 +1294,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               if (sessionIdRef.current !== currentSessionId) return;
 
               // Refresh detail room dan restore GroupState yang baru dipersistensikan
-              const refreshed = await fetchRoomDetail(roomUuid);
+              const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid);
               if (sessionIdRef.current !== currentSessionId) return;
               currentDetail = refreshed.data;
               setRoomDetail(currentDetail);
@@ -1201,6 +1485,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         },
         onCommitPublished: async (_signal) => {
           if (sessionIdRef.current !== currentSessionId) return;
+          if (isRemovedFromGroupRef.current) return;
           setIsTransitioningEpoch(true);
           try {
             const relayRes = await processPendingCommitRelayFlow(
@@ -1209,19 +1494,44 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               activeDevUuid,
               { fencing, activeSessionUuid, userId: Number(currentUser.id) }
             );
+            if (relayRes.selfRemoved) {
+              setIsRemovedFromGroup(true);
+              isRemovedFromGroupRef.current = true;
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setIsTransitioningEpoch(false);
+              setSessionDivergenceInfo(null);
+              setStatusDetail('Perangkat ini telah dikeluarkan dari grup melalui Remove Commit');
+              subscriberRef.current?.unsubscribe();
+              return;
+            }
             if (relayRes.processed) {
               if (relayRes.isComplete || relayRes.status === 'ACTIVE') {
                 setIsTransitioningEpoch(false);
                 setHasLocalGroupState(true);
                 hasLocalGroupStateRef.current = true;
-                const refreshed = await fetchRoomDetail(roomUuid).catch(() => null);
+                setSessionDivergenceInfo(null);
+                const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
                 if (refreshed?.data && sessionIdRef.current === currentSessionId) {
                   setRoomDetail(refreshed.data);
                 }
+                if (relayRes.type === 'WELCOME_ACK') {
+                  initializeChatSession();
+                }
+              }
+            } else {
+              setIsTransitioningEpoch(false);
+              if (relayRes.reason?.startsWith('LOCAL_EPOCH_MISMATCH')) {
+                setHasLocalGroupState(false);
+                hasLocalGroupStateRef.current = false;
+                setSessionDivergenceInfo({
+                  reason: `Perangkat menerima commit baru namun state lokal tidak selaras (${relayRes.reason}).`,
+                  canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+                });
               }
             }
           } catch (_err: any) {
-            // Abaikan kesalahan sinyal Commit jika terjadi gangguan jaringan transien
+            setIsTransitioningEpoch(false);
           }
         },
         onMessageDecrypted: (newMsg: DecryptedMessageItem) => {
@@ -1372,7 +1682,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         if (!hasPending) {
           if (!isMounted) return;
           setIsTransitioningEpoch(false);
-          const detailRes = await fetchRoomDetail(roomSummary.room_uuid);
+          const detailRes = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid);
           if (detailRes?.data && isMounted) {
             setRoomDetail(detailRes.data);
           }
@@ -1382,10 +1692,32 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               roomUuid: roomSummary.room_uuid,
               fencing: fencingRef.current,
             });
-            if (restoreRes.status === 'FOUND' && isMounted) {
+            if (!isMounted) return;
+            const serverEp = parseInt(String(detailRes?.data?.current_epoch ?? ''), 10);
+            const localEp = restoreRes.status === 'FOUND' ? parseInt(String(restoreRes.epoch), 10) : NaN;
+            const activeSess = detailRes?.data?.active_session?.session_uuid?.toLowerCase() ?? null;
+            const restoredSess = restoreRes.sessionUuid?.toLowerCase() ?? null;
+            const sessionMatches = !restoredSess || !activeSess || restoredSess === activeSess;
+
+            if (restoreRes.groupActiveStateKind === 'removedFromGroup') {
+              setIsRemovedFromGroup(true);
+              isRemovedFromGroupRef.current = true;
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setSessionDivergenceInfo(null);
+              setStatusDetail('Perangkat ini telah dicabut dari sesi B-CHAT aktif');
+            } else if (restoreRes.status === 'FOUND' && sessionMatches && !isNaN(serverEp) && localEp === serverEp) {
               setHasLocalGroupState(true);
               hasLocalGroupStateRef.current = true;
+              setSessionDivergenceInfo(null);
               setStatusDetail('Terhubung aman via E2EE');
+            } else {
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setSessionDivergenceInfo({
+                reason: `Transisi commit selesai pada server (Epoch ${detailRes?.data?.current_epoch ?? '?'}), namun GroupState lokal berada pada Epoch ${restoreRes.status === 'FOUND' ? restoreRes.epoch : 'NONE'}.`,
+                canInitiateNewSession: detailRes?.data?.my_membership?.role === 'mahasiswa',
+              });
             }
           }
         }
@@ -1399,6 +1731,81 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       clearInterval(intervalId);
     };
   }, [isTransitioningEpoch, roomSummary, deviceUuid]);
+
+  // Watcher otomatis ketika room mengalami divergensi atau menunggu sesi baru/Commit Relay Welcome
+  useEffect(() => {
+    const activeFloor = roomDetail?.active_session
+      ? Math.max(0, (roomDetail.active_session.start_sequence ?? 1) - 1)
+      : 0;
+    const hasActiveSessionCryptoFailure = Boolean(
+      recoveryState?.isRecoveryRequired &&
+        recoveryState.unresolvedSequences?.some(
+          (u) => u.server_sequence > activeFloor
+        )
+    );
+    const shouldWatch =
+      !isRemovedFromGroup &&
+      (Boolean(sessionDivergenceInfo) ||
+        hasActiveSessionCryptoFailure ||
+        (!hasLocalGroupState && roomDetail?.status === 'ACTIVE'));
+
+    if (!shouldWatch || !roomSummary || !deviceUuid || waitingState || isInitiatingSession) {
+      return;
+    }
+
+    let cancelled = false;
+    const initialActiveUuid = roomDetail?.active_session?.session_uuid?.toLowerCase() ?? null;
+    const pollTimer = setInterval(async () => {
+      if (cancelled || handshakeInProgressRef.current) return;
+      try {
+        const detailRes = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid);
+        if (cancelled) return;
+        const latest = detailRes?.data;
+        if (!latest) return;
+
+        const nextPending = latest.pending_session;
+        const nextActiveUuid = latest.active_session?.session_uuid?.toLowerCase() ?? null;
+        if (nextPending?.status === 'PENDING' && nextPending.action_type === 'FETCH_SESSION_CHALLENGE_AND_ACK') {
+          initializeChatSession();
+          return;
+        }
+        if (nextActiveUuid && initialActiveUuid && nextActiveUuid !== initialActiveUuid) {
+          initializeChatSession();
+          return;
+        }
+
+        const commitsRes = await fetchPendingCommits(roomSummary.room_uuid, deviceUuid, undefined, true);
+        if (cancelled) return;
+        const hasRelayForMe = (commitsRes.data || []).some(
+          (c) =>
+            c.added_device_uuid?.toLowerCase() === deviceUuid.toLowerCase() &&
+            (c.status === 'PENDING_ACKS' || (c.status === 'ACTIVE' && !!(c as any).welcome_wire_base64))
+        );
+        if (hasRelayForMe && !hasLocalGroupStateRef.current) {
+          initializeChatSession();
+        }
+      } catch {
+        // Abaikan error polling jaringan sementara
+      }
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
+    };
+  }, [
+    sessionDivergenceInfo,
+    recoveryState,
+    hasLocalGroupState,
+    roomDetail?.status,
+    roomDetail?.active_session?.session_uuid,
+    roomDetail?.active_session?.start_sequence,
+    roomSummary,
+    deviceUuid,
+    waitingState,
+    isInitiatingSession,
+    initializeChatSession,
+  ]);
 
   // Perbarui deteksi perangkat sumber tepercaya setelah proses pairing atau perubahan perangkat
   const refreshTransferSourceDevices = useCallback(async () => {
@@ -1692,6 +2099,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         totalChunks: att.totalChunks,
         expectedTotalSize: att.fileSizeBytes,
         expectedFileSha256: att.fileHashSha256,
+        deviceUuid: deviceUuid ?? undefined,
         workerClient: workerClientRef.current,
         preDerivedCekBytes,
         onProgress: (p) => {
@@ -1772,6 +2180,20 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       return;
     }
 
+    if (isRemovedFromGroup) {
+      setSendError(
+        'Perangkat ini telah dikeluarkan dari grup enkripsi E2EE (Remove Commit). Pengiriman pesan dihentikan; riwayat pesan sebelumnya tetap dapat dibaca.'
+      );
+      return;
+    }
+
+    if (roomDetail?.eviction_gate?.has_blocking_eviction) {
+      setSendError(
+        'Pengiriman pesan ditahan karena masih ada pencabutan perangkat yang menunggu pengeluaran kriptografis (Remove Commit / rotasi sesi).'
+      );
+      return;
+    }
+
     if (!hasLocalGroupState) {
       setSendError(
         'Perangkat ini berada dalam status Read-Only History dan belum memiliki MLS GroupState aktif untuk mengirim pesan.'
@@ -1820,6 +2242,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             attachmentUuid,
             fileBytes,
             fileName: file.name,
+            deviceUuid,
             workerClient: workerClientRef.current,
             onProgress: (p) => {
               setUploadProgress({
@@ -1906,6 +2329,35 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       setUploadProgress(null);
       setTimeout(() => scrollToBottom(true), 50);
     } catch (err: any) {
+      if (
+        err?.errorCode === 'EPOCH_MISMATCH' ||
+        (err?.statusCode === 422 &&
+          typeof err?.message === 'string' &&
+          err.message.toLowerCase().includes('epoch'))
+      ) {
+        setHasLocalGroupState(false);
+        hasLocalGroupStateRef.current = false;
+        setSessionDivergenceInfo({
+          reason:
+            err?.message ||
+            'Epoch GroupState lokal tidak sinkron dengan server (422 EPOCH_MISMATCH). Pengiriman dinonaktifkan untuk melindungi konsistensi grup.',
+          canInitiateNewSession: roomDetail?.my_membership?.role === 'mahasiswa',
+        });
+      } else if (
+        err instanceof BchatApiError &&
+        roomSummary &&
+        deviceUuid &&
+        (err.errorCode === 'ROOM_TRANSITIONING_EVICTION' ||
+          err.errorCode === 'ROOM_REQUIRES_SESSION_ROTATION' ||
+          err.errorCode === 'ROOM_REQUIRES_DEVICE_ONBOARDING' ||
+          err.errorCode === 'ROOM_TRANSITIONING_EPOCH')
+      ) {
+        fetchRoomDetail(roomSummary.room_uuid, deviceUuid)
+          .then((res) => {
+            if (res?.data) setRoomDetail(res.data);
+          })
+          .catch(() => {});
+      }
       setSendError(err?.message || 'Pesan gagal dikirim. Periksa koneksi Anda.');
     } finally {
       setIsSending(false);
@@ -1935,12 +2387,13 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         workerClientRef.current,
         roomSummary.room_uuid,
         deviceUuid,
-        { fencing: fencingRef.current }
+        { fencing: fencingRef.current, allowSessionRotation: true }
       );
 
       setIsUnrecoverableActiveRoom(false);
       setUnrecoverableMode('NONE');
       setPendingWelcomeRecoveryInfo(null);
+      setSessionDivergenceInfo(null);
       setShowNewSessionConfirm(false);
       initializeChatSession();
     } catch (err: any) {
@@ -2645,6 +3098,153 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
           </div>
         </div>
 
+        {/* Banner Perangkat Dicabut dari Grup via MLS Remove Commit */}
+        {isRemovedFromGroup && (
+          <div
+            data-bchat-removed-from-group-banner="true"
+            className="mx-auto max-w-2xl rounded-2xl border border-rose-300 bg-rose-50/95 px-4 py-3 text-xs text-rose-900 shadow-2xs"
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold text-rose-950">
+                  Perangkat Ini Telah Dicabut dari Grup E2EE (Remove Commit)
+                </p>
+                <p className="text-[11px] text-rose-800 leading-relaxed">
+                  Akses kriptografis perangkat ini telah dikeluarkan dari sesi MLS aktif sehingga tidak dapat mengirim pesan baru, mengunggah lampiran, atau menyetujui handshake lanjutan. Riwayat lokal terenkripsi tetap dipertahankan.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Banner Gate Eviksi Perangkat / Fallback Rotasi Session */}
+        {!isRemovedFromGroup && roomDetail?.eviction_gate?.has_blocking_eviction && (
+          <div
+            data-bchat-eviction-gate-banner="true"
+            className="mx-auto max-w-2xl rounded-2xl border border-amber-300 bg-amber-50/95 px-4 py-3 text-xs text-amber-950 shadow-2xs"
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div className="flex-1 space-y-2">
+                <p className="font-semibold">
+                  {roomDetail.eviction_gate.requires_device_onboarding
+                    ? 'Diperlukan Penautan Perangkat Baru Sebelum Melanjutkan'
+                    : roomDetail.eviction_gate.fallback_required
+                      ? 'Diperlukan Rotasi Sesi Aman Baru (Fallback Eviksi)'
+                      : 'Menyelesaikan Pengeluaran Perangkat yang Dicabut (MLS Remove Commit)'}
+                </p>
+                <p className="text-[11px] text-amber-900 leading-relaxed">
+                  {roomDetail.eviction_gate.requires_device_onboarding
+                    ? 'Perangkat tepercaya terakhir salah satu anggota telah dicabut. Pengiriman pesan ditahan hingga anggota tersebut menautkan perangkat baru dan sesi aman generasi baru dimulai.'
+                    : roomDetail.eviction_gate.fallback_required
+                      ? 'Pemetaan kriptografis leaf untuk Remove Commit tidak tersedia pada sesi lama. Mulai rotasi sesi generasi baru untuk mengarsipkan sesi lama dan memutus akses perangkat yang dicabut.'
+                      : 'Terdapat perangkat dicabut yang sedang diproses pengeluarannya dari grup enkripsi E2EE.'}
+                </p>
+                {(roomDetail.eviction_gate.fallback_required ||
+                  roomDetail.eviction_gate.requires_device_onboarding) &&
+                  roomDetail.my_membership?.role === 'mahasiswa' && (
+                    <button
+                      type="button"
+                      disabled={isInitiatingSession}
+                      onClick={handleInitiateNewSession}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold rounded-lg transition disabled:opacity-50 cursor-pointer"
+                    >
+                      {isInitiatingSession ? 'Memulai Sesi Baru...' : 'Mulai Sesi Aman Generasi Baru'}
+                    </button>
+                  )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Banner Divergensi Sesi / Fail-Closed Sync + Aksi Rotasi Generasi Baru */}
+        {!isRemovedFromGroup && (sessionDivergenceInfo ||
+          (recoveryState?.isRecoveryRequired &&
+            recoveryState.unresolvedSequences.some(
+              (u) =>
+                u.server_sequence >
+                (roomDetail?.active_session
+                  ? Math.max(0, (roomDetail.active_session.start_sequence ?? 1) - 1)
+                  : 0)
+            ))) && (
+          <div
+            data-bchat-divergence-banner="true"
+            className="mx-auto max-w-2xl rounded-2xl border border-rose-300 bg-rose-50/95 px-4 py-3 text-xs text-rose-900 shadow-2xs"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="flex-1 space-y-2">
+                <p className="font-semibold text-rose-950">
+                  {sessionDivergenceInfo
+                    ? 'Sinkronisasi Kunci E2EE Terputus (Mode Baca-Saja)'
+                    : 'Ketidakselarasan Kunci MLS pada Sesi Aktif'}
+                </p>
+                <p className="text-[11px] text-rose-800 leading-relaxed">
+                  {sessionDivergenceInfo?.reason ||
+                    'Sebagian pesan pada sesi aktif gagal didekripsi akibat perbedaan state MLS antar-perangkat. Pesan baru diblokir atau menunggu sinkronisasi ke generasi sesi aman baru.'}
+                </p>
+                {sessionDivergenceInfo?.canInitiateNewSession ||
+                roomDetail?.my_membership?.role === 'mahasiswa' ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {!showNewSessionConfirm ? (
+                      <button
+                        type="button"
+                        disabled={isInitiatingSession}
+                        onClick={() => setShowNewSessionConfirm(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold rounded-lg transition disabled:opacity-50 cursor-pointer"
+                      >
+                        <span>Mulai Sesi Aman Generasi Baru</span>
+                      </button>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-medium text-rose-950">
+                          Arsipkan sesi lama &amp; buat kunci generasi baru?
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isInitiatingSession}
+                          onClick={handleInitiateNewSession}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-semibold rounded-lg transition disabled:opacity-50 cursor-pointer"
+                        >
+                          {isInitiatingSession ? 'Menginisiasi...' : 'Ya, Mulai Sesi Baru'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isInitiatingSession}
+                          onClick={() => setShowNewSessionConfirm(false)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-rose-100 border border-rose-300 text-rose-900 text-[11px] font-medium rounded-lg transition cursor-pointer"
+                        >
+                          Batal
+                        </button>
+                      </div>
+                    )}
+                    {sessionInitError && (
+                      <p className="w-full text-[11px] font-medium text-rose-800">
+                        {sessionInitError}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <span className="text-[11px] text-rose-800">
+                      Menunggu mahasiswa memulai sesi aman generasi baru atau proses sinkronisasi Commit Relay.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => initializeChatSession()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white hover:bg-rose-100 border border-rose-300 text-rose-900 text-[11px] font-semibold rounded-lg transition cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Periksa Sinkronisasi</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Banner Status Recovery Sequence (Eksplisit & Actionable — Tidak Terkunci Diam-Diam) */}
         {recoveryState?.isRecoveryRequired && recoveryState.unresolvedSequences.length > 0 && (
           <div
@@ -2728,9 +3328,13 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             ((!!msg.error && /state grup belum aktif|read-only|read_only/i.test(msg.error)) ||
               (!hasLocalGroupState && (msg.plaintext === '[Dekripsi Gagal]' || !!msg.error)));
 
+          const currentSessionFloor = Math.max(0, (roomDetail?.active_session?.start_sequence ?? 1) - 1);
+          const isFromPastSession = msg.server_sequence <= currentSessionFloor;
+
           const isPastRatchetUnavailable =
             !isIntegrityError &&
             !isReadOnlyHistoryUnavailable &&
+            isFromPastSession &&
             (msg.plaintext === '[Dekripsi Gagal]' ||
               (!!msg.error &&
                 /past|generation|ratchet|expired|kunci|dekripsi mls gagal/i.test(msg.error)));
@@ -3128,7 +3732,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         )}
 
         {/* Banner Khusus Perangkat Read-Only History */}
-        {!hasLocalGroupState && !isTransitioningEpoch && connectionStatus === 'CONNECTED' && roomDetail?.status === 'ACTIVE' && (
+        {!isRemovedFromGroup && !hasLocalGroupState && !isTransitioningEpoch && connectionStatus === 'CONNECTED' && roomDetail?.status === 'ACTIVE' && (
           <div
             data-bchat-readonly-banner="true"
             className="mb-2.5 p-3 bg-amber-50/90 border border-amber-200 rounded-2xl text-xs space-y-1 text-amber-900"
@@ -3160,6 +3764,8 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             disabled={
               isSending ||
               isTransitioningEpoch ||
+              isRemovedFromGroup ||
+              Boolean(roomDetail?.eviction_gate?.has_blocking_eviction) ||
               connectionStatus !== 'CONNECTED' ||
               roomDetail?.status !== 'ACTIVE' ||
               !hasLocalGroupState ||
@@ -3167,7 +3773,11 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             }
             className="p-3 text-slate-500 hover:text-emerald-600 hover:bg-slate-100 rounded-2xl transition disabled:opacity-40 disabled:cursor-not-allowed shrink-0 flex items-center justify-center cursor-pointer"
             title={
-              isTransitioningEpoch
+              isRemovedFromGroup
+                ? 'Perangkat ini telah dicabut dari grup enkripsi E2EE'
+                : roomDetail?.eviction_gate?.has_blocking_eviction
+                ? 'Pengiriman lampiran ditahan selama proses eviksi perangkat'
+                : isTransitioningEpoch
                 ? 'Pengiriman lampiran ditahan selama transisi multi-device'
                 : !hasLocalGroupState
                 ? 'Pengiriman lampiran dinonaktifkan pada perangkat Read-Only History'
@@ -3185,12 +3795,18 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               disabled={
                 isSending ||
                 isTransitioningEpoch ||
+                isRemovedFromGroup ||
+                Boolean(roomDetail?.eviction_gate?.has_blocking_eviction) ||
                 connectionStatus !== 'CONNECTED' ||
                 roomDetail?.status !== 'ACTIVE' ||
                 !hasLocalGroupState
               }
               placeholder={
-                isTransitioningEpoch
+                isRemovedFromGroup
+                  ? 'Perangkat ini telah dicabut dari sesi E2EE (hanya dapat melihat riwayat lokal)...'
+                  : roomDetail?.eviction_gate?.has_blocking_eviction
+                  ? 'Menyelesaikan pengeluaran perangkat dicabut / rotasi sesi aman...'
+                  : isTransitioningEpoch
                   ? 'Menyinkronkan transisi kunci perangkat baru (pengiriman ditahan sementara)...'
                   : connectionStatus === 'OFFLINE'
                   ? 'Koneksi terputus. Menunggu jaringan...'
@@ -3213,6 +3829,8 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               (!inputText.trim() && pendingFiles.length === 0) ||
               isSending ||
               isTransitioningEpoch ||
+              isRemovedFromGroup ||
+              Boolean(roomDetail?.eviction_gate?.has_blocking_eviction) ||
               connectionStatus !== 'CONNECTED' ||
               roomDetail?.status !== 'ACTIVE' ||
               !hasLocalGroupState
@@ -3243,6 +3861,51 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         onClose={() => {
           setIsDeviceModalOpen(false);
           refreshTransferSourceDevices();
+        }}
+        onDeviceRevoked={async (_revokedUuid, evictions) => {
+          refreshTransferSourceDevices();
+          if (!roomSummary || !deviceUuid) return;
+          const refreshed = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid).catch(() => null);
+          const nextDetail = refreshed?.data;
+          if (nextDetail) {
+            setRoomDetail(nextDetail);
+          }
+          const pendingRemove = (nextDetail?.pending_evictions ?? evictions ?? []).find(
+            (ev) => ev.resolution_mode === 'PENDING_REMOVE_COMMIT'
+          );
+          if (
+            pendingRemove &&
+            workerClientRef.current &&
+            fencingRef.current &&
+            !isRemovedFromGroupRef.current &&
+            !commitRelayInProgressRef.current
+          ) {
+            commitRelayInProgressRef.current = true;
+            try {
+              const res = await initiateRemoveDeviceCommitRelayFlow(
+                workerClientRef.current,
+                roomSummary.room_uuid,
+                deviceUuid,
+                {
+                  eviction_uuid: pendingRemove.eviction_uuid,
+                  target_device_uuid: pendingRemove.target_device_uuid,
+                  resolution_mode: pendingRemove.resolution_mode,
+                },
+                { fencing: fencingRef.current }
+              );
+              if (res.initiated) {
+                setIsTransitioningEpoch(true);
+                setStatusDetail('Mengeluarkan perangkat yang dicabut (MLS Remove Commit)...');
+              } else if (res.requiresFallback) {
+                const updated = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid).catch(() => null);
+                if (updated?.data) setRoomDetail(updated.data);
+              }
+            } catch {
+              // Abaikan bila ditangani di siklus inisialisasi berikutnya
+            } finally {
+              commitRelayInProgressRef.current = false;
+            }
+          }
         }}
         onDevicesChanged={refreshTransferSourceDevices}
         currentDeviceUuid={deviceUuid}

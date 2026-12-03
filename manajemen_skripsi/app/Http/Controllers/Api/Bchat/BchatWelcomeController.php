@@ -41,7 +41,8 @@ class BchatWelcomeController extends Controller
             $result = $this->welcomeService->publishWelcome(
                 initiatorUser: $user,
                 roomUuid: $roomUuid,
-                payloadData: $request->validated()
+                payloadData: $request->validated(),
+                callerDeviceUuid: $request->header('X-Bchat-Device-Uuid')
             );
 
             return response()->json([
@@ -85,7 +86,8 @@ class BchatWelcomeController extends Controller
         try {
             $result = $this->welcomeService->issueOrRotateChallenge(
                 requestingUser: $user,
-                roomUuid: $roomUuid
+                roomUuid: $roomUuid,
+                callerDeviceUuid: $request->header('X-Bchat-Device-Uuid')
             );
 
             return response()->json([

@@ -41,6 +41,7 @@ import {
   fetchPendingCommits,
   submitCommitAck,
   submitCommitWelcomeAck,
+  markEvictionFallback,
   getDeviceStatus,
   BchatApiError,
 } from '@/lib/bchat/api/bchat-api-client';
@@ -58,6 +59,7 @@ import type {
   BchatSessionWelcomeAckRequest,
   BchatCommitItem,
   BchatPublishCommitRequest,
+  BchatPendingEvictionItem,
 } from '@/lib/bchat/api/bchat-api-types';
 import type { BchatWorkerClient } from '@/lib/bchat/bchat-poc-rpc';
 import type {
@@ -67,6 +69,8 @@ import type {
   CreateGroupResult,
   CommitAddMemberPayload,
   CommitAddMemberResult,
+  CommitRemoveMemberPayload,
+  CommitRemoveMemberResult,
   JoinWelcomePayload,
   JoinWelcomeResult,
   ProcessCommitPayload,
@@ -79,11 +83,15 @@ import type {
   RestoreGroupStatePayload,
   RestoreGroupStateResult,
   FencingRpcInput,
+  VerifiedLegacyKeyPackageHintInput,
 } from '@/lib/bchat/bchat-poc-types';
 import { getActiveDeviceIdentityKey } from '@/lib/bchat/device/bchat-device-registration';
 import { normalizeCanonicalUuid } from '@/lib/bchat/storage/bchat-storage-aad';
 import { withReadonlyTransaction, idbGet } from '@/lib/bchat/storage/bchat-idb-core';
-import { listPendingKeyPackages } from '@/lib/bchat/storage/bchat-mls-persistence';
+import {
+  listPendingKeyPackages,
+  failPendingOutboxForRoom,
+} from '@/lib/bchat/storage/bchat-mls-persistence';
 import {
   BCAT_STORES,
   type PendingKeyPackageRecord,
@@ -355,6 +363,11 @@ export type ActiveRoomFoundDecision =
       generationNumber: number;
     }
   | {
+      action: 'COMPLETE_PENDING_SESSION_WELCOME_ACK';
+      sessionUuid: string;
+      generationNumber: number;
+    }
+  | {
       action: 'RECOVER_PENDING_SESSION_WELCOME';
       sessionUuid: string;
       generationNumber: number;
@@ -383,7 +396,7 @@ export function evaluateActiveRoomFoundState(params: {
   roomUuid: string;
   myRole?: string | null;
   pendingSession: BchatRoomDetail['pending_session'] | null | undefined;
-  restoreRes: Pick<RestoreGroupStateResult, 'status' | 'epoch' | 'groupIdHash' | 'lastProcessedSequence'>;
+  restoreRes: Pick<RestoreGroupStateResult, 'status' | 'epoch' | 'groupIdHash' | 'lastProcessedSequence' | 'sessionUuid'>;
   localHistoryCount: number;
   outboxMessages?: OutboxItemSummary[] | null;
 }): ActiveRoomFoundDecision {
@@ -397,6 +410,22 @@ export function evaluateActiveRoomFoundState(params: {
     return { action: 'PROCEED_NORMAL_CHAT' };
   }
 
+  const restoredMatchesPendingSession =
+    typeof restoreRes.sessionUuid === 'string' &&
+    restoreRes.sessionUuid.toLowerCase() === pendingSession.session_uuid.toLowerCase();
+
+  if (
+    pendingSession.action_type === 'FETCH_SESSION_CHALLENGE_AND_ACK' &&
+    pendingSession.has_active_challenge === true &&
+    !restoredMatchesPendingSession
+  ) {
+    return {
+      action: 'COMPLETE_PENDING_SESSION_WELCOME_ACK',
+      sessionUuid: pendingSession.session_uuid,
+      generationNumber: pendingSession.generation_number,
+    };
+  }
+
   const isFreshInitiatorGroupState =
     restoreRes.epoch === '1' &&
     (restoreRes.lastProcessedSequence ?? 0) === 0 &&
@@ -405,7 +434,7 @@ export function evaluateActiveRoomFoundState(params: {
   if (
     pendingSession.action_type === 'AWAIT_PARTNER_SESSION_ACK' &&
     pendingSession.has_active_challenge === true &&
-    (isFreshInitiatorGroupState || hasAnyWelcomeOutboxForRoom(outboxMessages, roomUuid))
+    (isFreshInitiatorGroupState || restoredMatchesPendingSession || hasAnyWelcomeOutboxForRoom(outboxMessages, roomUuid))
   ) {
     return {
       action: 'AWAIT_PARTNER_SESSION_ACK',
@@ -443,7 +472,7 @@ export function evaluateActiveRoomFoundState(params: {
       };
     }
 
-    if (hasCorruptWelcome || isFreshInitiatorGroupState) {
+    if (hasCorruptWelcome || isFreshInitiatorGroupState || restoredMatchesPendingSession) {
       return {
         action: 'FAIL_CLOSED_MISSING_PENDING_WELCOME',
         sessionUuid: pendingSession.session_uuid,
@@ -538,7 +567,7 @@ export async function publishWelcomeHandshakeFlow(
   // 2. Ambil detail room dan pastikan metadata room valid
   let roomDetail: BchatRoomDetail;
   try {
-    const roomRes = await fetchRoomDetail(canonicalRoomUuid);
+    const roomRes = await fetchRoomDetail(canonicalRoomUuid, canonicalDeviceUuid);
     roomDetail = roomRes.data;
   } catch (apiErr) {
     throw new BchatHandshakeCoordinatorError(
@@ -957,7 +986,7 @@ export async function publishWelcomeHandshakeFlow(
       // Lakukan rekonsiliasi melalui fetchRoomDetail()
       let reconciledRoom: BchatRoomDetail | null = null;
       try {
-        const reconRes = await fetchRoomDetail(canonicalRoomUuid);
+        const reconRes = await fetchRoomDetail(canonicalRoomUuid, canonicalDeviceUuid);
         reconciledRoom = reconRes?.data ?? null;
       } catch (reconErr) {
         // Jika rekonsiliasi backend gagal, jangan mengubah kondisi ambigu menjadi kegagalan definitif.
@@ -1132,6 +1161,16 @@ export function extractWelcomeKeyPackageRef(welcomeWireBase64: string): Uint8Arr
 }
 
 /**
+ * Mengonversi Uint8Array menjadi concrete ArrayBuffer murni tanpa type assertion.
+ * Menjamin kompatibilitas dengan WebCrypto BufferSource dan tidak memutasi byte sumber.
+ */
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+/**
  * Mencari dan memvalidasi kecocokan tunggal PrivateKeyPackage lokal milik perangkat dosen aktif
  * terhadap KeyPackageRef yang terdapat pada pesan Welcome.
  * Mengikuti mekanisme perhitungan MLS 1.0 KeyPackage Reference hash pada bchat-device-test/page.tsx:1323-1385.
@@ -1199,7 +1238,7 @@ export async function findMatchingLocalKeyPackageHash(
         const total = new Uint8Array(encLabel.length + encVal.length);
         total.set(encLabel, 0);
         total.set(encVal, encLabel.length);
-        const hashBuf = await cryptoObj.subtle.digest('SHA-256', total);
+        const hashBuf = await cryptoObj.subtle.digest('SHA-256', toArrayBuffer(total));
         const candidateRef = new Uint8Array(hashBuf);
 
         let matches = candidateRef.length === expectedRef.length;
@@ -1211,7 +1250,10 @@ export async function findMatchingLocalKeyPackageHash(
 
         if (matches) {
           // Verifikasi integritas key_package_hash terhadap SHA-256 public_key_package_bytes sesuai mekanisme worker
-          const pubHashBuf = await cryptoObj.subtle.digest('SHA-256', candidate.public_key_package_bytes);
+          const pubHashBuf = await cryptoObj.subtle.digest(
+            'SHA-256',
+            toArrayBuffer(candidate.public_key_package_bytes)
+          );
           const computedHashHex = Array.from(new Uint8Array(pubHashBuf))
             .map((b) => b.toString(16).padStart(2, '0'))
             .join('');
@@ -1301,7 +1343,7 @@ export async function fetchChallengeAndAckHandshakeFlow(
   // 1 & 2. Ambil detail room dari backend; jika room sudah ACTIVE, kembalikan status selesai
   let roomDetail: BchatRoomDetail;
   try {
-    const roomRes = await fetchRoomDetail(canonicalRoomUuid);
+    const roomRes = await fetchRoomDetail(canonicalRoomUuid, canonicalDeviceUuid);
     roomDetail = roomRes.data;
   } catch (apiErr) {
     throw new BchatHandshakeCoordinatorError(
@@ -1642,7 +1684,7 @@ export async function fetchChallengeAndAckHandshakeFlow(
     // Jika pengiriman ACK menghasilkan error ambigu, periksa apakah room sudah aktif di backend
     if (isAmbiguousPublishError(ackErr)) {
       try {
-        const recon = await fetchRoomDetail(canonicalRoomUuid);
+        const recon = await fetchRoomDetail(canonicalRoomUuid, canonicalDeviceUuid);
         if (recon?.data?.status === 'ACTIVE') {
           return {
             roomUuid: canonicalRoomUuid,
@@ -1702,6 +1744,7 @@ export async function fetchChallengeAndAckHandshakeFlow(
 export interface InitiateNextSessionOptions {
   fencing: FencingRpcInput;
   timeoutMs?: number;
+  allowSessionRotation?: boolean;
 }
 
 export interface InitiateNextSessionResult {
@@ -1768,7 +1811,7 @@ export async function initiateNextSessionHandshakeFlow(
   // 1. Ambil detail room aktual
   let roomDetail: BchatRoomDetail;
   try {
-    const roomRes = await fetchRoomDetail(canonicalRoomUuid);
+    const roomRes = await fetchRoomDetail(canonicalRoomUuid, canonicalDeviceUuid);
     roomDetail = roomRes.data;
   } catch (apiErr) {
     throw new BchatHandshakeCoordinatorError(
@@ -1872,6 +1915,19 @@ export async function initiateNextSessionHandshakeFlow(
     timeoutMs
   );
 
+  // Jika melakukan rotasi sesi terotorisasi ke generasi baru yang belum pernah diinisiasi secara lokal,
+  // abaikan sisa outbox Welcome dari sesi sebelumnya agar tidak memicu INVALID_RESTORED_GROUP_STATE
+  // ataupun menerbitkan ulang payload Welcome generasi usang.
+  const isLocalStateAlreadyForPendingSession =
+    Boolean(existingPendingSession) &&
+    preRestoreRes.status === 'FOUND' &&
+    preRestoreRes.sessionUuid?.toLowerCase() === existingPendingSession?.session_uuid?.toLowerCase();
+
+  if (options.allowSessionRotation && existingWelcomeItem && !isLocalStateAlreadyForPendingSession) {
+    existingWelcomeItem = null;
+    hasCorruptWelcomeItem = false;
+  }
+
   if (existingWelcomeItem) {
     const hasValidHash =
       typeof preRestoreRes.groupIdHash === 'string' &&
@@ -1899,7 +1955,8 @@ export async function initiateNextSessionHandshakeFlow(
       existingPendingSession &&
       existingPendingSession.has_active_challenge === false &&
       (hasCorruptWelcomeItem ||
-        (preRestoreRes.epoch === '1' && (preRestoreRes.lastProcessedSequence ?? 0) === 0))
+        (preRestoreRes.epoch === '1' &&
+          ((preRestoreRes.lastProcessedSequence ?? 0) === 0 || isLocalStateAlreadyForPendingSession)))
     ) {
       throw new BchatHandshakeCoordinatorError(
         `Sesi tertunda Generasi #${existingPendingSession.generation_number} belum menyelesaikan publikasi Welcome dan payload Welcome lokal yang valid tidak ditemukan atau rusak di outbox. Publikasi dibatalkan secara aman (fail-closed) tanpa membuat sesi pengganti.`,
@@ -1912,7 +1969,7 @@ export async function initiateNextSessionHandshakeFlow(
       );
     }
 
-    if (!(preRestoreRes.epoch === '0' && preRestoreRes.groupIdHash)) {
+    if (!(preRestoreRes.epoch === '0' && preRestoreRes.groupIdHash) && !options.allowSessionRotation) {
       throw new BchatHandshakeCoordinatorError(
         'Perangkat ini sudah memiliki GroupState MLS aktif. Inisiasi sesi baru dibatalkan secara aman (fail-closed).',
         'ACTIVE_GROUP_STATE_ALREADY_EXISTS'
@@ -2035,6 +2092,9 @@ export async function initiateNextSessionHandshakeFlow(
       }
 
       let createGroupRes: CreateGroupResult;
+      const isCrossGenerationCreate =
+        preRestoreRes.status === 'FOUND' &&
+        preRestoreRes.sessionUuid?.toLowerCase() !== targetSessionUuid.toLowerCase();
       try {
         createGroupRes = await workerRpc.sendRequest<CreateGroupPayload, CreateGroupResult>(
           'CREATE_GROUP',
@@ -2042,6 +2102,17 @@ export async function initiateNextSessionHandshakeFlow(
             roomUuid: canonicalRoomUuid,
             deviceUuid: canonicalDeviceUuid,
             fencing: cleanFencing,
+            expectedPreviousRevision:
+              preRestoreRes.status === 'FOUND' ? preRestoreRes.stateRevision : undefined,
+            sessionUuid: targetSessionUuid,
+            sessionGeneration: targetGenerationNumber,
+            sessionTransition: isCrossGenerationCreate
+              ? {
+                  targetSessionUuid,
+                  targetSessionGeneration: targetGenerationNumber,
+                  expectedFloorSequence: Number(roomDetail.active_session?.current_sequence ?? 0),
+                }
+              : undefined,
           },
           timeoutMs
         );
@@ -2072,6 +2143,8 @@ export async function initiateNextSessionHandshakeFlow(
           roomUuid: canonicalRoomUuid,
           deviceUuid: canonicalDeviceUuid,
           fencing: cleanFencing,
+          sessionUuid: targetSessionUuid,
+          sessionGeneration: targetGenerationNumber,
         },
         timeoutMs
       );
@@ -2215,7 +2288,7 @@ export async function initiateNextSessionHandshakeFlow(
 
       // Rekonsiliasi ke backend sebelum gagal
       try {
-        const reconRes = await fetchRoomDetail(canonicalRoomUuid);
+        const reconRes = await fetchRoomDetail(canonicalRoomUuid, canonicalDeviceUuid);
         const reconRoom = reconRes.data;
         if (reconRoom.active_session?.session_uuid === targetSessionUuid) {
           return {
@@ -2325,7 +2398,7 @@ export async function completePendingSessionHandshakeFlow(
   // 1. Ambil detail room untuk memverifikasi pending_session yang valid
   let roomDetail: BchatRoomDetail;
   try {
-    const roomRes = await fetchRoomDetail(canonicalRoomUuid);
+    const roomRes = await fetchRoomDetail(canonicalRoomUuid, canonicalDeviceUuid);
     roomDetail = roomRes.data;
   } catch (apiErr) {
     throw new BchatHandshakeCoordinatorError(
@@ -2492,57 +2565,68 @@ export async function completePendingSessionHandshakeFlow(
 
     let targetGroupIdHash: string;
 
-    if (restoreRes.status === 'FOUND') {
-      if (restoreRes.epoch !== '1' || !restoreRes.groupIdHash) {
-        throw new BchatHandshakeCoordinatorError(
-          `GroupState lokal pada epoch [${restoreRes.epoch}] tidak cocok untuk Welcome ACK sesi.`,
-          'INVALID_GROUP_STATE_EPOCH'
-        );
-      }
-      targetGroupIdHash = restoreRes.groupIdHash;
-    } else if (restoreRes.status === 'NOT_FOUND') {
-      const expectedRef = extractWelcomeKeyPackageRef(challengeData.welcome_message);
-      if (!expectedRef) {
-        throw new BchatHandshakeCoordinatorError(
-          'SECURITY STOP: Gagal mengekstrak KeyPackageRef dari Welcome message sesi.',
-          'KEY_PACKAGE_REF_EXTRACTION_FAILED'
-        );
-      }
-
-      const matchedKeyPackageHash = await findMatchingLocalKeyPackageHash(
-        canonicalDeviceUuid,
-        expectedRef
+  if (restoreRes.status === 'FOUND' && restoreRes.epoch === '1' && restoreRes.groupIdHash && restoreRes.sessionUuid?.toLowerCase() === targetSessionUuid.toLowerCase()) {
+    targetGroupIdHash = restoreRes.groupIdHash;
+  } else if (restoreRes.status === 'NOT_FOUND' || restoreRes.status === 'FOUND') {
+    const roomDetailRes = await fetchRoomDetail(canonicalRoomUuid, canonicalDeviceUuid);
+    const activeGenNum =
+      roomDetailRes.data?.pending_session?.generation_number ??
+      roomDetailRes.data?.active_session?.generation_number ??
+      1;
+    const expectedFloorSeq = Math.max(0, Number(roomDetailRes.data?.active_session?.current_sequence ?? 0));
+    const expectedRef = extractWelcomeKeyPackageRef(challengeData.welcome_message);
+    if (!expectedRef) {
+      throw new BchatHandshakeCoordinatorError(
+        'SECURITY STOP: Gagal mengekstrak KeyPackageRef dari Welcome message sesi.',
+        'KEY_PACKAGE_REF_EXTRACTION_FAILED'
       );
+    }
 
-      let joinRes: JoinWelcomeResult;
-      try {
-        joinRes = await workerRpc.sendRequest<JoinWelcomePayload, JoinWelcomeResult>(
-          'JOIN_WELCOME',
-          {
-            welcomeWireBase64: challengeData.welcome_message,
-            keyPackageHash: matchedKeyPackageHash,
-            roomUuid: canonicalRoomUuid,
-            deviceUuid: canonicalDeviceUuid,
-            fencing: cleanFencing,
-          },
-          timeoutMs
-        );
-      } catch (workerErr) {
-        throw new BchatHandshakeCoordinatorError(
-          `Worker gagal mengeksekusi JOIN_WELCOME untuk sesi baru: ${(workerErr as Error)?.message}`,
-          'WORKER_JOIN_WELCOME_FAILED',
-          workerErr
-        );
-      }
+    const matchedKeyPackageHash = await findMatchingLocalKeyPackageHash(
+      canonicalDeviceUuid,
+      expectedRef
+    );
 
-      if (!joinRes || joinRes.epoch !== '1' || !joinRes.groupIdHash) {
-        throw new BchatHandshakeCoordinatorError(
-          `Hasil JOIN_WELCOME sesi tidak valid (epoch: ${joinRes?.epoch}).`,
-          'INVALID_JOIN_WELCOME_RESULT'
-        );
-      }
-      targetGroupIdHash = joinRes.groupIdHash;
-    } else {
+    let joinRes: JoinWelcomeResult;
+    try {
+      joinRes = await workerRpc.sendRequest<JoinWelcomePayload, JoinWelcomeResult>(
+        'JOIN_WELCOME',
+        {
+          welcomeWireBase64: challengeData.welcome_message,
+          keyPackageHash: matchedKeyPackageHash,
+          roomUuid: canonicalRoomUuid,
+          deviceUuid: canonicalDeviceUuid,
+          fencing: cleanFencing,
+          expectedPreviousRevision: restoreRes.status === 'FOUND' ? restoreRes.stateRevision : undefined,
+          sessionUuid: targetSessionUuid,
+          sessionGeneration: activeGenNum,
+          sessionTransition:
+            restoreRes.status === 'FOUND'
+              ? {
+                  targetSessionUuid,
+                  targetSessionGeneration: activeGenNum,
+                  expectedFloorSequence: expectedFloorSeq,
+                }
+              : undefined,
+        },
+        timeoutMs
+      );
+    } catch (workerErr) {
+      throw new BchatHandshakeCoordinatorError(
+        `Worker gagal mengeksekusi JOIN_WELCOME untuk sesi baru: ${(workerErr as Error)?.message}`,
+        'WORKER_JOIN_WELCOME_FAILED',
+        workerErr
+      );
+    }
+
+    if (!joinRes || joinRes.epoch !== '1' || !joinRes.groupIdHash) {
+      throw new BchatHandshakeCoordinatorError(
+        `Hasil JOIN_WELCOME sesi tidak valid (epoch: ${joinRes?.epoch}).`,
+        'INVALID_JOIN_WELCOME_RESULT'
+      );
+    }
+    targetGroupIdHash = joinRes.groupIdHash;
+  } else {
       throw new BchatHandshakeCoordinatorError(
         `Pemulihan GroupState gagal dengan status [${restoreRes.status}]: ${restoreRes.message ?? 'Unknown error'}.`,
         `RESTORE_STATUS_${restoreRes.status}`
@@ -2621,7 +2705,7 @@ export async function completePendingSessionHandshakeFlow(
       // Jika error jaringan ambigu, rekonsiliasi apakah sesi ternyata sudah ACTIVE
       if (isAmbiguousPublishError(ackErr)) {
         try {
-          const recon = await fetchRoomDetail(canonicalRoomUuid);
+          const recon = await fetchRoomDetail(canonicalRoomUuid, canonicalDeviceUuid);
           if (recon.data?.active_session?.session_uuid === targetSessionUuid) {
             return {
               roomUuid: canonicalRoomUuid,
@@ -2669,14 +2753,60 @@ export interface MultiDeviceCommitRelayInitiateResult {
   status?: string;
 }
 
+export interface RemoveDeviceCommitRelayInitiateResult {
+  initiated: boolean;
+  reason?: string;
+  commitUuid?: string;
+  fromEpoch?: number;
+  toEpoch?: number;
+  removedDeviceUuid?: string;
+  removedLeafIndex?: number;
+  status?: string;
+  requiresFallback?: boolean;
+  fallbackMarked?: boolean;
+  requiresDeviceOnboarding?: boolean;
+  selfRemoved?: boolean;
+}
+
 export interface ProcessPendingCommitRelayResult {
   processed: boolean;
   reason?: string;
   commitUuid?: string;
+  commitType?: 'ADD' | 'REMOVE';
   type?: 'COMMIT_ACK' | 'WELCOME_ACK';
   isComplete?: boolean;
   status?: string;
   newEpoch?: number;
+  selfRemoved?: boolean;
+  removalVerified?: boolean;
+}
+
+/**
+ * Menyusun canonical payload COMMIT_ACK dengan pemisahan domain ketat antara ADD dan REMOVE.
+ */
+export function buildCanonicalCommitAckPayload(params: {
+  commitType?: 'ADD' | 'REMOVE';
+  roomUuid: string;
+  sessionUuid: string;
+  commitUuid: string;
+  signingDeviceUuid: string;
+  ackedEpoch: number;
+  removedDeviceUuid?: string | null;
+}): string {
+  const cleanRoom = normalizeCanonicalUuid(params.roomUuid, 'roomUuid');
+  const cleanSession = normalizeCanonicalUuid(params.sessionUuid, 'sessionUuid');
+  const cleanCommit = normalizeCanonicalUuid(params.commitUuid, 'commitUuid');
+  const cleanSigner = normalizeCanonicalUuid(params.signingDeviceUuid, 'signingDeviceUuid');
+
+  if ((params.commitType ?? 'ADD').toUpperCase() === 'REMOVE') {
+    const cleanRemoved = normalizeCanonicalUuid(
+      params.removedDeviceUuid ?? '',
+      'removedDeviceUuid'
+    );
+    return `COMMIT_ACK_REMOVE:${cleanRoom}:${cleanSession}:${cleanCommit}:${cleanRemoved}:${cleanSigner}:${params.ackedEpoch}`;
+  }
+
+  return `COMMIT_ACK:${cleanRoom}:${cleanSession}:${cleanCommit}:${cleanSigner}:${params.ackedEpoch}`;
 }
 
 /**
@@ -2706,17 +2836,49 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
     return { initiated: false, reason: 'LOCAL_GROUP_STATE_NOT_FOUND' };
   }
 
+  if (restoreRes.groupActiveStateKind && restoreRes.groupActiveStateKind !== 'active') {
+    return { initiated: false, reason: 'LOCAL_DEVICE_REMOVED_FROM_GROUP' };
+  }
+
   // 2. Ambil detail room untuk mengetahui epoch aktif saat ini
-  const roomRes = await fetchRoomDetail(cleanRoomUuid);
+  const roomRes = await fetchRoomDetail(cleanRoomUuid, cleanActiveDevUuid);
   const roomDetail = roomRes.data;
   if (!roomDetail || roomDetail.status !== 'ACTIVE') {
     return { initiated: false, reason: 'ROOM_NOT_ACTIVE' };
   }
 
+  if (roomDetail.eviction_gate?.has_blocking_eviction) {
+    return { initiated: false, reason: 'EVICTION_PENDING_BEFORE_ADD' };
+  }
+
+  // Fail-closed: jangan memulai Commit Relay baru jika rotasi generasi sesi sedang berlangsung
+  if (roomDetail.pending_session && roomDetail.pending_session.status === 'PENDING') {
+    return { initiated: false, reason: 'PENDING_SESSION_ROTATION_IN_PROGRESS' };
+  }
+
+  // Fail-closed: pastikan epoch lokal & session UUID lokal benar-benar cocok dengan server
+  // sebelum membuat Commit Add Member agar tidak mem-fork tree pada epoch usang.
+  const currentEpochNum = parseInt(roomDetail.current_epoch, 10);
+  const localEpochNum = parseInt(String(restoreRes.epoch ?? ''), 10);
+  if (!Number.isFinite(localEpochNum) || localEpochNum !== currentEpochNum) {
+    return {
+      initiated: false,
+      reason: `LOCAL_EPOCH_MISMATCH: local=${restoreRes.epoch}, server=${roomDetail.current_epoch}`,
+    };
+  }
+
+  const activeSessionUuid = roomDetail.active_session?.session_uuid?.toLowerCase() ?? null;
+  const localSessionUuid = restoreRes.sessionUuid?.toLowerCase() ?? null;
+  if (localSessionUuid && activeSessionUuid && localSessionUuid !== activeSessionUuid) {
+    return {
+      initiated: false,
+      reason: `SESSION_UUID_MISMATCH: local=${localSessionUuid}, server=${activeSessionUuid}`,
+    };
+  }
+
   // 3. Ambil riwayat commit MLS room lengkap dan cek status transisi aktif
   // Invarian: Jangan membuat commit ganda saat transisi sedang berlangsung (PENDING_ACKS)
   // dan jangan menambahkan perangkat yang secara kriptografis sudah menjadi anggota grup MLS.
-  const currentEpochNum = parseInt(roomDetail.current_epoch, 10);
   let allCommits: BchatCommitItem[] = [];
   try {
     const pendingCommitsRes = await fetchPendingCommits(cleanRoomUuid, cleanActiveDevUuid, 0);
@@ -2736,6 +2898,13 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
     return { initiated: false, reason: 'TRANSITION_ALREADY_PENDING' };
   }
 
+  const hasActiveCommitAtCurrentEpoch = allCommits.some(
+    (c) => c.status === 'ACTIVE' && parseInt(String(c.from_epoch), 10) === currentEpochNum
+  );
+  if (hasActiveCommitAtCurrentEpoch) {
+    return { initiated: false, reason: 'ACTIVE_COMMIT_ALREADY_EXISTS_FOR_EPOCH' };
+  }
+
   // FAIL-CLOSED: Jika room sudah berada pada epoch > 1 tetapi riwayat commit kosong
   if (currentEpochNum > 1 && allCommits.length === 0) {
     return {
@@ -2750,8 +2919,39 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
     devStatusRes.data.active_devices ??
     (devStatusRes.data.active_device ? [devStatusRes.data.active_device] : []);
 
+  // Urutkan perangkat berdasarkan waktu registrasi (perangkat primer adalah yang pertama terdaftar)
+  const sortedDevices = [...activeList].sort(
+    (a, b) => new Date(a.registered_at).getTime() - new Date(b.registered_at).getTime()
+  );
+
+  const primaryDevice = sortedDevices[0];
+  const isPrimary =
+    primaryDevice &&
+    primaryDevice.device_uuid.toLowerCase() === cleanActiveDevUuid.toLowerCase();
+
+  // ATURAN INTEGRITAS MLS: Perangkat sekunder yang bergabung via Welcome TIDAK BOLEH menginisiasi penambahan perangkat lain
+  if (!isPrimary) {
+    return {
+      initiated: false,
+      reason: 'SECONDARY_DEVICE_CANNOT_INITIATE_RELAY: Hanya perangkat primer yang berhak menginisiasi relay multi-device.',
+    };
+  }
+
+  // Cek apakah perangkat aktif saat ini pernah ditambahkan melalui commit
+  const wasAddedViaCommit = allCommits.some(
+    (c) =>
+      c.added_device_uuid &&
+      c.added_device_uuid.toLowerCase() === cleanActiveDevUuid.toLowerCase()
+  );
+  if (wasAddedViaCommit) {
+    return {
+      initiated: false,
+      reason: 'ADDED_DEVICE_CANNOT_INITIATE_RELAY: Perangkat sekunder tidak diizinkan menerbitkan commit add member.',
+    };
+  }
+
   // Cari perangkat sekunder yang sudah ACTIVE dan is_trusted === true
-  const candidateSecondaryDevices = activeList.filter(
+  const candidateSecondaryDevices = sortedDevices.filter(
     (d) =>
       d.status === 'ACTIVE' &&
       d.is_trusted === true &&
@@ -2765,6 +2965,9 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
   // 5. Verifikasi Keanggotaan MLS Aktual: Himpun seluruh identitas perangkat anggota MLS room
   const existingMlsMemberDeviceUuids = new Set<string>();
   existingMlsMemberDeviceUuids.add(cleanActiveDevUuid.toLowerCase());
+  if (primaryDevice) {
+    existingMlsMemberDeviceUuids.add(primaryDevice.device_uuid.toLowerCase());
+  }
 
   // Anggota dari riwayat commit yang telah disahkan (status ACTIVE)
   for (const c of allCommits) {
@@ -2810,7 +3013,7 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
   // 6. Ambil KeyPackage aktif milik target device
   let kpRes;
   try {
-    kpRes = await fetchDeviceKeyPackage(cleanRoomUuid, targetDeviceUuid);
+    kpRes = await fetchDeviceKeyPackage(cleanRoomUuid, targetDeviceUuid, cleanActiveDevUuid);
   } catch (kpErr: any) {
     return {
       initiated: false,
@@ -2831,6 +3034,8 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
       roomUuid: cleanRoomUuid,
       deviceUuid: cleanActiveDevUuid,
       fencing: options?.fencing,
+      sessionUuid: roomDetail.active_session?.session_uuid ?? undefined,
+      sessionGeneration: roomDetail.active_session?.generation_number ?? undefined,
     }
   );
 
@@ -2844,15 +3049,54 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
   const targetEpochNum = parseInt(commitRes.epoch, 10);
 
   // 7. Terbitkan Commit ke backend (status PENDING_ACKS)
-  const publishRes = await publishCommitRelay(cleanRoomUuid, {
-    device_uuid: cleanActiveDevUuid,
-    from_epoch: currentEpochNum,
-    to_epoch: targetEpochNum,
-    commit_wire_base64: commitRes.commitWireBase64,
-    welcome_wire_base64: commitRes.welcomeWireBase64,
-    added_device_uuid: targetDeviceUuid,
-    key_package_hash: keyPackageData.key_package_hash,
-  });
+  let publishRes: Awaited<ReturnType<typeof publishCommitRelay>>;
+  try {
+    publishRes = await publishCommitRelay(cleanRoomUuid, {
+      device_uuid: cleanActiveDevUuid,
+      from_epoch: currentEpochNum,
+      to_epoch: targetEpochNum,
+      commit_wire_base64: commitRes.commitWireBase64,
+      welcome_wire_base64: commitRes.welcomeWireBase64,
+      added_device_uuid: targetDeviceUuid,
+      key_package_hash: keyPackageData.key_package_hash,
+    });
+  } catch (publishErr) {
+    for (const uuid of [commitRes.clientMessageUuidCommit, commitRes.clientMessageUuidWelcome]) {
+      if (!uuid) continue;
+      try {
+        await workerClient.sendRequest<UpdateOutboxStatusPayload, UpdateOutboxStatusResult>(
+          'UPDATE_OUTBOX_STATUS',
+          {
+            clientMessageUuid: uuid,
+            status: 'failed',
+            deviceUuid: cleanActiveDevUuid,
+            fencing: options?.fencing,
+            errorMessage: (publishErr as Error)?.message ?? 'Gagal menerbitkan Commit Relay ke server.',
+          }
+        );
+      } catch {
+        // Best effort cleanup marker
+      }
+    }
+    throw publishErr;
+  }
+
+  for (const uuid of [commitRes.clientMessageUuidCommit, commitRes.clientMessageUuidWelcome]) {
+    if (!uuid) continue;
+    try {
+      await workerClient.sendRequest<UpdateOutboxStatusPayload, UpdateOutboxStatusResult>(
+        'UPDATE_OUTBOX_STATUS',
+        {
+          clientMessageUuid: uuid,
+          status: 'acked',
+          deviceUuid: cleanActiveDevUuid,
+          fencing: options?.fencing,
+        }
+      );
+    } catch {
+      // Best effort cleanup marker
+    }
+  }
 
   return {
     initiated: true,
@@ -2860,6 +3104,224 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
     fromEpoch: currentEpochNum,
     toEpoch: targetEpochNum,
     addedDeviceUuid: targetDeviceUuid,
+    status: publishRes.data.status,
+  };
+}
+
+/**
+ * Menginisiasi Remove Commit MLS untuk mengeluarkan perangkat yang dicabut (REVOKED)
+ * dari grup MLS secara kriptografis, atau menandai fallback rotasi session jika
+ * pemetaan leaf deterministik tidak tersedia / ambigu.
+ */
+export async function initiateRemoveDeviceCommitRelayFlow(
+  workerClient: BchatWorkerClient,
+  roomUuid: string,
+  activeDeviceUuid: string,
+  eviction: Pick<BchatPendingEvictionItem, 'eviction_uuid' | 'target_device_uuid' | 'resolution_mode'>,
+  options?: {
+    fencing?: FencingRpcInput;
+    verifiedLegacyKeyPackages?: VerifiedLegacyKeyPackageHintInput[];
+  }
+): Promise<RemoveDeviceCommitRelayInitiateResult> {
+  const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid');
+  const cleanActiveDevUuid = normalizeCanonicalUuid(activeDeviceUuid, 'activeDeviceUuid');
+
+  if (!eviction.target_device_uuid) {
+    return { initiated: false, reason: 'TARGET_DEVICE_UUID_MISSING' };
+  }
+  const cleanTargetUuid = normalizeCanonicalUuid(eviction.target_device_uuid, 'targetDeviceUuid');
+
+  if (eviction.resolution_mode === 'REQUIRES_DEVICE_ONBOARDING') {
+    return {
+      initiated: false,
+      requiresDeviceOnboarding: true,
+      reason: 'REQUIRES_DEVICE_ONBOARDING',
+    };
+  }
+
+  if (eviction.resolution_mode === 'FALLBACK_SESSION_REQUIRED') {
+    return {
+      initiated: false,
+      requiresFallback: true,
+      reason: 'FALLBACK_SESSION_REQUIRED',
+    };
+  }
+
+  const restoreRes = await workerClient.restoreGroupState({
+    deviceUuid: cleanActiveDevUuid,
+    roomUuid: cleanRoomUuid,
+    fencing: options?.fencing,
+  });
+
+  if (restoreRes.status !== 'FOUND') {
+    return { initiated: false, reason: 'LOCAL_GROUP_STATE_NOT_FOUND' };
+  }
+
+  if (restoreRes.groupActiveStateKind === 'removedFromGroup') {
+    return {
+      initiated: false,
+      selfRemoved: true,
+      reason: 'LOCAL_DEVICE_REMOVED_FROM_GROUP',
+    };
+  }
+
+  const roomRes = await fetchRoomDetail(cleanRoomUuid, cleanActiveDevUuid);
+  const roomDetail = roomRes.data;
+  if (!roomDetail || roomDetail.status !== 'ACTIVE') {
+    return { initiated: false, reason: 'ROOM_NOT_ACTIVE' };
+  }
+
+  if (roomDetail.pending_session && roomDetail.pending_session.status === 'PENDING') {
+    return { initiated: false, reason: 'PENDING_SESSION_ROTATION_IN_PROGRESS' };
+  }
+
+  const currentEpochNum = parseInt(roomDetail.current_epoch, 10);
+  const localEpochNum = parseInt(String(restoreRes.epoch ?? ''), 10);
+  if (!Number.isFinite(localEpochNum) || localEpochNum !== currentEpochNum) {
+    return {
+      initiated: false,
+      reason: `LOCAL_EPOCH_MISMATCH: local=${restoreRes.epoch}, server=${roomDetail.current_epoch}`,
+    };
+  }
+
+  const activeSessionUuid = roomDetail.active_session?.session_uuid?.toLowerCase() ?? null;
+  const localSessionUuid = restoreRes.sessionUuid?.toLowerCase() ?? null;
+  if (localSessionUuid && activeSessionUuid && localSessionUuid !== activeSessionUuid) {
+    return {
+      initiated: false,
+      reason: `SESSION_UUID_MISMATCH: local=${localSessionUuid}, server=${activeSessionUuid}`,
+    };
+  }
+
+  const pendingRes = await fetchPendingCommits(cleanRoomUuid, cleanActiveDevUuid, 0);
+  const allCommits = pendingRes.data || [];
+  if (allCommits.some((c) => c.status === 'PENDING_ACKS')) {
+    return { initiated: false, reason: 'TRANSITION_ALREADY_PENDING' };
+  }
+
+  // Buat Remove Commit proposal-only di Worker (termasuk penolakan bila leaf mapping tidak tersedia/ambigu)
+  let removeRes: CommitRemoveMemberResult;
+  try {
+    removeRes = await workerClient.commitRemoveMember({
+      targetDeviceUuid: cleanTargetUuid,
+      roomUuid: cleanRoomUuid,
+      deviceUuid: cleanActiveDevUuid,
+      fencing: options?.fencing,
+      sessionUuid: roomDetail.active_session?.session_uuid ?? undefined,
+      sessionGeneration: roomDetail.active_session?.generation_number ?? undefined,
+      verifiedLegacyKeyPackages: options?.verifiedLegacyKeyPackages,
+    });
+  } catch (workerErr: any) {
+    const errMsg = workerErr?.message || '';
+    const isDeterministicMappingFailure =
+      errMsg.includes('LEAF_EXTENSION_UNAVAILABLE') ||
+      errMsg.includes('AMBIGUOUS_LEAF_MAPPING') ||
+      errMsg.includes('TARGET_NOT_IN_TREE');
+
+    if (isDeterministicMappingFailure) {
+      const reasonCode = errMsg.includes('AMBIGUOUS_LEAF_MAPPING')
+        ? 'AMBIGUOUS_LEAF_MAPPING'
+        : errMsg.includes('TARGET_NOT_IN_TREE')
+          ? 'TARGET_NOT_IN_TREE'
+          : 'LEAF_EXTENSION_UNAVAILABLE';
+      try {
+        await markEvictionFallback(cleanRoomUuid, eviction.eviction_uuid, {
+          device_uuid: cleanActiveDevUuid,
+          reason: reasonCode,
+        });
+        return {
+          initiated: false,
+          requiresFallback: true,
+          fallbackMarked: true,
+          reason: errMsg,
+        };
+      } catch {
+        return {
+          initiated: false,
+          requiresFallback: true,
+          fallbackMarked: false,
+          reason: errMsg,
+        };
+      }
+    }
+
+    throw workerErr;
+  }
+
+  const targetEpochNum = parseInt(removeRes.epoch, 10);
+  const generatedCommitUuid =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : normalizeCanonicalUuid(removeRes.clientMessageUuidCommit, 'commitUuid');
+  const sessionUuidForAck = activeSessionUuid || '00000000-0000-0000-0000-000000000000';
+
+  const canonicalSenderPayload = buildCanonicalCommitAckPayload({
+    commitType: 'REMOVE',
+    roomUuid: cleanRoomUuid,
+    sessionUuid: sessionUuidForAck,
+    commitUuid: generatedCommitUuid,
+    signingDeviceUuid: cleanActiveDevUuid,
+    ackedEpoch: targetEpochNum,
+    removedDeviceUuid: cleanTargetUuid,
+  });
+  const senderAckSignature = await signCanonicalCommitAck(canonicalSenderPayload, cleanActiveDevUuid);
+
+  let publishRes: Awaited<ReturnType<typeof publishCommitRelay>>;
+  try {
+    publishRes = await publishCommitRelay(cleanRoomUuid, {
+      device_uuid: cleanActiveDevUuid,
+      commit_type: 'REMOVE',
+      commit_uuid: generatedCommitUuid,
+      from_epoch: currentEpochNum,
+      to_epoch: targetEpochNum,
+      commit_wire_base64: removeRes.commitWireBase64,
+      removed_device_uuid: cleanTargetUuid,
+      removed_leaf_index: removeRes.removedLeafIndex,
+      sender_ack_signature: senderAckSignature,
+    });
+  } catch (publishErr) {
+    if (removeRes.clientMessageUuidCommit) {
+      try {
+        await workerClient.sendRequest<UpdateOutboxStatusPayload, UpdateOutboxStatusResult>(
+          'UPDATE_OUTBOX_STATUS',
+          {
+            clientMessageUuid: removeRes.clientMessageUuidCommit,
+            status: 'failed',
+            deviceUuid: cleanActiveDevUuid,
+            fencing: options?.fencing,
+            errorMessage: (publishErr as Error)?.message ?? 'Gagal menerbitkan Remove Commit ke server.',
+          }
+        );
+      } catch {
+        // Best effort cleanup marker
+      }
+    }
+    throw publishErr;
+  }
+
+  if (removeRes.clientMessageUuidCommit) {
+    try {
+      await workerClient.sendRequest<UpdateOutboxStatusPayload, UpdateOutboxStatusResult>(
+        'UPDATE_OUTBOX_STATUS',
+        {
+          clientMessageUuid: removeRes.clientMessageUuidCommit,
+          status: 'acked',
+          deviceUuid: cleanActiveDevUuid,
+          fencing: options?.fencing,
+        }
+      );
+    } catch {
+      // Best effort cleanup marker
+    }
+  }
+
+  return {
+    initiated: true,
+    commitUuid: publishRes.data.commit_uuid,
+    fromEpoch: currentEpochNum,
+    toEpoch: targetEpochNum,
+    removedDeviceUuid: cleanTargetUuid,
+    removedLeafIndex: removeRes.removedLeafIndex,
     status: publishRes.data.status,
   };
 }
@@ -2903,23 +3365,32 @@ export async function processPendingCommitRelayFlow(
   const commitUuid = targetCommit.commit_uuid;
   const toEpoch = parseInt(targetCommit.to_epoch, 10);
 
-  // Resolusi sessionUuid untuk canonical signature
+  // Resolusi sessionUuid, generasi sesi, & sequence lantai untuk otorisasi transisi lintas-generasi
   let sessionUuid = options?.activeSessionUuid;
-  if (!sessionUuid) {
-    try {
-      const roomRes = await fetchRoomDetail(cleanRoomUuid);
-      sessionUuid = roomRes.data?.active_session?.session_uuid;
-    } catch {
-      // Abaikan
-    }
+  let activeSessionGeneration: number | undefined;
+  let activeSessionFloorSeq = 0;
+  try {
+    const roomRes = await fetchRoomDetail(cleanRoomUuid, cleanActiveDevUuid);
+    sessionUuid = sessionUuid || roomRes.data?.active_session?.session_uuid;
+    activeSessionGeneration = roomRes.data?.active_session?.generation_number;
+    activeSessionFloorSeq = Math.max(0, Number(roomRes.data?.active_session?.start_sequence ?? 1) - 1);
+  } catch {
+    // Abaikan jika gagal mengambil roomDetail
   }
   if (!sessionUuid) {
     sessionUuid = '00000000-0000-0000-0000-000000000000';
   }
 
+  const commitType: 'ADD' | 'REMOVE' =
+    (targetCommit.commit_type ?? 'ADD').toUpperCase() === 'REMOVE' ? 'REMOVE' : 'ADD';
   const isAddedDevice =
+    commitType === 'ADD' &&
     !!targetCommit.added_device_uuid &&
     targetCommit.added_device_uuid.toLowerCase() === cleanActiveDevUuid.toLowerCase();
+  const isTargetRemovedDevice =
+    commitType === 'REMOVE' &&
+    !!targetCommit.removed_device_uuid &&
+    targetCommit.removed_device_uuid.toLowerCase() === cleanActiveDevUuid.toLowerCase();
 
   // KASUS A: Perangkat ini adalah PERANGKAT BARU (Sasaran Penambahan via Welcome)
   if (isAddedDevice) {
@@ -2934,6 +3405,24 @@ export async function processPendingCommitRelayFlow(
       return { processed: false, reason: 'KEY_PACKAGE_HASH_MISSING' };
     }
 
+    let existingRestore: RestoreGroupStateResult | null = null;
+    try {
+      existingRestore = await workerClient.restoreGroupState({
+        roomUuid: cleanRoomUuid,
+        deviceUuid: cleanActiveDevUuid,
+        fencing: options?.fencing,
+      });
+    } catch {
+      existingRestore = null;
+    }
+
+    const needsSessionTransition =
+      existingRestore?.status === 'FOUND' &&
+      Boolean(sessionUuid) &&
+      sessionUuid !== '00000000-0000-0000-0000-000000000000' &&
+      existingRestore.sessionUuid?.toLowerCase() !== sessionUuid.toLowerCase() &&
+      typeof activeSessionGeneration === 'number';
+
     // Panggil Worker JOIN_WELCOME
     const joinRes = await workerClient.sendRequest<JoinWelcomePayload, JoinWelcomeResult>(
       'JOIN_WELCOME',
@@ -2943,12 +3432,24 @@ export async function processPendingCommitRelayFlow(
         roomUuid: cleanRoomUuid,
         deviceUuid: cleanActiveDevUuid,
         fencing: options?.fencing,
+        expectedPreviousRevision:
+          existingRestore?.status === 'FOUND' ? existingRestore.stateRevision : undefined,
+        sessionUuid:
+          sessionUuid !== '00000000-0000-0000-0000-000000000000' ? sessionUuid : undefined,
+        sessionGeneration: activeSessionGeneration,
+        sessionTransition: needsSessionTransition
+          ? {
+              targetSessionUuid: sessionUuid,
+              targetSessionGeneration: activeSessionGeneration!,
+              expectedFloorSequence: activeSessionFloorSeq,
+            }
+          : undefined,
       }
     );
 
-    if (!joinRes) {
+    if (!joinRes || parseInt(String(joinRes.epoch), 10) !== toEpoch) {
       throw new BchatHandshakeCoordinatorError(
-        'Worker JOIN_WELCOME gagal memproses pesan Welcome.',
+        `Worker JOIN_WELCOME gagal memproses pesan Welcome ke epoch [${toEpoch}] (hasil: ${joinRes?.epoch ?? 'kosong'}).`,
         'JOIN_WELCOME_FAILED'
       );
     }
@@ -2981,29 +3482,121 @@ export async function processPendingCommitRelayFlow(
       return { processed: false, reason: 'COMMIT_WIRE_MISSING' };
     }
 
-    // Panggil Worker PROCESS_COMMIT
-    const procRes = await workerClient.sendRequest<ProcessCommitPayload, ProcessCommitResult>(
-      'PROCESS_COMMIT',
-      {
-        commitWireBase64: commitWire,
+    const fromEpoch = parseInt(targetCommit.from_epoch, 10);
+    let currentLocalRestore: RestoreGroupStateResult | null = null;
+    try {
+      currentLocalRestore = await workerClient.restoreGroupState({
         roomUuid: cleanRoomUuid,
         deviceUuid: cleanActiveDevUuid,
         fencing: options?.fencing,
-        expectedFromEpoch: targetCommit.from_epoch,
-        expectedToEpoch: targetCommit.to_epoch,
-        commitUuid,
-      }
-    );
+      });
+    } catch {
+      currentLocalRestore = null;
+    }
 
-    if (!procRes) {
+    const localEpochNum =
+      currentLocalRestore?.status === 'FOUND'
+        ? parseInt(String(currentLocalRestore.epoch), 10)
+        : NaN;
+    const localMatchesSession =
+      !currentLocalRestore?.sessionUuid ||
+      sessionUuid === '00000000-0000-0000-0000-000000000000' ||
+      currentLocalRestore.sessionUuid.toLowerCase() === sessionUuid.toLowerCase();
+
+    let procSelfRemoved =
+      currentLocalRestore?.groupActiveStateKind === 'removedFromGroup' || isTargetRemovedDevice;
+    let removalVerified = commitType !== 'REMOVE';
+
+    if (
+      currentLocalRestore?.status === 'FOUND' &&
+      localMatchesSession &&
+      localEpochNum === toEpoch
+    ) {
+      // GroupState lokal sudah berada pada toEpoch untuk sesi ini
+      if (commitType === 'REMOVE' && !procSelfRemoved) {
+        const inspectRes = await workerClient.inspectGroupMembers({ roomUuid: cleanRoomUuid });
+        const removedUuidLower = targetCommit.removed_device_uuid?.toLowerCase();
+        procSelfRemoved = inspectRes.groupActiveStateKind === 'removedFromGroup';
+        removalVerified =
+          !procSelfRemoved &&
+          Boolean(removedUuidLower) &&
+          !inspectRes.members.some((m) => m.deviceUuid?.toLowerCase() === removedUuidLower);
+      }
+    } else {
+      if (currentLocalRestore?.status !== 'FOUND') {
+        return { processed: false, reason: 'LOCAL_GROUP_STATE_NOT_FOUND' };
+      }
+      if (!localMatchesSession || localEpochNum !== fromEpoch) {
+        return {
+          processed: false,
+          reason: `LOCAL_EPOCH_MISMATCH_FOR_COMMIT: local=${currentLocalRestore.epoch} (session=${currentLocalRestore.sessionUuid ?? 'legacy'}), expected=${fromEpoch}->${toEpoch}`,
+        };
+      }
+
+      // Panggil Worker PROCESS_COMMIT (disertai verifikasi Remove Commit & deteksi removedFromGroup)
+      const procRes = await workerClient.sendRequest<ProcessCommitPayload, ProcessCommitResult>(
+        'PROCESS_COMMIT',
+        {
+          commitWireBase64: commitWire,
+          roomUuid: cleanRoomUuid,
+          deviceUuid: cleanActiveDevUuid,
+          fencing: options?.fencing,
+          expectedFromEpoch: targetCommit.from_epoch,
+          expectedToEpoch: targetCommit.to_epoch,
+          commitUuid,
+          expectedCommitType: commitType,
+          expectedRemovedDeviceUuid: targetCommit.removed_device_uuid ?? null,
+          expectedRemovedLeafIndex: targetCommit.removed_leaf_index ?? null,
+        }
+      );
+
+      if (!procRes || parseInt(String(procRes.epoch), 10) !== toEpoch) {
+        throw new BchatHandshakeCoordinatorError(
+          `Worker PROCESS_COMMIT gagal memproses pesan Commit ke epoch [${toEpoch}] (hasil: ${procRes?.epoch ?? 'kosong'}).`,
+          'PROCESS_COMMIT_FAILED'
+        );
+      }
+
+      procSelfRemoved = Boolean(procRes.selfRemoved);
+      removalVerified = procRes.removalVerified ?? commitType !== 'REMOVE';
+    }
+
+    // Perangkat yang baru saja dikeluarkan oleh Remove Commit tidak boleh mengirim COMMIT_ACK
+    // dan harus menghentikan pengiriman pesan / retry outbox lokal.
+    if (procSelfRemoved) {
+      await failPendingOutboxForRoom({
+        roomUuid: cleanRoomUuid,
+        reason: 'DEVICE_REMOVED_FROM_GROUP',
+      }).catch(() => {});
+
+      return {
+        processed: true,
+        commitUuid,
+        commitType,
+        selfRemoved: true,
+        isComplete: false,
+        status: targetCommit.status,
+        newEpoch: toEpoch,
+      };
+    }
+
+    if (commitType === 'REMOVE' && !removalVerified) {
       throw new BchatHandshakeCoordinatorError(
-        'Worker PROCESS_COMMIT gagal memproses pesan Commit.',
-        'PROCESS_COMMIT_FAILED'
+        'Verifikasi Remove Commit gagal memastikan perangkat target telah dikeluarkan dari RatchetTree.',
+        'REMOVAL_VERIFICATION_FAILED'
       );
     }
 
-    // Susun canonical payload COMMIT_ACK dan tanda tangani
-    const canonicalPayload = `COMMIT_ACK:${cleanRoomUuid}:${sessionUuid}:${commitUuid}:${cleanActiveDevUuid}:${toEpoch}`;
+    // Susun canonical payload COMMIT_ACK (domain-separated ADD vs REMOVE) dan tanda tangani
+    const canonicalPayload = buildCanonicalCommitAckPayload({
+      commitType,
+      roomUuid: cleanRoomUuid,
+      sessionUuid,
+      commitUuid,
+      signingDeviceUuid: cleanActiveDevUuid,
+      ackedEpoch: toEpoch,
+      removedDeviceUuid: targetCommit.removed_device_uuid ?? null,
+    });
     const signatureHex = await signCanonicalCommitAck(canonicalPayload, cleanActiveDevUuid);
 
     // Kirim COMMIT_ACK ke backend
@@ -3011,15 +3604,23 @@ export async function processPendingCommitRelayFlow(
       device_uuid: cleanActiveDevUuid,
       acked_epoch: toEpoch,
       signature: signatureHex,
+      ...(commitType === 'REMOVE'
+        ? {
+            removed_device_uuid: targetCommit.removed_device_uuid ?? null,
+            removal_verified: true,
+          }
+        : {}),
     });
 
     return {
       processed: true,
       commitUuid,
+      commitType,
       type: 'COMMIT_ACK',
       isComplete: (ackRes as any)?.data?.is_complete ?? (ackRes as any)?.is_complete ?? false,
       status: (ackRes as any)?.data?.status ?? (ackRes as any)?.status ?? 'ACTIVE',
       newEpoch: toEpoch,
+      removalVerified,
     };
   }
 }
@@ -3099,7 +3700,37 @@ export async function recoverActiveWelcomeFlow(
     return { recovered: false, reason: 'MATCHING_KEYPACKAGE_NOT_FOUND' };
   }
 
-  // 3. Kirim Welcome ke MLS Worker untuk diproses secara lokal
+  // 3. Cek GroupState lokal & resolusi sesi aktif agar JOIN_WELCOME dapat menangani transisi lintas-generasi
+  let sessionUuid = options?.activeSessionUuid;
+  let activeSessionGeneration: number | undefined;
+  let activeSessionFloorSeq = 0;
+  try {
+    const roomRes = await fetchRoomDetail(cleanRoomUuid, cleanActiveDevUuid);
+    sessionUuid = sessionUuid || roomRes.data?.active_session?.session_uuid;
+    activeSessionGeneration = roomRes.data?.active_session?.generation_number;
+    activeSessionFloorSeq = Math.max(0, Number(roomRes.data?.active_session?.start_sequence ?? 1) - 1);
+  } catch {
+    // Abaikan jika gagal membaca detail room
+  }
+
+  let existingRestore: RestoreGroupStateResult | null = null;
+  try {
+    existingRestore = await workerClient.restoreGroupState({
+      roomUuid: cleanRoomUuid,
+      deviceUuid: cleanActiveDevUuid,
+      fencing: options?.fencing,
+    });
+  } catch {
+    existingRestore = null;
+  }
+
+  const needsSessionTransition =
+    existingRestore?.status === 'FOUND' &&
+    Boolean(sessionUuid) &&
+    existingRestore.sessionUuid?.toLowerCase() !== sessionUuid?.toLowerCase() &&
+    typeof activeSessionGeneration === 'number';
+
+  // Kirim Welcome ke MLS Worker untuk diproses secara lokal
   let joinRes: JoinWelcomeResult;
   try {
     joinRes = await workerClient.sendRequest<JoinWelcomePayload, JoinWelcomeResult>(
@@ -3111,6 +3742,17 @@ export async function recoverActiveWelcomeFlow(
         keyPackageHash: matchedPackage.key_package_hash,
         fencing: options?.fencing,
         isRecovery: true,
+        expectedPreviousRevision:
+          existingRestore?.status === 'FOUND' ? existingRestore.stateRevision : undefined,
+        sessionUuid,
+        sessionGeneration: activeSessionGeneration,
+        sessionTransition: needsSessionTransition
+          ? {
+              targetSessionUuid: sessionUuid!,
+              targetSessionGeneration: activeSessionGeneration!,
+              expectedFloorSequence: activeSessionFloorSeq,
+            }
+          : undefined,
       }
     );
   } catch (workerErr: any) {
@@ -3168,6 +3810,163 @@ export async function recoverActiveWelcomeFlow(
     epoch: recoveredEpoch,
     commitUuid: targetCommit.commit_uuid,
   };
+}
+
+/**
+ * Menyelaraskan GroupState lokal Worker jika tertinggal beberapa epoch di belakang room server
+ * dengan memproses seluruh Commit MLS berurutan (PROCESS_COMMIT) dan mengirimkan ACK jika diperlukan.
+ */
+export async function syncSubsequentCommitsFlow(
+  workerClient: BchatWorkerClient,
+  roomUuid: string,
+  activeDeviceUuid: string,
+  fromEpoch: number,
+  options?: {
+    fencing?: FencingRpcInput;
+    activeSessionUuid?: string;
+    targetEpoch?: number;
+  }
+): Promise<{ synced: boolean; finalEpoch: number; selfRemoved?: boolean; reason?: string }> {
+  const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid');
+  const cleanActiveDevUuid = normalizeCanonicalUuid(activeDeviceUuid, 'activeDeviceUuid');
+  let currentEpoch = fromEpoch;
+
+  try {
+    const laterCommitsRes = await fetchPendingCommits(cleanRoomUuid, cleanActiveDevUuid, fromEpoch);
+    const subsequentCommits = (laterCommitsRes.data || [])
+      .filter((c) => {
+        if (options?.activeSessionUuid && c.session_uuid) {
+          return c.session_uuid.toLowerCase() === options.activeSessionUuid.toLowerCase();
+        }
+        return true;
+      })
+      .sort((a, b) => parseInt(a.from_epoch, 10) - parseInt(b.from_epoch, 10));
+
+    for (const nextCommit of subsequentCommits) {
+      if (nextCommit.status !== 'ACTIVE' && nextCommit.status !== 'PENDING_ACKS') {
+        continue;
+      }
+
+      const commitType: 'ADD' | 'REMOVE' =
+        (nextCommit.commit_type ?? 'ADD').toUpperCase() === 'REMOVE' ? 'REMOVE' : 'ADD';
+      const fromEpochNum = parseInt(nextCommit.from_epoch, 10);
+      const toEpochNum = parseInt(nextCommit.to_epoch, 10);
+      if (fromEpochNum !== currentEpoch) {
+        return {
+          synced: false,
+          finalEpoch: currentEpoch,
+          reason: `Rantai commit tidak berurutan (diharapkan from_epoch=${currentEpoch}, ditemukan=${fromEpochNum}).`,
+        };
+      }
+
+      if (commitType === 'ADD' && nextCommit.added_device_uuid?.toLowerCase() === cleanActiveDevUuid.toLowerCase()) {
+        return {
+          synced: false,
+          finalEpoch: currentEpoch,
+          reason: 'Perangkat ini adalah target Welcome pada commit berikutnya dan wajib dipulihkan lewat JOIN_WELCOME.',
+        };
+      }
+
+      if (!nextCommit.commit_wire_base64) {
+        return {
+          synced: false,
+          finalEpoch: currentEpoch,
+          reason: `Commit payload untuk transisi epoch ${fromEpochNum}->${toEpochNum} tidak tersedia.`,
+        };
+      }
+
+      const procRes = await workerClient.sendRequest<ProcessCommitPayload, ProcessCommitResult>(
+        'PROCESS_COMMIT',
+        {
+          commitWireBase64: nextCommit.commit_wire_base64,
+          roomUuid: cleanRoomUuid,
+          deviceUuid: cleanActiveDevUuid,
+          fencing: options?.fencing,
+          expectedFromEpoch: nextCommit.from_epoch,
+          expectedToEpoch: nextCommit.to_epoch,
+          commitUuid: nextCommit.commit_uuid,
+          expectedCommitType: commitType,
+          expectedRemovedDeviceUuid: nextCommit.removed_device_uuid ?? null,
+          expectedRemovedLeafIndex: nextCommit.removed_leaf_index ?? null,
+        }
+      );
+
+      const resolvedEpoch = procRes?.epoch ? parseInt(procRes.epoch, 10) : NaN;
+      if (!Number.isFinite(resolvedEpoch) || resolvedEpoch !== toEpochNum) {
+        return {
+          synced: false,
+          finalEpoch: currentEpoch,
+          reason: `Epoch worker (${procRes?.epoch ?? 'kosong'}) tidak cocok dengan target commit (${toEpochNum}).`,
+        };
+      }
+      currentEpoch = resolvedEpoch;
+
+      if (procRes?.selfRemoved) {
+        await failPendingOutboxForRoom({
+          roomUuid: cleanRoomUuid,
+          reason: 'DEVICE_REMOVED_FROM_GROUP',
+        }).catch(() => {});
+
+        return {
+          synced: false,
+          finalEpoch: currentEpoch,
+          selfRemoved: true,
+          reason: 'Perangkat ini telah dikeluarkan dari grup MLS melalui Remove Commit.',
+        };
+      }
+
+      if (nextCommit.status === 'PENDING_ACKS') {
+        const sessionUuid =
+          nextCommit.session_uuid || options?.activeSessionUuid || '00000000-0000-0000-0000-000000000000';
+        const canonicalPayload = buildCanonicalCommitAckPayload({
+          commitType,
+          roomUuid: cleanRoomUuid,
+          sessionUuid,
+          commitUuid: nextCommit.commit_uuid,
+          signingDeviceUuid: cleanActiveDevUuid,
+          ackedEpoch: toEpochNum,
+          removedDeviceUuid: nextCommit.removed_device_uuid ?? null,
+        });
+        const signatureHex = await signCanonicalCommitAck(canonicalPayload, cleanActiveDevUuid);
+        await submitCommitAck(cleanRoomUuid, nextCommit.commit_uuid, {
+          device_uuid: cleanActiveDevUuid,
+          acked_epoch: toEpochNum,
+          signature: signatureHex,
+          ...(commitType === 'REMOVE'
+            ? {
+                removed_device_uuid: nextCommit.removed_device_uuid ?? null,
+                removal_verified: procRes.removalVerified ?? true,
+              }
+            : {}),
+        });
+      }
+    }
+
+    if (typeof options?.targetEpoch === 'number' && currentEpoch < options.targetEpoch) {
+      return {
+        synced: false,
+        finalEpoch: currentEpoch,
+        reason: `Tidak ditemukan rantai commit aktif untuk mengejar epoch server [${options.targetEpoch}] dari epoch lokal [${fromEpoch}].`,
+      };
+    }
+
+    const verifyRestore = await workerClient.restoreGroupState({
+      deviceUuid: cleanActiveDevUuid,
+      roomUuid: cleanRoomUuid,
+      fencing: options?.fencing,
+    });
+    if (verifyRestore.status !== 'FOUND' || parseInt(String(verifyRestore.epoch), 10) !== currentEpoch) {
+      return {
+        synced: false,
+        finalEpoch: currentEpoch,
+        reason: `Verifikasi disk GroupState pasca-sinkronisasi gagal (disk epoch=${verifyRestore.status === 'FOUND' ? verifyRestore.epoch : 'NOT_FOUND'}, expected=${currentEpoch}).`,
+      };
+    }
+
+    return { synced: true, finalEpoch: currentEpoch };
+  } catch (err: any) {
+    return { synced: false, finalEpoch: currentEpoch, reason: err?.message };
+  }
 }
 
 if (typeof window !== 'undefined') {

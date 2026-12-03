@@ -159,6 +159,8 @@ Route::middleware(['auth:sanctum'])->prefix('bchat/rooms')->group(function () {
         ->middleware('throttle:30,1,bchat_commit_ack');
     Route::post('/{roomUuid}/commits/{commitUuid}/welcome-ack', [BchatCommitRelayController::class, 'welcomeAck'])
         ->middleware('throttle:30,1,bchat_commit_ack');
+    Route::post('/{roomUuid}/evictions/{evictionUuid}/fallback-session', [BchatCommitRelayController::class, 'markEvictionFallback'])
+        ->middleware('throttle:30,1,bchat_commit_publish');
 });
 
 // B-CHAT E2EE History Transfer Plane (Tahap 2B) — Manajemen & Pengunduhan

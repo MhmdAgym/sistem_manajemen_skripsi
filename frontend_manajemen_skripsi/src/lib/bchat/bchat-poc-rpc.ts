@@ -11,6 +11,10 @@ import {
   type WorkerRpcAction,
   type WorkerRpcRequest,
   type WorkerRpcResponse,
+  type CommitRemoveMemberPayload,
+  type CommitRemoveMemberResult,
+  type InspectGroupMembersPayload,
+  type InspectGroupMembersResult,
   type RestoreGroupStatePayload,
   type RestoreGroupStateResult,
   type WorkerRestoreStatus,
@@ -33,6 +37,10 @@ import {
 } from './bchat-poc-types';
 
 export type {
+  CommitRemoveMemberPayload,
+  CommitRemoveMemberResult,
+  InspectGroupMembersPayload,
+  InspectGroupMembersResult,
   RestoreGroupStatePayload,
   RestoreGroupStateResult,
   WorkerRestoreStatus,
@@ -279,6 +287,34 @@ export class BchatWorkerClient {
   ): Promise<DeriveAttachmentKeyResult> {
     return this.sendRequest<DeriveAttachmentKeyPayload, DeriveAttachmentKeyResult>(
       'DERIVE_ATTACHMENT_KEY',
+      payload,
+      timeoutMs
+    );
+  }
+
+  /**
+   * Membentuk Remove Commit MLS Proposal-only (tanpa Welcome) untuk mencabut perangkat tertentu.
+   */
+  public commitRemoveMember(
+    payload: CommitRemoveMemberPayload,
+    timeoutMs = 15000
+  ): Promise<CommitRemoveMemberResult> {
+    return this.sendRequest<CommitRemoveMemberPayload, CommitRemoveMemberResult>(
+      'COMMIT_REMOVE_MEMBER',
+      payload,
+      timeoutMs
+    );
+  }
+
+  /**
+   * Menginspeksi ringkasan leaf/device_uuid aktif dan status groupActiveState di worker tanpa membocorkan RatchetTree.
+   */
+  public inspectGroupMembers(
+    payload: InspectGroupMembersPayload = {},
+    timeoutMs = 10000
+  ): Promise<InspectGroupMembersResult> {
+    return this.sendRequest<InspectGroupMembersPayload, InspectGroupMembersResult>(
+      'INSPECT_GROUP_MEMBERS',
       payload,
       timeoutMs
     );

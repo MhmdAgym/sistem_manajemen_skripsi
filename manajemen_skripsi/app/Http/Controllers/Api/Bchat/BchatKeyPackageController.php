@@ -44,7 +44,8 @@ class BchatKeyPackageController extends Controller
             $result = $this->keyPackageService->uploadKeyPackages(
                 user: $user,
                 deviceUuid: $deviceUuid,
-                packages: $packages
+                packages: $packages,
+                headerDeviceUuid: $request->header('X-Bchat-Device-Uuid')
             );
 
             return response()->json([
@@ -89,7 +90,8 @@ class BchatKeyPackageController extends Controller
         try {
             $result = $this->keyPackageService->fetchPartnerKeyPackage(
                 user: $user,
-                roomUuid: $roomUuid
+                roomUuid: $roomUuid,
+                callerDeviceUuid: $request->header('X-Bchat-Device-Uuid')
             );
 
             return response()->json([
@@ -133,7 +135,8 @@ class BchatKeyPackageController extends Controller
             $result = $this->keyPackageService->fetchDeviceKeyPackage(
                 user: $user,
                 roomUuid: $roomUuid,
-                deviceUuid: $deviceUuid
+                deviceUuid: $deviceUuid,
+                callerDeviceUuid: $request->header('X-Bchat-Device-Uuid')
             );
 
             return response()->json([

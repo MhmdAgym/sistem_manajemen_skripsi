@@ -68,6 +68,13 @@ import {
 } from '@/lib/bchat/storage/bchat-idb-schema';
 import { idbGet, idbPut } from '@/lib/bchat/storage/bchat-idb-core';
 import { normalizeCanonicalUuid } from '@/lib/bchat/storage/bchat-storage-aad';
+import {
+  createCapabilitiesWithDeviceUuidExtension,
+  createDeviceUuidExtension,
+  createRemoveCommitFromState,
+  listRatchetTreeLeafEntries,
+  processCommitWithRemovalVerification,
+} from '@/lib/bchat/mls/bchat-mls-leaf-identity';
 
 import type {
   WorkerRpcRequest,
@@ -81,6 +88,10 @@ import type {
   CreateGroupResult,
   CommitAddMemberPayload,
   CommitAddMemberResult,
+  CommitRemoveMemberPayload,
+  CommitRemoveMemberResult,
+  InspectGroupMembersPayload,
+  InspectGroupMembersResult,
   JoinWelcomePayload,
   JoinWelcomeResult,
   ProcessCommitPayload,
@@ -119,6 +130,8 @@ let currentEpoch: string | null = null;
 let currentStateRevision: string | null = null;
 let currentGroupIdHash: string | null = null;
 let currentFencing: FencingCredentials | null = null;
+let currentSessionUuid: string | null = null;
+let currentSessionGeneration: number | null = null;
 
 // FAIL-CLOSED SESSION LOCK STATE:
 // Mengunci seluruh operasi MLS di memori Worker jika terjadi kegagalan persistensi.
@@ -136,6 +149,20 @@ function unlockSession(): void {
   sessionLockReason = null;
 }
 
+function assertGroupActiveForMutation(operation: string): void {
+  if (!clientState) {
+    return;
+  }
+  const kind = clientState.groupActiveState?.kind ?? 'active';
+  if (kind !== 'active') {
+    const err = new Error(
+      `Operasi MLS '${operation}' ditolak karena perangkat ini tidak lagi aktif pada grup (groupActiveState=${kind}).`
+    );
+    err.name = kind === 'removedFromGroup' ? 'DEVICE_REMOVED_FROM_GROUP' : 'GROUP_NOT_ACTIVE';
+    throw err;
+  }
+}
+
 /**
  * Membersihkan seluruh state sesi grup dari memori Worker (Zero State Retention).
  * Wajib dipanggil saat restore gagal, dibatalkan, atau terdeteksi stale lease.
@@ -148,6 +175,8 @@ function clearWorkerGroupSession(): void {
   currentStateRevision = null;
   currentGroupIdHash = null;
   currentFencing = null;
+  currentSessionUuid = null;
+  currentSessionGeneration = null;
 }
 
 function areUint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -501,6 +530,8 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
           fencing = genPayload.fencing;
         }
 
+        const canonicalDeviceUuid = normalizeCanonicalUuid(deviceUuid, 'deviceUuid');
+
         const cred = {
           credentialType: defaultCredentialTypes.basic,
           identity: new TextEncoder().encode(currentIdentity),
@@ -508,6 +539,8 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
 
         const kp = await generateKeyPackage({
           credential: cred,
+          capabilities: createCapabilitiesWithDeviceUuidExtension(),
+          leafNodeExtensions: [createDeviceUuidExtension(canonicalDeviceUuid)],
           cipherSuite: mlsContext.cipherSuite,
         });
 
@@ -517,7 +550,6 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
         const base64Wire = bytesToBase64(publicBytes);
 
         // MANDATORY DURABLE STORAGE: Simpan PrivateKeyPackage terenkripsi ke pending_key_packages
-        const canonicalDeviceUuid = normalizeCanonicalUuid(deviceUuid, 'deviceUuid');
         try {
           await savePendingKeyPackage({
             deviceUuid: canonicalDeviceUuid,
@@ -615,23 +647,39 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
         });
 
         // Wajib simpan GroupState secara transaksional di IndexedDB sebelum adopsi
+        const resolvedExpectedPrevRev =
+          groupPayload.expectedPreviousRevision !== undefined
+            ? groupPayload.expectedPreviousRevision
+            : groupPayload.sessionTransition
+              ? (currentStateRevision ?? null)
+              : null;
+        const resolvedSessionUuid =
+          groupPayload.sessionUuid ?? groupPayload.sessionTransition?.targetSessionUuid;
+        const resolvedSessionGen =
+          groupPayload.sessionGeneration ?? groupPayload.sessionTransition?.targetSessionGeneration;
+
         let newRevision: string;
         try {
           const persistRes = await persistGroupState({
             deviceUuid: canonicalDeviceUuid,
             roomUuid: canonicalRoomUuid,
             state: candidateState,
-            expectedPreviousRevision: null,
+            expectedPreviousRevision: resolvedExpectedPrevRev,
             fencing: {
               ownerToken: fencing.ownerToken,
               generation: fencing.generation,
             },
+            ...(resolvedSessionUuid ? { sessionUuid: resolvedSessionUuid } : {}),
+            ...(typeof resolvedSessionGen === 'number' ? { sessionGeneration: resolvedSessionGen } : {}),
+            ...(groupPayload.sessionTransition ? { sessionTransition: groupPayload.sessionTransition } : {}),
           });
           newRevision = persistRes.stateRevision;
           currentDeviceUuid = canonicalDeviceUuid;
           currentRoomUuid = canonicalRoomUuid;
           currentFencing = fencing;
           currentStateRevision = newRevision;
+          currentSessionUuid = resolvedSessionUuid ?? null;
+          currentSessionGeneration = typeof resolvedSessionGen === 'number' ? resolvedSessionGen : null;
         } catch (persistErr: any) {
           // FAIL-CLOSED: Jangan adopsi state baru dan kunci sesi
           lockSession(`CREATE_GROUP persistensi gagal: ${persistErr?.message || 'Unknown error'}`);
@@ -666,6 +714,7 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
         if (!mlsContext || !clientState) {
           throw new Error('Grup MLS belum dibuat pada peer aktif.');
         }
+        assertGroupActiveForMutation('COMMIT_ADD_MEMBER');
         if (currentRole !== 'mahasiswa' && currentRole !== 'dosen') {
           throw new Error('Hanya peer aktif yang diizinkan memanggil COMMIT_ADD_MEMBER.');
         }
@@ -746,6 +795,17 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
         const operationId = commitPayload.operationId ?? generateCryptoRandomUuid();
 
         // Wajib simpan GroupState baru + Commit & Welcome outbox dalam SATU transaksi atomik
+        const resolvedSessionUuid =
+          commitPayload.sessionUuid ??
+          commitPayload.sessionTransition?.targetSessionUuid ??
+          currentSessionUuid ??
+          undefined;
+        const resolvedSessionGen =
+          commitPayload.sessionGeneration ??
+          commitPayload.sessionTransition?.targetSessionGeneration ??
+          currentSessionGeneration ??
+          undefined;
+
         let newRevision: string;
         try {
           const persistRes = await persistGroupStateAndProtocolOutbox({
@@ -758,12 +818,16 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
               generation: fencing.generation,
             },
             operationId,
+            ...(resolvedSessionUuid ? { sessionUuid: resolvedSessionUuid } : {}),
+            ...(typeof resolvedSessionGen === 'number' ? { sessionGeneration: resolvedSessionGen } : {}),
+            ...(commitPayload.sessionTransition ? { sessionTransition: commitPayload.sessionTransition } : {}),
             commitOutbox: {
               clientMessageUuid: commitMsgUuid,
               messageType: 'commit',
               ciphertextBytes: commitBytes,
               epoch: commitResult.newState.groupContext.epoch.toString(),
               seq: 1,
+              ...(resolvedSessionUuid ? { metadata: { session_uuid: resolvedSessionUuid } } : {}),
             },
             welcomeOutbox: {
               clientMessageUuid: welcomeMsgUuid,
@@ -771,6 +835,7 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
               ciphertextBytes: welcomeBytes,
               epoch: commitResult.newState.groupContext.epoch.toString(),
               seq: 2,
+              ...(resolvedSessionUuid ? { metadata: { session_uuid: resolvedSessionUuid } } : {}),
             },
           });
           newRevision = persistRes.stateRevision;
@@ -778,6 +843,8 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
           currentRoomUuid = canonicalRoomUuid;
           currentFencing = fencing;
           currentStateRevision = newRevision;
+          if (resolvedSessionUuid) currentSessionUuid = resolvedSessionUuid;
+          if (typeof resolvedSessionGen === 'number') currentSessionGeneration = resolvedSessionGen;
         } catch (persistErr: any) {
           // FAIL-CLOSED: Penguncian sesi mutlak jika persistensi outbox/group state gagal
           lockSession(`COMMIT_ADD_MEMBER persistensi gagal: ${persistErr?.message || 'Unknown error'}`);
@@ -802,6 +869,143 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
         };
 
         const response: WorkerRpcResponse<CommitAddMemberResult> = {
+          requestId,
+          action,
+          success: true,
+          data: result,
+        };
+        self.postMessage(response);
+        break;
+      }
+
+      // ---------------------------------------------------------------------
+      // 4b. COMMIT_REMOVE_MEMBER: Commit Remove Proposal-only (Tanpa Welcome)
+      // ---------------------------------------------------------------------
+      case 'COMMIT_REMOVE_MEMBER': {
+        if (!mlsContext || !clientState) {
+          throw new Error('Grup MLS belum dibuat pada peer aktif.');
+        }
+        assertGroupActiveForMutation('COMMIT_REMOVE_MEMBER');
+        if (currentRole !== 'mahasiswa' && currentRole !== 'dosen') {
+          throw new Error('Hanya peer aktif yang diizinkan memanggil COMMIT_REMOVE_MEMBER.');
+        }
+
+        const removePayload = payload as CommitRemoveMemberPayload;
+        if (!removePayload?.targetDeviceUuid) {
+          throw new Error('COMMIT_REMOVE_MEMBER membutuhkan targetDeviceUuid.');
+        }
+        const canonicalTargetUuid = normalizeCanonicalUuid(removePayload.targetDeviceUuid, 'targetDeviceUuid');
+
+        const roomUuid = removePayload.roomUuid ?? currentRoomUuid;
+        if (!roomUuid) {
+          throw new Error('COMMIT_REMOVE_MEMBER membutuhkan roomUuid.');
+        }
+        const canonicalRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid');
+
+        let deviceUuid: string | null = null;
+        if (removePayload && 'deviceUuid' in removePayload && removePayload.deviceUuid) {
+          deviceUuid = removePayload.deviceUuid;
+        } else {
+          deviceUuid = currentDeviceUuid;
+        }
+        if (!deviceUuid) {
+          throw new Error('COMMIT_REMOVE_MEMBER: identitas device tidak tersedia pada payload atau sesi Worker.');
+        }
+        const canonicalDeviceUuid = normalizeCanonicalUuid(deviceUuid, 'deviceUuid');
+
+        let fencing: FencingCredentials | null = null;
+        if (removePayload && 'fencing' in removePayload && removePayload.fencing?.ownerToken && removePayload.fencing?.generation) {
+          fencing = removePayload.fencing;
+        } else {
+          fencing = currentFencing;
+        }
+        if (!fencing) {
+          throw new Error('COMMIT_REMOVE_MEMBER: fencing credentials tidak tersedia pada payload atau sesi Worker.');
+        }
+
+        const verifiedHints = (removePayload.verifiedLegacyKeyPackages ?? []).map((h) => ({
+          deviceUuid: h.deviceUuid,
+          publicKeyPackageBytes: base64ToBytes(h.publicKeyPackageBase64),
+        }));
+
+        const removeOutput = await createRemoveCommitFromState({
+          context: mlsContext,
+          state: clientState,
+          targetDeviceUuid: canonicalTargetUuid,
+          verifiedLegacyKeyPackages: verifiedHints,
+        });
+
+        const commitBytes = encode(mlsMessageEncoder, removeOutput.commit);
+        const commitMsgUuid = removePayload.clientMessageUuidCommit ?? generateCryptoRandomUuid();
+        const operationId = removePayload.operationId ?? generateCryptoRandomUuid();
+
+        const resolvedSessionUuid =
+          removePayload.sessionUuid ??
+          removePayload.sessionTransition?.targetSessionUuid ??
+          currentSessionUuid ??
+          undefined;
+        const resolvedSessionGen =
+          removePayload.sessionGeneration ??
+          removePayload.sessionTransition?.targetSessionGeneration ??
+          currentSessionGeneration ??
+          undefined;
+
+        let newRevision: string;
+        try {
+          const persistRes = await persistGroupStateAndProtocolOutbox({
+            deviceUuid: canonicalDeviceUuid,
+            roomUuid: canonicalRoomUuid,
+            state: removeOutput.newState,
+            expectedPreviousRevision: currentStateRevision,
+            fencing: {
+              ownerToken: fencing.ownerToken,
+              generation: fencing.generation,
+            },
+            operationId,
+            ...(resolvedSessionUuid ? { sessionUuid: resolvedSessionUuid } : {}),
+            ...(typeof resolvedSessionGen === 'number' ? { sessionGeneration: resolvedSessionGen } : {}),
+            ...(removePayload.sessionTransition ? { sessionTransition: removePayload.sessionTransition } : {}),
+            commitOutbox: {
+              clientMessageUuid: commitMsgUuid,
+              messageType: 'commit',
+              ciphertextBytes: commitBytes,
+              epoch: removeOutput.newState.groupContext.epoch.toString(),
+              seq: 1,
+              metadata: {
+                commit_type: 'REMOVE',
+                removed_device_uuid: canonicalTargetUuid,
+                removed_leaf_index: removeOutput.removedLeafIndex,
+                ...(resolvedSessionUuid ? { session_uuid: resolvedSessionUuid } : {}),
+              },
+            },
+          });
+          newRevision = persistRes.stateRevision;
+          currentDeviceUuid = canonicalDeviceUuid;
+          currentRoomUuid = canonicalRoomUuid;
+          currentFencing = fencing;
+          currentStateRevision = newRevision;
+          if (resolvedSessionUuid) currentSessionUuid = resolvedSessionUuid;
+          if (typeof resolvedSessionGen === 'number') currentSessionGeneration = resolvedSessionGen;
+        } catch (persistErr: any) {
+          lockSession(`COMMIT_REMOVE_MEMBER persistensi gagal: ${persistErr?.message || 'Unknown error'}`);
+          throw persistErr;
+        }
+
+        clientState = removeOutput.newState;
+        currentEpoch = clientState.groupContext.epoch.toString();
+
+        const result: CommitRemoveMemberResult = {
+          commitWireBase64: bytesToBase64(commitBytes),
+          removedDeviceUuid: canonicalTargetUuid,
+          removedLeafIndex: removeOutput.removedLeafIndex,
+          mappingSource: removeOutput.mappingSource,
+          clientMessageUuidCommit: commitMsgUuid,
+          operationId,
+          epoch: currentEpoch,
+          stateRevision: newRevision,
+        };
+
+        const response: WorkerRpcResponse<CommitRemoveMemberResult> = {
           requestId,
           action,
           success: true,
@@ -914,6 +1118,15 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
         }
 
         // SATU transaksi atomik multi-store [tab_leases, group_states, pending_key_packages]
+        const resolvedExpectedPrevRev =
+          joinPayload.expectedPreviousRevision !== undefined
+            ? joinPayload.expectedPreviousRevision
+            : (currentStateRevision ?? null);
+        const resolvedSessionUuid =
+          joinPayload.sessionUuid ?? joinPayload.sessionTransition?.targetSessionUuid;
+        const resolvedSessionGen =
+          joinPayload.sessionGeneration ?? joinPayload.sessionTransition?.targetSessionGeneration;
+
         let newRevision: string;
         try {
           const persistRes = await joinGroupAndConsumePackage({
@@ -921,18 +1134,23 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
             roomUuid: canonicalRoomUuid,
             keyPackageHash: keyPkgHash,
             state: candidateState,
-            expectedPreviousRevision: currentStateRevision ?? null,
+            expectedPreviousRevision: resolvedExpectedPrevRev,
             fencing: {
               ownerToken: fencing.ownerToken,
               generation: fencing.generation,
             },
             allowRecoveryReuse: !!joinPayload.isRecovery,
+            ...(resolvedSessionUuid ? { sessionUuid: resolvedSessionUuid } : {}),
+            ...(typeof resolvedSessionGen === 'number' ? { sessionGeneration: resolvedSessionGen } : {}),
+            ...(joinPayload.sessionTransition ? { sessionTransition: joinPayload.sessionTransition } : {}),
           });
           newRevision = persistRes.stateRevision;
           currentDeviceUuid = canonicalDeviceUuid;
           currentRoomUuid = canonicalRoomUuid;
           currentFencing = fencing;
           currentStateRevision = newRevision;
+          currentSessionUuid = resolvedSessionUuid ?? null;
+          currentSessionGeneration = typeof resolvedSessionGen === 'number' ? resolvedSessionGen : null;
         } catch (joinErr: any) {
           // FAIL-CLOSED: Kunci sesi jika penyimpanan / konsumsi atomik gagal
           lockSession(`JOIN_WELCOME persistensi gagal: ${joinErr?.message || 'Unknown error'}`);
@@ -1009,12 +1227,17 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
 
         // Idempotency check: jika expectedToEpoch diberikan dan currentEpoch sudah >= expectedToEpoch
         if (procPayload.expectedToEpoch && BigInt(curEpochStr) >= BigInt(procPayload.expectedToEpoch)) {
+          const activeKind = clientState.groupActiveState?.kind ?? 'active';
           const idempotentRes: ProcessCommitResult = {
             roomUuid: canonicalRoomUuid,
             deviceUuid: canonicalDeviceUuid,
             epoch: curEpochStr,
             stateRevision: currentStateRevision ?? '',
             actionTaken: 'accept_idempotent',
+            selfRemoved: activeKind === 'removedFromGroup',
+            groupActiveStateKind: activeKind,
+            removalVerified: true,
+            removedLeafIndex: procPayload.expectedRemovedLeafIndex ?? null,
           };
           const response: WorkerRpcResponse<ProcessCommitResult> = {
             requestId,
@@ -1038,24 +1261,32 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
           throw new Error('PROCESS_COMMIT: Gagal mendekode commitWireBase64.');
         }
 
-        // Proses commit via ts-mls
-        let recvResult;
+        const verifiedHints = (procPayload.verifiedLegacyKeyPackages ?? []).map((h) => ({
+          deviceUuid: h.deviceUuid,
+          publicKeyPackageBytes: base64ToBytes(h.publicKeyPackageBase64),
+        }));
+
+        // Proses commit via ts-mls + verifikasi Remove Commit & deteksi removedFromGroup
+        let procOutcome;
         try {
-          recvResult = await processMessage({
+          procOutcome = await processCommitWithRemovalVerification({
             context: mlsContext,
             state: clientState,
             message: decodedCommit as any,
-            callback: acceptAll,
+            expectedCommitType: procPayload.expectedCommitType ?? 'ADD',
+            expectedRemovedDeviceUuid: procPayload.expectedRemovedDeviceUuid ?? null,
+            expectedRemovedLeafIndex: procPayload.expectedRemovedLeafIndex ?? null,
+            verifiedLegacyKeyPackages: verifiedHints,
           });
         } catch (procErr: any) {
-          throw new Error(`PROCESS_COMMIT gagal memproses pesan Commit: ${procErr?.message || procErr}`);
+          const wrapped = new Error(`PROCESS_COMMIT gagal memproses pesan Commit: ${procErr?.message || procErr}`);
+          if (procErr?.code) {
+            wrapped.name = procErr.code;
+          }
+          throw wrapped;
         }
 
-        if (recvResult.kind !== 'newState') {
-          throw new Error(`PROCESS_COMMIT: Hasil pemrosesan bukan newState (kind: ${(recvResult as any).kind}).`);
-        }
-
-        const candidateState = recvResult.newState;
+        const candidateState = procOutcome.newState;
         const newEpochStr = candidateState.groupContext.epoch.toString();
 
         // Verifikasi bahwa epoch benar-benar bertambah maju
@@ -1096,7 +1327,11 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
           deviceUuid: canonicalDeviceUuid,
           epoch: newEpochStr,
           stateRevision: newRevision,
-          actionTaken: recvResult.actionTaken,
+          actionTaken: procOutcome.actionTaken,
+          selfRemoved: procOutcome.selfRemoved,
+          groupActiveStateKind: procOutcome.groupActiveStateKind,
+          removalVerified: procOutcome.removalVerified,
+          removedLeafIndex: procOutcome.removedLeafIndex,
         };
 
         const response: WorkerRpcResponse<ProcessCommitResult> = {
@@ -1116,6 +1351,7 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
         if (!mlsContext || !clientState) {
           throw new Error('State grup belum aktif untuk melakukan enkripsi pesan.');
         }
+        assertGroupActiveForMutation('ENCRYPT_MESSAGE');
 
         const encPayload = payload as EncryptMessagePayload;
         if (typeof encPayload?.plaintext !== 'string') {
@@ -1681,6 +1917,8 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
           currentStateRevision = restoreRes.stateRevision || '1';
           currentGroupIdHash = computedHash;
           currentFencing = { ...fencing };
+          currentSessionUuid = restoreRes.sessionUuid ?? null;
+          currentSessionGeneration = restoreRes.sessionGeneration ?? null;
           unlockSession();
 
           const result: RestoreGroupStateResult = {
@@ -1689,6 +1927,9 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
             groupIdHash: computedHash,
             stateRevision: restoreRes.stateRevision,
             lastProcessedSequence: restoreRes.lastProcessedSequence,
+            sessionUuid: restoreRes.sessionUuid ?? null,
+            sessionGeneration: restoreRes.sessionGeneration ?? null,
+            groupActiveStateKind: restoredState.groupActiveState?.kind ?? 'active',
             message: 'GroupState berhasil dipulihkan, divalidasi, dan diadopsi ke memori Worker.',
           };
           self.postMessage({ requestId, action, success: true, data: result });
@@ -1907,6 +2148,43 @@ self.onmessage = async (event: MessageEvent<WorkerRpcRequest>) => {
         };
 
         const response: WorkerRpcResponse<DeriveAttachmentKeyResult> = {
+          requestId,
+          action,
+          success: true,
+          data: result,
+        };
+        self.postMessage(response);
+        break;
+      }
+
+      // ---------------------------------------------------------------------
+      // 13. INSPECT_GROUP_MEMBERS: Inspeksi aman anggota leaf & status aktif grup
+      // ---------------------------------------------------------------------
+      case 'INSPECT_GROUP_MEMBERS': {
+        if (!clientState) {
+          throw new Error('State grup belum aktif untuk menginspeksi anggota.');
+        }
+        const inspectPayload = (payload ?? {}) as InspectGroupMembersPayload;
+        if (inspectPayload.roomUuid) {
+          const canonicalReqRoom = normalizeCanonicalUuid(inspectPayload.roomUuid, 'roomUuid');
+          const roomUuidFromGroup = new TextDecoder().decode(clientState.groupContext.groupId);
+          if (normalizeCanonicalUuid(roomUuidFromGroup, 'groupContext.groupId') !== canonicalReqRoom) {
+            throw new Error(
+              `Ketidakcocokan room saat inspeksi anggota: '${roomUuidFromGroup}' vs '${canonicalReqRoom}'.`
+            );
+          }
+        }
+
+        const entries = listRatchetTreeLeafEntries(clientState);
+        const result: InspectGroupMembersResult = {
+          groupActiveStateKind: clientState.groupActiveState?.kind ?? 'active',
+          members: entries.map((entry) => ({
+            leafIndex: entry.leafIndex,
+            deviceUuid: entry.deviceUuid,
+          })),
+        };
+
+        const response: WorkerRpcResponse<InspectGroupMembersResult> = {
           requestId,
           action,
           success: true,
