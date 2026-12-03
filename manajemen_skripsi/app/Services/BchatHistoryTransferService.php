@@ -151,6 +151,10 @@ class BchatHistoryTransferService
      */
     public function getPendingTransfersForSource(User $user, BchatUserDevice $sourceDevice): Collection
     {
+        if (!$sourceDevice->is_trusted) {
+            throw new BchatHistoryTransferException('Perangkat sumber bukan merupakan perangkat tepercaya.', 'SOURCE_DEVICE_NOT_TRUSTED', 403);
+        }
+
         // Expire-kan sesi yang telah melewati TTL
         BchatHistoryTransfer::where('source_device_id', $sourceDevice->id)
             ->whereIn('status', ['REQUESTED', 'READY'])
@@ -171,6 +175,9 @@ class BchatHistoryTransferService
      */
     public function getTransferDetail(User $user, string $transferUuid, BchatUserDevice $device): BchatHistoryTransfer
     {
+        if (!$device->is_trusted) {
+            throw new BchatHistoryTransferException('Perangkat belum disetujui sebagai perangkat tepercaya.', 'DEVICE_NOT_TRUSTED', 403);
+        }
         $transfer = BchatHistoryTransfer::where('transfer_uuid', strtolower(trim($transferUuid)))
             ->where('user_id', $user->id)
             ->first();
@@ -221,6 +228,10 @@ class BchatHistoryTransferService
 
             if ((int) $transfer->source_device_id !== (int) $sourceDevice->id) {
                 throw new BchatHistoryTransferException('Hanya perangkat sumber yang ditunjuk yang berhak mengunggah snapshot.', 'FORBIDDEN_NOT_SOURCE_DEVICE', 403);
+            }
+
+            if (!$sourceDevice->is_trusted) {
+                throw new BchatHistoryTransferException('Perangkat sumber bukan merupakan perangkat tepercaya.', 'SOURCE_DEVICE_NOT_TRUSTED', 403);
             }
 
             if ($transfer->isExpired()) {
@@ -313,6 +324,10 @@ class BchatHistoryTransferService
             throw new BchatHistoryTransferException('Perangkat Anda bukan merupakan perangkat penerima target dari transfer ini.', 'FORBIDDEN_NOT_RECIPIENT_DEVICE', 403);
         }
 
+        if (!$recipientDevice->is_trusted) {
+            throw new BchatHistoryTransferException('Perangkat penerima belum disetujui sebagai perangkat tepercaya.', 'RECIPIENT_NOT_TRUSTED', 403);
+        }
+
         if ($transfer->isExpired()) {
             $transfer->update(['status' => 'EXPIRED']);
             throw new BchatHistoryTransferException('Sesi transfer riwayat telah kedaluwarsa.', 'TRANSFER_EXPIRED', 410);
@@ -370,6 +385,10 @@ class BchatHistoryTransferService
 
             if ((int) $transfer->recipient_device_id !== (int) $recipientDevice->id) {
                 throw new BchatHistoryTransferException('Hanya perangkat penerima yang berhak mengonfirmasi penyelesaian transfer.', 'FORBIDDEN_NOT_RECIPIENT_DEVICE', 403);
+            }
+
+            if (!$recipientDevice->is_trusted) {
+                throw new BchatHistoryTransferException('Perangkat penerima belum disetujui sebagai perangkat tepercaya.', 'RECIPIENT_NOT_TRUSTED', 403);
             }
 
             if ($transfer->status === 'COMPLETED') {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Resources\Bchat;
 
+use App\Models\BchatDeviceEviction;
 use App\Models\BchatRoom;
 use App\Models\BchatRoomMember;
 use App\Models\BchatRoomSession;
@@ -11,6 +12,7 @@ use App\Models\BchatWelcomeChallenge;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Resource untuk detail metadata ruang obrolan (GET /api/bchat/rooms/{roomUuid}).
@@ -79,6 +81,22 @@ class BchatRoomDetailResource extends JsonResource
             $groupIdHash = $activeChallenge->group_id_hash ?? $room->group_id_hash;
         }
 
+        $pendingEvictions = collect();
+        if ($room->activeSession && Schema::hasTable('bchat_device_evictions')) {
+            $pendingEvictions = BchatDeviceEviction::with('targetDevice:id,device_uuid')
+                ->where('room_id', $room->id)
+                ->where('session_id', $room->activeSession->id)
+                ->whereIn('resolution_mode', BchatDeviceEviction::UNRESOLVED_MODES)
+                ->orderBy('id', 'asc')
+                ->get();
+        }
+
+        $primaryBlockingEviction = $pendingEvictions->first(
+            fn (BchatDeviceEviction $e) => $e->resolution_mode === BchatDeviceEviction::MODE_REQUIRES_DEVICE_ONBOARDING
+        ) ?? $pendingEvictions->first(
+            fn (BchatDeviceEviction $e) => $e->resolution_mode === BchatDeviceEviction::MODE_FALLBACK_SESSION_REQUIRED
+        ) ?? $pendingEvictions->first();
+
         return [
             'room_uuid'     => (string) $room->room_uuid,
             'status'        => (string) $room->status,
@@ -139,6 +157,27 @@ class BchatRoomDetailResource extends JsonResource
                 'action_required'        => $pendingSessionActionHint['action_required'],
                 'action_type'            => $pendingSessionActionHint['action_type'],
             ] : null,
+            'pending_evictions' => $pendingEvictions->map(function (BchatDeviceEviction $eviction): array {
+                return [
+                    'eviction_uuid'      => (string) $eviction->eviction_uuid,
+                    'target_device_uuid' => $eviction->targetDevice?->device_uuid,
+                    'target_user_id'     => (int) $eviction->target_user_id,
+                    'resolution_mode'    => (string) $eviction->resolution_mode,
+                    'fallback_reason'    => $eviction->fallback_reason,
+                    'removed_leaf_index' => $eviction->removed_leaf_index !== null ? (int) $eviction->removed_leaf_index : null,
+                    'created_at'         => $eviction->created_at?->toIso8601String(),
+                ];
+            })->values()->all(),
+            'eviction_gate' => [
+                'has_blocking_eviction'    => $pendingEvictions->isNotEmpty(),
+                'blocking_mode'            => $primaryBlockingEviction?->resolution_mode,
+                'fallback_required'        => $pendingEvictions->contains(
+                    fn (BchatDeviceEviction $e) => $e->resolution_mode === BchatDeviceEviction::MODE_FALLBACK_SESSION_REQUIRED
+                ),
+                'requires_device_onboarding' => $pendingEvictions->contains(
+                    fn (BchatDeviceEviction $e) => $e->resolution_mode === BchatDeviceEviction::MODE_REQUIRES_DEVICE_ONBOARDING
+                ),
+            ],
             'created_at'    => $room->created_at?->toIso8601String(),
             'updated_at'    => $room->updated_at?->toIso8601String(),
         ];

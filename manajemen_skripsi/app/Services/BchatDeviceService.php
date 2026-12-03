@@ -3,20 +3,30 @@
 namespace App\Services;
 
 use App\Exceptions\BchatDeviceException;
+use App\Models\BchatCommit;
+use App\Models\BchatCommitAck;
+use App\Models\BchatDeviceEviction;
 use App\Models\BchatDevicePairing;
+use App\Models\BchatHistoryTransfer;
 use App\Models\BchatKeyPackage;
 use App\Models\BchatRegistrationNonce;
 use App\Models\BchatRoom;
+use App\Models\BchatRoomMember;
+use App\Models\BchatRoomSession;
 use App\Models\BchatStepUpToken;
 use App\Models\BchatUserDevice;
 use App\Models\BchatWelcomeChallenge;
+use App\Models\BchatWsAuthChallenge;
 use App\Models\User;
 use App\Services\BchatPairingVerificationService;
 use App\Services\BchatPopVerificationService;
 use App\Services\BchatWelcomeAckVerificationService;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Throwable;
 
@@ -27,11 +37,249 @@ class BchatDeviceService
      */
     public const ACTION_SCOPE_REGISTRATION = 'DEVICE_REGISTRATION';
 
+    /**
+     * Cakupan aksi step-up untuk pencabutan perangkat.
+     */
+    public const ACTION_SCOPE_REVOCATION = 'DEVICE_REVOCATION';
+
     protected BchatPopVerificationService $popVerificationService;
 
     public function __construct(?BchatPopVerificationService $popVerificationService = null)
     {
         $this->popVerificationService = $popVerificationService ?? app(BchatPopVerificationService::class);
+    }
+
+    /**
+     * Validasi perangkat pemanggil secara fail-closed berdasarkan UUID eksplisit.
+     * Menolak header kosong, format tidak valid, milik akun lain, status REVOKED, atau untrusted.
+     *
+     * @throws BchatDeviceException
+     */
+    public static function requireVerifiedDevice(
+        User $user,
+        ?string $rawDeviceUuid,
+        bool $requireTrusted = true,
+        string $inactiveErrorCode = 'DEVICE_NOT_ACTIVE',
+        int $inactiveHttpStatus = 403,
+        int $missingHeaderHttpStatus = 403,
+        string $missingHeaderErrorCode = 'DEVICE_UUID_REQUIRED',
+        string $untrustedErrorCode = 'DEVICE_NOT_TRUSTED',
+        string $inactiveMessagePrefix = 'Operasi B-CHAT ditolak.'
+    ): BchatUserDevice {
+        if ($rawDeviceUuid === null || trim($rawDeviceUuid) === '') {
+            throw new BchatDeviceException(
+                trim($inactiveMessagePrefix . ' Header X-Bchat-Device-Uuid wajib disertakan.'),
+                $missingHeaderErrorCode,
+                $missingHeaderHttpStatus
+            );
+        }
+
+        $cleanUuid = strtolower(trim($rawDeviceUuid));
+        if (!Str::isUuid($cleanUuid)) {
+            throw new BchatDeviceException(
+                trim($inactiveMessagePrefix . ' Format X-Bchat-Device-Uuid tidak valid.'),
+                $missingHeaderErrorCode,
+                $missingHeaderHttpStatus
+            );
+        }
+
+        $device = BchatUserDevice::where('user_id', $user->id)
+            ->where('device_uuid', $cleanUuid)
+            ->first();
+
+        if (!$device || $device->status !== 'ACTIVE') {
+            throw new BchatDeviceException(
+                trim($inactiveMessagePrefix . ' Perangkat tidak aktif, tidak terdaftar, atau telah dicabut (REVOKED).'),
+                $inactiveErrorCode,
+                $inactiveHttpStatus
+            );
+        }
+
+        if ($requireTrusted && !$device->is_trusted) {
+            throw new BchatDeviceException(
+                'Perangkat belum berstatus tepercaya. Lakukan pairing terlebih dahulu.',
+                $untrustedErrorCode,
+                403
+            );
+        }
+
+        return $device;
+    }
+
+    /**
+     * Mengunci ruang obrolan non-arsip milik user, sesi aktif/pending, dan commit PENDING_ACKS
+     * mengikuti hierarki global: bchat_rooms (id ASC) -> bchat_room_sessions -> bchat_commits.
+     * Ruang ARCHIVED_READONLY tidak dikunci dan tidak dimutasi.
+     *
+     * @return array{rooms: \Illuminate\Support\Collection<int, BchatRoom>, pending_commits: \Illuminate\Support\Collection<int, BchatCommit>}
+     */
+    protected function lockNonArchivedRoomsForUser(int $userId): array
+    {
+        $roomIds = BchatRoomMember::query()
+            ->join('bchat_rooms', 'bchat_rooms.id', '=', 'bchat_room_members.room_id')
+            ->where('bchat_room_members.user_id', $userId)
+            ->where('bchat_rooms.status', '!=', 'ARCHIVED_READONLY')
+            ->orderBy('bchat_rooms.id', 'asc')
+            ->distinct()
+            ->pluck('bchat_rooms.id')
+            ->all();
+
+        if (empty($roomIds)) {
+            return [
+                'rooms'           => collect(),
+                'pending_commits' => collect(),
+            ];
+        }
+
+        $rooms = BchatRoom::whereIn('id', $roomIds)
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get();
+
+        BchatRoomSession::whereIn('room_id', $roomIds)
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get();
+
+        $pendingCommits = BchatCommit::whereIn('room_id', $roomIds)
+            ->where('status', 'PENDING_ACKS')
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get();
+
+        if (Schema::hasTable('bchat_device_evictions')) {
+            BchatDeviceEviction::whereIn('room_id', $roomIds)
+                ->orderBy('id', 'asc')
+                ->lockForUpdate()
+                ->get();
+        }
+
+        return [
+            'rooms'           => $rooms,
+            'pending_commits' => $pendingCommits,
+        ];
+    }
+
+    /**
+     * Membersihkan seluruh artefak operasional dan sementara terkait perangkat yang dicabut
+     * secara atomik di dalam transaksi DB: Welcome Challenge aktif (hanya room non-arsip),
+     * KeyPackage unconsumed, status REVOKED device, Pairing PENDING, WS Auth Challenge ISSUED,
+     * serta History Transfer REQUESTED/READY (plus penghapusan ciphertext snapshot).
+     */
+    protected function cleanupRevokedDeviceArtifacts(
+        User $user,
+        BchatUserDevice $device,
+        string $reason,
+        ?Carbon $timestamp = null,
+        ?callable $afterDeviceRevoked = null
+    ): void {
+        $now = $timestamp ?? now();
+
+        // 1. Batalkan Welcome Challenge aktif milik perangkat pada ruang non-arsip
+        $challenges = BchatWelcomeChallenge::where('recipient_device_id', $device->id)
+            ->where('operation_status', 'ACTIVE')
+            ->whereHas('room', fn ($q) => $q->where('status', '!=', 'ARCHIVED_READONLY'))
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get();
+
+        foreach ($challenges as $ch) {
+            $ch->update([
+                'operation_status' => 'REVOKED_SUPERSEDED',
+                'challenge_status' => 'EXPIRED',
+            ]);
+        }
+
+        // 2. Tandai REVOKED pada perangkat target sebelum invalidasi KeyPackage & downstream artifacts
+        $device->update([
+            'status'            => 'REVOKED',
+            'revoked_at'        => $now,
+            'revocation_reason' => $reason,
+        ]);
+
+        // 3. Invalidasi KeyPackage yang belum dikonsumsi milik perangkat target
+        $keyPackages = BchatKeyPackage::where('device_id', $device->id)
+            ->where('is_consumed', false)
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get();
+
+        foreach ($keyPackages as $kp) {
+            $kp->update([
+                'is_consumed' => true,
+                'consumed_at' => $now,
+            ]);
+        }
+
+        if ($afterDeviceRevoked !== null) {
+            $afterDeviceRevoked();
+        }
+
+        // 4. Hitung sisa perangkat tepercaya aktif selain perangkat target
+        $remainingTrustedCount = BchatUserDevice::where('user_id', $user->id)
+            ->where('status', 'ACTIVE')
+            ->where('is_trusted', true)
+            ->where('id', '!=', $device->id)
+            ->count();
+
+        // 5. Batalkan pairing PENDING yang melibatkan perangkat ini (atau semua jika tidak ada trusted tersisa)
+        BchatDevicePairing::where('user_id', $user->id)
+            ->where('status', 'PENDING')
+            ->where(function ($query) use ($device, $remainingTrustedCount) {
+                $query->where('target_device_id', $device->id)
+                    ->orWhere('approver_device_id', $device->id)
+                    ->orWhere('target_device_uuid', $device->device_uuid)
+                    ->orWhere('approver_device_uuid', $device->device_uuid);
+
+                if ($remainingTrustedCount === 0) {
+                    $query->orWhereNotNull('id');
+                }
+            })
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get()
+            ->each(function (BchatDevicePairing $pairing) {
+                $pairing->update([
+                    'status'           => 'CANCELED',
+                    'rejection_reason' => 'Perangkat terkait telah dicabut (REVOKED)',
+                    'updated_at'       => now(),
+                ]);
+            });
+
+        // 6. Kadaluarsakan challenge autentikasi WebSocket berstatus ISSUED milik perangkat target saja
+        BchatWsAuthChallenge::where('user_id', $user->id)
+            ->where('status', 'ISSUED')
+            ->where(function ($query) use ($device) {
+                $query->where('device_id', $device->id)
+                    ->orWhere('device_uuid', $device->device_uuid);
+            })
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get()
+            ->each(function (BchatWsAuthChallenge $wsChallenge) {
+                $wsChallenge->update([
+                    'status' => 'EXPIRED',
+                ]);
+            });
+
+        // 7. Batalkan sesi transfer riwayat REQUESTED/READY yang melibatkan perangkat target & hapus ciphertext sementara
+        BchatHistoryTransfer::where('user_id', $user->id)
+            ->whereIn('status', ['REQUESTED', 'READY'])
+            ->where(function ($query) use ($device) {
+                $query->where('source_device_id', $device->id)
+                    ->orWhere('recipient_device_id', $device->id);
+            })
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get()
+            ->each(function (BchatHistoryTransfer $transfer) use ($now, $reason) {
+                $transfer->update([
+                    'status'              => 'CANCELLED',
+                    'cancelled_at'        => $now,
+                    'cancellation_reason' => "Perangkat terkait telah dicabut ({$reason})",
+                    'snapshot_ciphertext' => null,
+                ]);
+            });
     }
 
     /**
@@ -594,48 +842,11 @@ class BchatDeviceService
                     }
                 }
 
-                $affectedRoomIds = [];
-                $affectedChallengeIds = [];
-                $oldKeyPackageIds = [];
-
-                if ($activeDevice) {
-                    // Cari Welcome Challenge aktif yang menargetkan perangkat lama
-                    $challenges = BchatWelcomeChallenge::where('recipient_device_id', $activeDevice->id)
-                        ->where('operation_status', 'ACTIVE')
-                        ->get(['id', 'room_id']);
-
-                    $affectedRoomIds = $challenges->pluck('room_id')->unique()->sort()->values()->all();
-                    $affectedChallengeIds = $challenges->pluck('id')->sort()->values()->all();
-
-                    // Cari KeyPackage lama yang belum dikonsumsi milik perangkat aktif lama
-                    $oldKeyPackageIds = BchatKeyPackage::where('device_id', $activeDevice->id)
-                        ->where('is_consumed', false)
-                        ->orderBy('id', 'asc')
-                        ->pluck('id')
-                        ->all();
-                }
-
                 // -------------------------------------------------------------
-                // 5. HIERARCHICAL LOCKING (rooms -> welcome_challenges -> user_devices -> key_packages)
+                // 5. HIERARCHICAL LOCKING (rooms -> sessions -> commits -> welcome_challenges -> user_devices -> key_packages)
                 // -------------------------------------------------------------
-                // A. Kunci rooms terdampak (id ASC)
-                if (!empty($affectedRoomIds)) {
-                    BchatRoom::whereIn('id', $affectedRoomIds)
-                        ->orderBy('id', 'asc')
-                        ->lockForUpdate()
-                        ->get();
-                }
+                $roomLockState = $this->lockNonArchivedRoomsForUser((int) $user->id);
 
-                // B. Kunci welcome_challenges terdampak (id ASC)
-                $lockedChallenges = collect();
-                if (!empty($affectedChallengeIds)) {
-                    $lockedChallenges = BchatWelcomeChallenge::whereIn('id', $affectedChallengeIds)
-                        ->orderBy('id', 'asc')
-                        ->lockForUpdate()
-                        ->get();
-                }
-
-                // C. Kunci perangkat aktif lama (user_devices)
                 $lockedActiveDevice = null;
                 if ($activeDevice) {
                     $lockedActiveDevice = BchatUserDevice::where('id', $activeDevice->id)
@@ -643,17 +854,8 @@ class BchatDeviceService
                         ->first();
                 }
 
-                // D. Kunci key_packages lama yang belum dikonsumsi (id ASC)
-                $lockedKeyPackages = collect();
-                if (!empty($oldKeyPackageIds)) {
-                    $lockedKeyPackages = BchatKeyPackage::whereIn('id', $oldKeyPackageIds)
-                        ->orderBy('id', 'asc')
-                        ->lockForUpdate()
-                        ->get();
-                }
-
                 // -------------------------------------------------------------
-                // 6. VALIDASI ULANG POST-LOCK (Double-Checked Re-validation)
+                // 6. VALIDASI ULANG POST-LOCK & C6 GUARD MANAGED REPLACEMENT
                 // -------------------------------------------------------------
                 if ($lockedActiveDevice) {
                     if ($lockedActiveDevice->status !== 'ACTIVE' || (int) $lockedActiveDevice->user_id !== (int) $user->id) {
@@ -676,60 +878,46 @@ class BchatDeviceService
                             );
                         }
                     }
+
+                    // C6 Guard: Cegah Managed Replacement mencabut perangkat yang masih anggota room ACTIVE
+                    // atau saat ada commit PENDING_ACKS (eviksi MLS Remove belum terintegrasi).
+                    if (!$isAddDeviceMode) {
+                        $hasActiveRoomMembership = false;
+                        foreach ($roomLockState['rooms'] as $candidateRoom) {
+                            if ($candidateRoom->status !== 'ACTIVE') {
+                                continue;
+                            }
+                            $penugasan = $candidateRoom->penugasanPembimbing;
+                            if ($penugasan && $penugasan->status_penugasan !== 'AKTIF') {
+                                continue;
+                            }
+                            $isActiveMember = BchatRoomMember::where('room_id', $candidateRoom->id)
+                                ->where('user_id', $user->id)
+                                ->where('is_active', true)
+                                ->exists();
+                            if ($isActiveMember) {
+                                $hasActiveRoomMembership = true;
+                                break;
+                            }
+                        }
+
+                        if ($hasActiveRoomMembership || $roomLockState['pending_commits']->isNotEmpty()) {
+                            throw new BchatDeviceException(
+                                'Managed Replacement ditolak sementara karena perangkat lama masih terdaftar pada ruang obrolan aktif atau transisi commit belum selesai.',
+                                'MANAGED_REPLACEMENT_BLOCKED_ACTIVE_ROOM',
+                                409
+                            );
+                        }
+                    }
                 }
 
                 // -------------------------------------------------------------
-                // 7. MUTASI MANAGED REPLACEMENT (Pencabutan & Invalidasi)
+                // 7. MUTASI MANAGED REPLACEMENT (Pencabutan & Pembersihan Terpadu)
                 // -------------------------------------------------------------
                 $revokedDeviceId = null;
                 if ($lockedActiveDevice) {
                     $revokedDeviceId = $lockedActiveDevice->id;
-
-                    // A. Batalkan Welcome Challenge aktif terkait perangkat lama
-                    foreach ($lockedChallenges as $challenge) {
-                        if ((int) $challenge->recipient_device_id === (int) $lockedActiveDevice->id && $challenge->operation_status === 'ACTIVE') {
-                            $challenge->update([
-                                'operation_status' => 'REVOKED_SUPERSEDED',
-                                'challenge_status' => 'EXPIRED',
-                            ]);
-                        }
-                    }
-
-                    // B. Invalidasi KeyPackage lama yang belum dikonsumsi
-                    foreach ($lockedKeyPackages as $kp) {
-                        if ((int) $kp->device_id === (int) $lockedActiveDevice->id && !$kp->is_consumed) {
-                            $kp->update([
-                                'is_consumed' => true,
-                                'consumed_at' => now(),
-                            ]);
-                        }
-                    }
-
-                    // C. Revoke status perangkat aktif lama
-                    $lockedActiveDevice->update([
-                        'status'            => 'REVOKED',
-                        'revoked_at'        => now(),
-                        'revocation_reason' => 'MANAGED_REPLACEMENT',
-                    ]);
-
-                    // D. Batalkan seluruh sesi pairing PENDING yang melibatkan perangkat lama
-                    BchatDevicePairing::where('user_id', $user->id)
-                        ->where('status', 'PENDING')
-                        ->where(function ($query) use ($lockedActiveDevice) {
-                            $query->where('target_device_id', $lockedActiveDevice->id)
-                                ->orWhere('approver_device_id', $lockedActiveDevice->id)
-                                ->orWhere('target_device_uuid', $lockedActiveDevice->device_uuid)
-                                ->orWhere('approver_device_uuid', $lockedActiveDevice->device_uuid);
-                        })
-                        ->lockForUpdate()
-                        ->get()
-                        ->each(function (BchatDevicePairing $pairing) {
-                            $pairing->update([
-                                'status'           => 'CANCELED',
-                                'rejection_reason' => 'Perangkat terkait telah dicabut melalui Managed Replacement',
-                                'updated_at'       => now(),
-                            ]);
-                        });
+                    $this->cleanupRevokedDeviceArtifacts($user, $lockedActiveDevice, 'MANAGED_REPLACEMENT', now());
                 }
 
                 // -------------------------------------------------------------
@@ -1022,7 +1210,8 @@ class BchatDeviceService
             throw new BchatDeviceException('Format Device UUID tidak valid.', 'INVALID_DEVICE_UUID', 422);
         }
 
-        // 1. Verifikasi Step-Up Re-Authentication (Password Akun atau Step-Up Token)
+        // 1. Verifikasi Step-Up Re-Authentication (Password diverifikasi sebelum tx; Token diverifikasi & dikonsumsi atomik di dalam tx)
+        $tokenHash = null;
         if ($password !== null && trim($password) !== '') {
             if (!Hash::check($password, $user->password)) {
                 throw new BchatDeviceException(
@@ -1034,23 +1223,6 @@ class BchatDeviceService
         } elseif ($stepUpToken !== null && trim($stepUpToken) !== '') {
             $cleanToken = strtolower(trim($stepUpToken));
             $tokenHash = hash('sha256', $cleanToken);
-            $tokenRecord = BchatStepUpToken::where('token_hash', $tokenHash)
-                ->where('user_id', $user->id)
-                ->where('is_consumed', false)
-                ->where('expires_at', '>', now())
-                ->first();
-
-            if (!$tokenRecord) {
-                throw new BchatDeviceException(
-                    'Step-up token tidak valid atau telah kedaluwarsa.',
-                    'INVALID_STEP_UP_TOKEN',
-                    403
-                );
-            }
-            $tokenRecord->update([
-                'is_consumed' => true,
-                'consumed_at' => now(),
-            ]);
         } else {
             throw new BchatDeviceException(
                 'Konfirmasi password atau token step-up wajib disertakan untuk mencabut perangkat.',
@@ -1059,12 +1231,39 @@ class BchatDeviceService
             );
         }
 
-        return DB::transaction(function () use ($user, $cleanDeviceUuid, $reason) {
+        return DB::transaction(function () use ($user, $cleanDeviceUuid, $reason, $tokenHash) {
+            $now = now();
+
             // 1. PENGUNCIAN LEVEL 1: users (Mutual Exclusion Gate)
-            // Mengikuti hierarki locking yang konsisten dengan registerDevice()
             User::where('id', $user->id)->lockForUpdate()->firstOrFail();
 
-            // 2. Kunci dan validasi perangkat aktif target
+            // 2. PENGUNCIAN LEVEL 2: bchat_step_up_tokens (validasi & konsumsi atomik jika memakai token)
+            $tokenRecord = null;
+            if ($tokenHash !== null) {
+                $tokenRecord = BchatStepUpToken::where('token_hash', $tokenHash)
+                    ->where('user_id', $user->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (
+                    !$tokenRecord
+                    || $tokenRecord->is_consumed
+                    || $tokenRecord->expires_at === null
+                    || !$tokenRecord->expires_at->isFuture()
+                    || !in_array($tokenRecord->action_scope, [self::ACTION_SCOPE_REGISTRATION, self::ACTION_SCOPE_REVOCATION], true)
+                ) {
+                    throw new BchatDeviceException(
+                        'Step-up token tidak valid atau telah kedaluwarsa.',
+                        'INVALID_STEP_UP_TOKEN',
+                        403
+                    );
+                }
+            }
+
+            // 3. PENGUNCIAN LEVEL 3-5: bchat_rooms (non-arsip) -> bchat_room_sessions -> bchat_commits (PENDING_ACKS)
+            $roomLockState = $this->lockNonArchivedRoomsForUser((int) $user->id);
+
+            // 4. Kunci dan validasi perangkat aktif target
             $device = BchatUserDevice::where('user_id', $user->id)
                 ->where('device_uuid', $cleanDeviceUuid)
                 ->where('status', 'ACTIVE')
@@ -1079,67 +1278,42 @@ class BchatDeviceService
                 );
             }
 
-            // Batalkan Welcome Challenge aktif yang menargetkan perangkat ini saja
-            $challenges = BchatWelcomeChallenge::where('recipient_device_id', $device->id)
-                ->where('operation_status', 'ACTIVE')
-                ->lockForUpdate()
-                ->get();
-            foreach ($challenges as $ch) {
-                $ch->update([
-                    'operation_status' => 'REVOKED_SUPERSEDED',
-                    'challenge_status' => 'EXPIRED',
-                ]);
+            // 5. C4 Guard: Tolak revokasi bila perangkat terlibat / menjadi bagian kuorum transisi PENDING_ACKS aktif
+            foreach ($roomLockState['pending_commits'] as $pendingCommit) {
+                if (
+                    (int) $pendingCommit->added_device_id === (int) $device->id
+                    || (int) $pendingCommit->sender_device_id === (int) $device->id
+                    || (bool) $device->is_trusted
+                ) {
+                    throw new BchatDeviceException(
+                        'Pencabutan perangkat ditolak sementara karena terdapat transisi MLS Commit berstatus PENDING_ACKS pada ruang obrolan aktif.',
+                        'REVOKE_BLOCKED_PENDING_COMMIT',
+                        409
+                    );
+                }
             }
 
-            // Invalidasi KeyPackage yang belum dikonsumsi milik perangkat ini saja
-            $keyPackages = BchatKeyPackage::where('device_id', $device->id)
-                ->where('is_consumed', false)
-                ->lockForUpdate()
-                ->get();
-            foreach ($keyPackages as $kp) {
-                $kp->update([
+            // Konsumsi token step-up hanya setelah seluruh guard revokasi lolos
+            if ($tokenRecord !== null) {
+                $tokenRecord->update([
                     'is_consumed' => true,
-                    'consumed_at' => now(),
+                    'consumed_at' => $now,
                 ]);
             }
 
-            // Revoke perangkat target
-            $device->update([
-                'status'            => 'REVOKED',
-                'revoked_at'        => now(),
-                'revocation_reason' => $reason,
-            ]);
+            $wasTrusted = (bool) $device->is_trusted;
 
-            // Hitung sisa perangkat tepercaya aktif selain perangkat ini
-            $remainingTrustedCount = BchatUserDevice::where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->where('is_trusted', true)
-                ->where('id', '!=', $device->id)
-                ->count();
+            // 6. Pembersihan terpadu seluruh artefak & pencabutan perangkat target (tidak menyentuh room ARCHIVED_READONLY)
+            $this->cleanupRevokedDeviceArtifacts($user, $device, $reason, $now);
 
-            // Batalkan seluruh sesi pairing PENDING yang melibatkan perangkat ini (target atau approver)
-            // ATAU jika setelah pencabutan ini akun tidak lagi memiliki perangkat tepercaya aktif untuk menyetujui
-            BchatDevicePairing::where('user_id', $user->id)
-                ->where('status', 'PENDING')
-                ->where(function ($query) use ($device, $remainingTrustedCount) {
-                    $query->where('target_device_id', $device->id)
-                        ->orWhere('approver_device_id', $device->id)
-                        ->orWhere('target_device_uuid', $device->device_uuid)
-                        ->orWhere('approver_device_uuid', $device->device_uuid);
-
-                    if ($remainingTrustedCount === 0) {
-                        $query->orWhereNotNull('id');
-                    }
-                })
-                ->lockForUpdate()
-                ->get()
-                ->each(function (BchatDevicePairing $pairing) {
-                    $pairing->update([
-                        'status'           => 'CANCELED',
-                        'rejection_reason' => 'Perangkat terkait telah dicabut (REVOKED)',
-                        'updated_at'       => now(),
-                    ]);
-                });
+            // 7. Catat kebutuhan eviksi kriptografis (Remove Commit / Onboarding / Fallback Session) per room aktif
+            $evictions = $this->orchestrateEvictionsForRevokedDevice(
+                $user,
+                $device,
+                $wasTrusted,
+                $roomLockState['rooms'],
+                $now
+            );
 
             return [
                 'device_uuid'       => (string) $device->device_uuid,
@@ -1147,8 +1321,156 @@ class BchatDeviceService
                 'status'            => 'REVOKED',
                 'revocation_reason' => $reason,
                 'revoked_at'        => $device->revoked_at?->toIso8601String(),
+                'evictions'         => $evictions,
             ];
-        });
+        }, 3);
+    }
+
+    /**
+     * Menentukan apakah perangkat mungkin memiliki materi kunci untuk sesi kriptografi aktif.
+     */
+    public static function deviceMayHoldSessionKeys(
+        BchatUserDevice $device,
+        BchatRoomSession $session,
+        bool $wasTrusted = true
+    ): bool {
+        if (BchatCommit::where('session_id', $session->id)
+            ->whereIn('status', ['ACTIVE', 'PENDING_ACKS'])
+            ->where(function ($query) use ($device) {
+                $query->where('added_device_id', $device->id)
+                    ->orWhere('sender_device_id', $device->id);
+            })
+            ->exists()) {
+            return true;
+        }
+
+        if (BchatCommitAck::where('device_id', $device->id)
+            ->whereHas('commit', function ($query) use ($session) {
+                $query->where('session_id', $session->id)
+                    ->whereIn('status', ['ACTIVE', 'PENDING_ACKS']);
+            })
+            ->exists()) {
+            return true;
+        }
+
+        if (BchatWelcomeChallenge::where('session_id', $session->id)
+            ->where('recipient_device_id', $device->id)
+            ->where('operation_status', 'CONSUMED')
+            ->exists()) {
+            return true;
+        }
+
+        if (!$wasTrusted) {
+            return false;
+        }
+
+        if ($session->activated_at !== null && $device->created_at !== null) {
+            return $device->created_at->lte($session->activated_at);
+        }
+
+        return false;
+    }
+
+    /**
+     * Mendaftarkan rekaman eviksi kriptografis pada setiap room aktif ketika perangkat yang mungkin
+     * memegang kunci grup dicabut. Memisahkan skenario Remove Commit vs Last-Device Onboarding.
+     *
+     * @param Collection<int, BchatRoom> $lockedRooms
+     * @return array<int, array<string, mixed>>
+     */
+    protected function orchestrateEvictionsForRevokedDevice(
+        User $revokedUser,
+        BchatUserDevice $revokedDevice,
+        bool $wasTrusted,
+        Collection $lockedRooms,
+        Carbon $now
+    ): array {
+        if (!Schema::hasTable('bchat_device_evictions') || $lockedRooms->isEmpty()) {
+            return [];
+        }
+
+        $userRemainingTrustedCount = BchatUserDevice::where('user_id', $revokedUser->id)
+            ->where('id', '!=', $revokedDevice->id)
+            ->where('status', 'ACTIVE')
+            ->where('is_trusted', 1)
+            ->count();
+
+        $createdOrUpdated = [];
+
+        foreach ($lockedRooms as $room) {
+            if ($room->status !== 'ACTIVE') {
+                continue;
+            }
+
+            $activeSession = BchatRoomSession::where('room_id', $room->id)
+                ->where('status', 'ACTIVE')
+                ->first();
+            if (!$activeSession) {
+                continue;
+            }
+
+            if (!self::deviceMayHoldSessionKeys($revokedDevice, $activeSession, $wasTrusted)) {
+                continue;
+            }
+
+            $memberUserIds = BchatRoomMember::where('room_id', $room->id)
+                ->where('is_active', true)
+                ->pluck('user_id')
+                ->all();
+
+            $roomRemainingTrustedCount = empty($memberUserIds)
+                ? 0
+                : BchatUserDevice::whereIn('user_id', $memberUserIds)
+                    ->where('id', '!=', $revokedDevice->id)
+                    ->where('status', 'ACTIVE')
+                    ->where('is_trusted', 1)
+                    ->count();
+
+            $requiresOnboarding = ($userRemainingTrustedCount === 0 || $roomRemainingTrustedCount === 0);
+            $resolutionMode = $requiresOnboarding
+                ? BchatDeviceEviction::MODE_REQUIRES_DEVICE_ONBOARDING
+                : BchatDeviceEviction::MODE_PENDING_REMOVE_COMMIT;
+            $fallbackReason = $requiresOnboarding
+                ? 'NO_REMAINING_TRUSTED_DEVICE_FOR_USER'
+                : null;
+
+            $existing = BchatDeviceEviction::where('room_id', $room->id)
+                ->where('session_id', $activeSession->id)
+                ->where('target_device_id', $revokedDevice->id)
+                ->first();
+
+            if ($existing) {
+                if ($existing->isUnresolved()) {
+                    $existing->update([
+                        'resolution_mode' => $resolutionMode,
+                        'fallback_reason' => $fallbackReason,
+                    ]);
+                }
+                $eviction = $existing->fresh();
+            } else {
+                $eviction = BchatDeviceEviction::create([
+                    'eviction_uuid'    => (string) Str::uuid(),
+                    'room_id'          => $room->id,
+                    'session_id'       => $activeSession->id,
+                    'target_user_id'   => $revokedUser->id,
+                    'target_device_id' => $revokedDevice->id,
+                    'resolution_mode'  => $resolutionMode,
+                    'fallback_reason'  => $fallbackReason,
+                ]);
+            }
+
+            $createdOrUpdated[] = [
+                'eviction_uuid'      => (string) $eviction->eviction_uuid,
+                'room_uuid'          => (string) $room->room_uuid,
+                'session_uuid'       => (string) $activeSession->session_uuid,
+                'target_device_uuid' => (string) $revokedDevice->device_uuid,
+                'resolution_mode'    => (string) $eviction->resolution_mode,
+                'fallback_reason'    => $eviction->fallback_reason,
+                'recorded_at'        => $now->toIso8601String(),
+            ];
+        }
+
+        return $createdOrUpdated;
     }
 
     /**

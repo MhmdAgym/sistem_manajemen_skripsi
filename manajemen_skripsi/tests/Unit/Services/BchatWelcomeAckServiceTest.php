@@ -240,7 +240,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 'signature'      => $signatureBase64,
             ],
             ipAddress: '127.0.0.1',
-            userAgent: 'PHPUnit Test Agent'
+            userAgent: 'PHPUnit Test Agent',
+            callerDeviceUuid: $deviceData['device']->device_uuid
         );
 
         // Verifikasi struktur respons sukses
@@ -312,7 +313,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('INVALID_ROOM_STATUS', $e->getErrorCode());
@@ -343,7 +345,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('INVALID_ROOM_EPOCH', $e->getErrorCode());
@@ -378,7 +381,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('ASSIGNMENT_INACTIVE', $e->getErrorCode());
@@ -398,6 +402,7 @@ class BchatWelcomeAckServiceTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
+        $initDev = $this->createTestDevice($initiator);
         $deviceData = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $challenge = $this->createTestChallenge($room, $recipient, $deviceData['device']);
@@ -413,7 +418,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $initDev['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('INITIATOR_NOT_ALLOWED_ACK', $e->getErrorCode());
@@ -431,6 +437,7 @@ class BchatWelcomeAckServiceTest extends TestCase
         $recipient = $this->createTestUser('dosen');
         $stranger = $this->createTestUser('dosen');
         $deviceData = $this->createTestDevice($recipient);
+        $strangerDev = $this->createTestDevice($stranger);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
         $challenge = $this->createTestChallenge($room, $recipient, $deviceData['device']);
 
@@ -445,7 +452,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $strangerDev['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('UNAUTHORIZED_NOT_MEMBER', $e->getErrorCode());
@@ -480,7 +488,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => (string) Str::uuid(), // UUID acak tidak cocok
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('CHALLENGE_UUID_MISMATCH', $e->getErrorCode());
@@ -511,7 +520,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('CHALLENGE_EXPIRED', $e->getErrorCode());
@@ -542,7 +552,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('CHALLENGE_NOT_ISSUED', $e->getErrorCode());
@@ -573,7 +584,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('RECIPIENT_DEVICE_NOT_ACTIVE', $e->getErrorCode());
@@ -611,7 +623,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $invalidSigBase64,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('SIGNATURE_VERIFICATION_FAILED', $e->getErrorCode());
@@ -640,7 +653,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => 'not_a_valid_base64_signature_string',
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             $this->assertSame('INVALID_SIGNATURE_FORMAT', $e->getErrorCode());
@@ -673,7 +687,8 @@ class BchatWelcomeAckServiceTest extends TestCase
             payloadData: [
                 'challenge_uuid' => $challenge->challenge_uuid,
                 'signature'      => $signatureBase64,
-            ]
+            ],
+            callerDeviceUuid: $deviceData['device']->device_uuid
         );
 
         // Pemanggilan kedua dengan payload persis yang sama wajib ditolak
@@ -686,7 +701,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $signatureBase64,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
         } catch (BchatWelcomeException $e) {
             // Room sudah ACTIVE atau challenge sudah tidak berstatus ISSUED
@@ -717,7 +733,8 @@ class BchatWelcomeAckServiceTest extends TestCase
                 payloadData: [
                     'challenge_uuid' => $challenge->challenge_uuid,
                     'signature'      => $corruptSignature,
-                ]
+                ],
+                callerDeviceUuid: $deviceData['device']->device_uuid
             );
             $this->fail('Harus gagal karena signature tidak valid.');
         } catch (BchatWelcomeException $e) {

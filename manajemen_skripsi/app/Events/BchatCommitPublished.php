@@ -31,7 +31,9 @@ class BchatCommitPublished implements ShouldBroadcast
         public readonly int $toEpoch,
         public readonly string $commitHash,
         public readonly ?string $addedDeviceUuid,
-        public readonly string $createdAt
+        public readonly string $createdAt,
+        public readonly string $commitType = 'ADD',
+        public readonly ?string $removedDeviceUuid = null
     ) {
     }
 
@@ -50,13 +52,15 @@ class BchatCommitPublished implements ShouldBroadcast
     public function broadcastWith(): array
     {
         return [
-            'room_uuid'         => $this->roomUuid,
-            'commit_uuid'       => $this->commitUuid,
-            'from_epoch'        => (string) $this->fromEpoch,
-            'to_epoch'          => (string) $this->toEpoch,
-            'commit_hash'       => $this->commitHash,
-            'added_device_uuid' => $this->addedDeviceUuid,
-            'created_at'        => $this->createdAt,
+            'room_uuid'           => $this->roomUuid,
+            'commit_uuid'         => $this->commitUuid,
+            'commit_type'         => $this->commitType,
+            'from_epoch'          => (string) $this->fromEpoch,
+            'to_epoch'            => (string) $this->toEpoch,
+            'commit_hash'         => $this->commitHash,
+            'added_device_uuid'   => $this->addedDeviceUuid,
+            'removed_device_uuid' => $this->removedDeviceUuid,
+            'created_at'          => $this->createdAt,
         ];
     }
 }

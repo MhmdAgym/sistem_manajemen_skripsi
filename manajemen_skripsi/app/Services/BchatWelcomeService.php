@@ -50,7 +50,8 @@ class BchatWelcomeService
     public function publishWelcome(
         User $initiatorUser,
         string $roomUuid,
-        array $payloadData
+        array $payloadData,
+        ?string $callerDeviceUuid = null
     ): array {
         // ---------------------------------------------------------------------
         // 1. VALIDASI FORMAT DASAR PARAMETER INPUT
@@ -160,22 +161,6 @@ class BchatWelcomeService
             );
         }
 
-        if ($preRoom->status !== 'PENDING_WELCOME_ACK') {
-            throw new BchatWelcomeException(
-                'Publikasi Welcome hanya diizinkan pada room berstatus PENDING_WELCOME_ACK.',
-                'INVALID_ROOM_STATUS',
-                409
-            );
-        }
-
-        if ((int) $preRoom->current_epoch !== 0) {
-            throw new BchatWelcomeException(
-                'Epoch ruang obrolan harus bernilai 0 sebelum Welcome ACK diverifikasi.',
-                'INVALID_ROOM_EPOCH',
-                409
-            );
-        }
-
         // Validasi penugasan akademik induk
         $penugasan = $preRoom->penugasanPembimbing;
         if (!$penugasan || $penugasan->status_penugasan !== 'AKTIF') {
@@ -214,6 +199,44 @@ class BchatWelcomeService
             );
         }
 
+        // Pengecekan perangkat inisiator (fail-closed, sebelum mengekspos status lifecycle room)
+        try {
+            $initiatorDevice = BchatDeviceService::requireVerifiedDevice(
+                user: $initiatorUser,
+                rawDeviceUuid: $callerDeviceUuid ?? request()->header('X-Bchat-Device-Uuid'),
+                requireTrusted: true,
+                inactiveErrorCode: 'INITIATOR_DEVICE_NOT_ACTIVE',
+                inactiveHttpStatus: 403,
+                missingHeaderHttpStatus: 403,
+                missingHeaderErrorCode: 'INITIATOR_DEVICE_NOT_ACTIVE',
+                untrustedErrorCode: 'DEVICE_NOT_TRUSTED',
+                inactiveMessagePrefix: 'Publikasi Welcome ditolak.'
+            );
+        } catch (\App\Exceptions\BchatDeviceException $e) {
+            throw new BchatWelcomeException(
+                $e->getMessage(),
+                $e->getErrorCode(),
+                $e->getHttpStatus(),
+                $e
+            );
+        }
+
+        if ($preRoom->status !== 'PENDING_WELCOME_ACK') {
+            throw new BchatWelcomeException(
+                'Publikasi Welcome hanya diizinkan pada room berstatus PENDING_WELCOME_ACK.',
+                'INVALID_ROOM_STATUS',
+                409
+            );
+        }
+
+        if ((int) $preRoom->current_epoch !== 0) {
+            throw new BchatWelcomeException(
+                'Epoch ruang obrolan harus bernilai 0 sebelum Welcome ACK diverifikasi.',
+                'INVALID_ROOM_EPOCH',
+                409
+            );
+        }
+
         if ((bool) $initiatorMember->is_active || (bool) $recipientMember->is_active) {
             throw new BchatWelcomeException(
                 'Anggota ruang obrolan sudah aktif.',
@@ -235,30 +258,6 @@ class BchatWelcomeService
                 'Operasi Welcome aktif sudah ada dalam room ini.',
                 'ACTIVE_WELCOME_OPERATION_EXISTS',
                 409
-            );
-        }
-
-        // Pengecekan perangkat inisiator dan penerima
-        $initiatorDeviceQuery = BchatUserDevice::where('user_id', $initiatorId);
-        $requestDeviceUuid = request()->header('X-Bchat-Device-Uuid');
-        if ($requestDeviceUuid !== null && trim($requestDeviceUuid) !== '') {
-            $initiatorDeviceQuery->where('device_uuid', strtolower(trim($requestDeviceUuid)));
-        }
-        $initiatorDevice = $initiatorDeviceQuery->where('status', 'ACTIVE')->first();
-
-        if (!$initiatorDevice) {
-            throw new BchatWelcomeException(
-                'Perangkat inisiator tidak aktif atau belum terdaftar.',
-                'INITIATOR_DEVICE_NOT_ACTIVE',
-                403
-            );
-        }
-
-        if (!$initiatorDevice->is_trusted) {
-            throw new BchatWelcomeException(
-                'Perangkat inisiator belum berstatus tepercaya. Lakukan pairing terlebih dahulu.',
-                'DEVICE_NOT_TRUSTED',
-                403
             );
         }
 
@@ -589,7 +588,8 @@ class BchatWelcomeService
      */
     public function issueOrRotateChallenge(
         User $requestingUser,
-        string $roomUuid
+        string $roomUuid,
+        ?string $callerDeviceUuid = null
     ): array {
         // ---------------------------------------------------------------------
         // 1. VALIDASI FORMAT DASAR PARAMETER INPUT
@@ -628,14 +628,6 @@ class BchatWelcomeService
             );
         }
 
-        if ($preRoom->status !== 'PENDING_WELCOME_ACK') {
-            throw new BchatWelcomeException(
-                'Permintaan challenge Welcome hanya diizinkan pada room berstatus PENDING_WELCOME_ACK.',
-                'INVALID_ROOM_STATUS',
-                409
-            );
-        }
-
         $members = $preRoom->members;
         if ($members->count() !== 2) {
             throw new BchatWelcomeException(
@@ -671,26 +663,33 @@ class BchatWelcomeService
             );
         }
 
-        $requestingDeviceQuery = BchatUserDevice::where('user_id', $requestingUser->id);
-        $requestDeviceUuid = request()->header('X-Bchat-Device-Uuid');
-        if ($requestDeviceUuid !== null && trim($requestDeviceUuid) !== '') {
-            $requestingDeviceQuery->where('device_uuid', strtolower(trim($requestDeviceUuid)));
-        }
-        $requestingDevice = $requestingDeviceQuery->where('status', 'ACTIVE')->first();
-
-        if (!$requestingDevice) {
+        // Validasi perangkat pemohon secara fail-closed (sebelum mengekspos status room)
+        try {
+            $requestingDevice = BchatDeviceService::requireVerifiedDevice(
+                user: $requestingUser,
+                rawDeviceUuid: $callerDeviceUuid ?? request()->header('X-Bchat-Device-Uuid'),
+                requireTrusted: true,
+                inactiveErrorCode: 'RECIPIENT_DEVICE_NOT_ACTIVE',
+                inactiveHttpStatus: 422,
+                missingHeaderHttpStatus: 403,
+                missingHeaderErrorCode: 'DEVICE_UUID_REQUIRED',
+                untrustedErrorCode: 'DEVICE_NOT_TRUSTED',
+                inactiveMessagePrefix: 'Permintaan challenge Welcome ditolak.'
+            );
+        } catch (\App\Exceptions\BchatDeviceException $e) {
             throw new BchatWelcomeException(
-                'Perangkat pemohon tidak aktif atau belum terdaftar.',
-                'RECIPIENT_DEVICE_NOT_ACTIVE',
-                422
+                $e->getMessage(),
+                $e->getErrorCode(),
+                $e->getHttpStatus(),
+                $e
             );
         }
 
-        if (!$requestingDevice->is_trusted) {
+        if ($preRoom->status !== 'PENDING_WELCOME_ACK') {
             throw new BchatWelcomeException(
-                'Perangkat pemohon belum berstatus tepercaya. Lakukan pairing terlebih dahulu.',
-                'DEVICE_NOT_TRUSTED',
-                403
+                'Permintaan challenge Welcome hanya diizinkan pada room berstatus PENDING_WELCOME_ACK.',
+                'INVALID_ROOM_STATUS',
+                409
             );
         }
 

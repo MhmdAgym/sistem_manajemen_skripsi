@@ -73,13 +73,19 @@ class BchatHistoryTransferController extends Controller
             return $device;
         }
 
-        $transfers = $this->transferService->getPendingTransfersForSource($user, $device);
+        try {
+            $transfers = $this->transferService->getPendingTransfersForSource($user, $device);
 
-        return response()->json([
-            'status'  => 'success',
-            'message' => 'Daftar transfer riwayat tertunda berhasil diambil.',
-            'data'    => BchatHistoryTransferResource::collection($transfers),
-        ], 200);
+            return response()->json([
+                'status'  => 'success',
+                'message' => 'Daftar transfer riwayat tertunda berhasil diambil.',
+                'data'    => BchatHistoryTransferResource::collection($transfers),
+            ], 200);
+        } catch (BchatHistoryTransferException $e) {
+            return $this->errorResponse($e->getMessage(), $e->getErrorCode(), $e->getHttpStatus());
+        } catch (Throwable $e) {
+            return $this->errorResponse('Terjadi kesalahan internal saat mengambil transfer tertunda: ' . $e->getMessage(), 'INTERNAL_SERVER_ERROR', 500);
+        }
     }
 
     /**

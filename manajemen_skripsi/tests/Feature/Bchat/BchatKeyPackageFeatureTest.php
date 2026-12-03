@@ -709,9 +709,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $pkg = $this->generateKeyPackageData();
         $this->createActiveKeyPackage($dos, $dosDevice, false, $pkg['key_package_hash'], $pkg['binary']);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(200);
         $response->assertJson([
             'status'  => 'success',
@@ -734,9 +736,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $dos = $this->createTestUser('dosen');
         $roomData = $this->createTestRoomWithMembers($mhs, $dos, 'DIBATALKAN');
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(403);
         $response->assertJson([
             'status'     => 'error',
@@ -753,9 +757,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $dos = $this->createTestUser('dosen');
         $roomData = $this->createTestRoomWithMembers($mhs, $dos, 'AKTIF', 'ACTIVE', true, true);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(409);
         $response->assertJson([
             'status'     => 'error',
@@ -789,9 +795,11 @@ class BchatKeyPackageFeatureTest extends TestCase
             'expires_at'             => now()->addMinutes(5),
         ]);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(409);
         $response->assertJson([
             'status'     => 'error',
@@ -808,9 +816,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $dos = $this->createTestUser('dosen');
         $roomData = $this->createTestRoomWithMembers($mhs, $dos);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(422);
         $response->assertJson([
             'status'     => 'error',
@@ -828,9 +838,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $roomData = $this->createTestRoomWithMembers($mhs, $dos);
         $this->createTestDevice($dos); // Perangkat aktif ada, tetapi tidak memiliki KeyPackage
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(404);
         $response->assertJson([
             'status'     => 'error',
@@ -850,9 +862,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $pkg = $this->generateKeyPackageData();
         $createdPkg = $this->createActiveKeyPackage($dos, $dosDevice, false, $pkg['key_package_hash'], $pkg['binary']);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(200);
 
         $createdPkg->refresh();
@@ -871,9 +885,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $pkg = $this->generateKeyPackageData();
         $createdPkg = $this->createActiveKeyPackage($dos, $dosDevice, false, $pkg['key_package_hash'], $pkg['binary']);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(200);
 
         $createdPkg->refresh();
@@ -892,9 +908,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $pkg = $this->generateKeyPackageData();
         $this->createActiveKeyPackage($dos, $dosDevice, false, $pkg['key_package_hash'], $pkg['binary']);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(200);
 
         $data = $response->json('data');
@@ -916,9 +934,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $pkg = $this->generateKeyPackageData();
         $this->createActiveKeyPackage($dos, $dosDevice, false, $pkg['key_package_hash'], $pkg['binary']);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(200);
 
         $recipientUserId = $response->json('data.recipient_user_id');
@@ -951,9 +971,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         $pkgNew = $this->generateKeyPackageData();
         $this->createActiveKeyPackage($dos, $newDevice, false, $pkgNew['key_package_hash'], $pkgNew['binary']);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(200);
 
         // Paket yang diambil HARUS terikat pada perangkat baru ACTIVE, bukan perangkat lama
@@ -980,9 +1002,11 @@ class BchatKeyPackageFeatureTest extends TestCase
         // Paket 2 belum dikonsumsi
         $this->createActiveKeyPackage($dos, $dosDevice, false, $pkg2Available['key_package_hash'], $pkg2Available['binary']);
 
+        $mhsDevice = $this->createTestDevice($mhs);
         Sanctum::actingAs($mhs);
 
-        $response = $this->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $mhsDevice->device_uuid)
+            ->getJson("/api/bchat/rooms/{$roomData['room']->room_uuid}/partner-key-package");
         $response->assertStatus(200);
 
         // Harus mengambil paket 2 (tertua yang belum dikonsumsi)

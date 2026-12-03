@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Api\Bchat;
 
+use App\Http\Controllers\Api\Bchat\Concerns\ResolvesBchatCallingDevice;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Bchat\BchatRoomDetailResource;
 use App\Http\Resources\Bchat\BchatRoomSummaryResource;
@@ -23,6 +24,7 @@ use Throwable;
  */
 class BchatRoomController extends Controller
 {
+    use ResolvesBchatCallingDevice;
     /**
      * [GET /api/bchat/rooms]
      *
@@ -48,6 +50,11 @@ class BchatRoomController extends Controller
                 'message'    => 'Pengguna tidak memiliki izin untuk melihat daftar ruang obrolan.',
                 'error_code' => 'FORBIDDEN',
             ], 403);
+        }
+
+        $callingDevice = $this->resolveCallingDeviceOrResponse($request, $user, 'Akses daftar ruang obrolan ditolak.');
+        if ($callingDevice instanceof JsonResponse) {
+            return $callingDevice;
         }
 
         try {
@@ -178,6 +185,11 @@ class BchatRoomController extends Controller
                     'message'    => 'Anda tidak memiliki akses ke ruang obrolan ini.',
                     'error_code' => 'FORBIDDEN',
                 ], 403);
+            }
+
+            $callingDevice = $this->resolveCallingDeviceOrResponse($request, $user, 'Akses detail ruang obrolan ditolak.');
+            if ($callingDevice instanceof JsonResponse) {
+                return $callingDevice;
             }
 
             // Validasi integritas struktur keanggotaan (fail closed)

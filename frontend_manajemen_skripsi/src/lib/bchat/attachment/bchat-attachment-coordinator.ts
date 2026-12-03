@@ -76,6 +76,7 @@ export interface UploadAttachmentParams {
   attachmentUuid: string;
   fileBytes: Uint8Array;
   fileName?: string;
+  deviceUuid?: string;
   workerClient?: BchatWorkerClient;
   preDerivedCekBytes?: Uint8Array;
   onProgress?: (progress: { chunkIndex: number; totalChunks: number; percent: number }) => void;
@@ -102,6 +103,7 @@ export interface DownloadAttachmentParams {
   totalChunks: number;
   expectedTotalSize: number;
   expectedFileSha256?: string;
+  deviceUuid?: string;
   workerClient?: BchatWorkerClient;
   preDerivedCekBytes?: Uint8Array;
   onProgress?: (progress: { chunkIndex: number; totalChunks: number; percent: number }) => void;
@@ -111,6 +113,13 @@ export interface DownloadAttachmentParams {
 // Low-Level API Calls
 // ---------------------------------------------------------------------------
 
+function buildAttachmentDeviceHeaders(deviceUuid?: string): Record<string, string> | undefined {
+  if (!deviceUuid || typeof deviceUuid !== 'string' || deviceUuid.trim() === '') {
+    return undefined;
+  }
+  return { 'X-Bchat-Device-Uuid': deviceUuid.trim().toLowerCase() };
+}
+
 export async function apiCreateUploadSession(
   roomUuid: string,
   payload: {
@@ -119,12 +128,15 @@ export async function apiCreateUploadSession(
     plaintext_bytes: number;
     ciphertext_bytes: number;
     file_hash_sha256: string;
-  }
+  },
+  deviceUuid?: string
 ): Promise<CreateUploadSessionResponseData> {
   try {
+    const headers = buildAttachmentDeviceHeaders(deviceUuid);
     const res = await axios.post<{ status: string; data: CreateUploadSessionResponseData }>(
       `/api/bchat/rooms/${roomUuid}/attachments/upload-session`,
-      payload
+      payload,
+      headers ? { headers } : undefined
     );
     return res.data.data;
   } catch (err: any) {
@@ -139,11 +151,13 @@ export async function apiUploadChunk(
   sessionUuid: string,
   chunkIndex: number,
   framedChunkBytes: Uint8Array,
-  payloadHash?: string
+  payloadHash?: string,
+  deviceUuid?: string
 ): Promise<UploadChunkResponseData> {
   try {
     const headers: Record<string, string> = {
       'Content-Type': 'application/octet-stream',
+      ...(buildAttachmentDeviceHeaders(deviceUuid) ?? {}),
     };
     if (payloadHash) {
       headers['X-Payload-Hash'] = payloadHash;
@@ -168,13 +182,16 @@ export async function apiUploadChunk(
 export async function apiCompleteUploadSession(
   roomUuid: string,
   sessionUuid: string,
-  fileHashSha256?: string
+  fileHashSha256?: string,
+  deviceUuid?: string
 ): Promise<CompleteUploadSessionResponseData> {
   try {
     const payload = fileHashSha256 ? { file_hash_sha256: fileHashSha256 } : {};
+    const headers = buildAttachmentDeviceHeaders(deviceUuid);
     const res = await axios.post<{ status: string; data: CompleteUploadSessionResponseData }>(
       `/api/bchat/rooms/${roomUuid}/attachments/upload-session/${sessionUuid}/complete`,
-      payload
+      payload,
+      headers ? { headers } : undefined
     );
     return res.data.data;
   } catch (err: any) {
@@ -187,13 +204,16 @@ export async function apiCompleteUploadSession(
 export async function apiDownloadChunk(
   roomUuid: string,
   attachmentUuid: string,
-  chunkIndex: number
+  chunkIndex: number,
+  deviceUuid?: string
 ): Promise<Uint8Array> {
   try {
+    const headers = buildAttachmentDeviceHeaders(deviceUuid);
     const res = await axios.get(
       `/api/bchat/rooms/${roomUuid}/attachments/${attachmentUuid}/chunks/${chunkIndex}`,
       {
         responseType: 'arraybuffer',
+        ...(headers ? { headers } : {}),
       }
     );
     return new Uint8Array(res.data);
@@ -224,6 +244,7 @@ export class BchatAttachmentCoordinator {
       messageUuid,
       attachmentUuid,
       fileBytes,
+      deviceUuid,
       workerClient,
       preDerivedCekBytes,
       onProgress,
@@ -273,13 +294,17 @@ export class BchatAttachmentCoordinator {
     const ciphertextBytes = plaintextBytes + meta.totalChunks * ATTACHMENT_CANONICAL.FRAMING_OVERHEAD_BYTES;
 
     // 4. Inisiasi Sesi Unggah di Backend Laravel
-    const sessionData = await apiCreateUploadSession(roomUuid, {
-      attachment_uuid: attachmentUuid,
-      total_chunks: meta.totalChunks,
-      plaintext_bytes: plaintextBytes,
-      ciphertext_bytes: ciphertextBytes,
-      file_hash_sha256: fileHashSha256,
-    });
+    const sessionData = await apiCreateUploadSession(
+      roomUuid,
+      {
+        attachment_uuid: attachmentUuid,
+        total_chunks: meta.totalChunks,
+        plaintext_bytes: plaintextBytes,
+        ciphertext_bytes: ciphertextBytes,
+        file_hash_sha256: fileHashSha256,
+      },
+      deviceUuid
+    );
 
     const sessionUuid = sessionData.session_uuid;
 
@@ -316,7 +341,7 @@ export class BchatAttachmentCoordinator {
 
       for (let attempt = 0; attempt <= maxRetriesPerChunk; attempt++) {
         try {
-          await apiUploadChunk(roomUuid, sessionUuid, i, framedChunk, chunkHash);
+          await apiUploadChunk(roomUuid, sessionUuid, i, framedChunk, chunkHash, deviceUuid);
           uploaded = true;
           break;
         } catch (err: any) {
@@ -342,7 +367,7 @@ export class BchatAttachmentCoordinator {
     }
 
     // 7. Finalisasi Sesi Unggah di Backend
-    await apiCompleteUploadSession(roomUuid, sessionUuid, fileHashSha256);
+    await apiCompleteUploadSession(roomUuid, sessionUuid, fileHashSha256, deviceUuid);
 
     return {
       sessionUuid,
@@ -373,6 +398,7 @@ export class BchatAttachmentCoordinator {
       totalChunks,
       expectedTotalSize,
       expectedFileSha256,
+      deviceUuid,
       workerClient,
       preDerivedCekBytes,
       onProgress,
@@ -417,7 +443,7 @@ export class BchatAttachmentCoordinator {
     }
 
     for (let i = 0; i < totalChunks; i++) {
-      const framedChunk = await apiDownloadChunk(roomUuid, attachmentUuid, i);
+      const framedChunk = await apiDownloadChunk(roomUuid, attachmentUuid, i, deviceUuid);
 
       // Susun AAD untuk verifikasi
       const expectedPlaintextLength = meta.chunkLengths[i];

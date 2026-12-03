@@ -275,6 +275,7 @@ const listener = await import('@/lib/bchat/message/bchat-realtime-listener');
 
 const {
   reconcileInboundMessages,
+  processInboundMessageItemWithRetry,
   computeContiguousResolvedSequence,
   computeSessionFloor,
   resolveActiveSessionCursor,
@@ -490,12 +491,14 @@ test('3. WebSocket menerima pesan baru (Seq #13 & #15) saat subscriber sedang re
   // Tunggu async reconcileFromRest selesai
   await new Promise((r) => setTimeout(r, 50));
 
+  assert.equal(uiMessages.get(12)?.plaintext, 'Pesan 12 self');
   assert.equal(uiMessages.get(13)?.plaintext, 'Halo Pak Dosen via WS saat recovery');
   // Cursor kontigu tetap tertahan di 10 karena #11 masih unresolved!
   assert.equal(sub.getContiguousSequence(), 10);
   assert.equal(harness.persistentCursor, 10);
-  // Worker TIDAK memanggil dekripsi ulang pada #11 ketika #13 tiba!
-  assert.deepEqual(worker.decryptCalls, [11, 13]);
+  // #12 tidak ada di historyStore lokal D3 -> didekripsi 1x sebagai pesan multi-device;
+  // saat #13 tiba via WS, Worker TIDAK memanggil ulang #11 maupun #12!
+  assert.deepEqual(worker.decryptCalls, [11, 12, 13]);
 });
 
 test('4. Outbound message (Seq #14) TIDAK melompati inbound sequence yang belum terselesaikan (#11, #12, #13)', async () => {
@@ -575,12 +578,35 @@ test('5. Reconciliation berulang tidak menghasilkan pesan duplikat dan tidak men
   const c2 = await sub.reconcileFromRest();
   const c3 = await sub.reconcileFromRest();
 
-  assert.equal(c1, 2); // #12 dan #13
+  assert.equal(c1, 2); // #12 (multi-device) dan #13 (peer)
   assert.equal(c2, 0); // tidak ada re-process
   assert.equal(c3, 0); // tidak ada re-process
-  assert.deepEqual(worker.decryptCalls, [11, 13]); // masing-masing tepat 1x!
+  // #12 berasal dari akun dosen namun belum ada di historyStore D3 -> didekripsi 1x (tanpa pengulangan di c2/c3)
+  assert.deepEqual(worker.decryptCalls, [11, 12, 13]);
+  assert.equal(uiList.find((m) => m.server_sequence === 12)?.plaintext, 'Pesan 12 self');
   assert.equal(uiList.filter((m) => m.server_sequence === 13).length, 1);
   assert.equal(uiList.filter((m) => m.server_sequence === 12).length, 1);
+
+  // Verifikasi tambahan: pesan self yang MEMANG dikirim dari perangkat D3 sendiri (sudah ada di historyStore)
+  // tetap terbaca dari cache lokal TANPA memanggil Worker DECRYPT_MESSAGE!
+  const msg14Local = makeServerMessage(14, DOSEN_ID, 'Pesan 14 dari perangkat ini sendiri');
+  harness.historyStore.set(`${D3_UUID}:${ROOM_UUID}:14`, {
+    server_sequence: 14,
+    message_uuid: msg14Local.message_uuid,
+    sender_id: DOSEN_ID,
+    epoch: 1,
+    generation: 0,
+    content_type: 1,
+    is_self: true,
+    plaintext: 'Pesan 14 dari perangkat ini sendiri',
+    client_sent_at: msg14Local.client_sent_at,
+    created_at: msg14Local.created_at,
+  });
+  harness.serverMessages.push(msg14Local);
+  const c4 = await sub.reconcileFromRest();
+  assert.equal(c4, 1);
+  assert.deepEqual(worker.decryptCalls, [11, 12, 13]); // #14 TIDAK memanggil DECRYPT_MESSAGE
+  assert.equal(uiList.find((m) => m.server_sequence === 14)?.plaintext, 'Pesan 14 dari perangkat ini sendiri');
 });
 
 test('6. Cursor tetap konsisten setelah reload (termasuk memulihkan celah meski persistentCursor lama sempat melompat ke 14)', async () => {
@@ -948,11 +974,14 @@ test('10. Request REST membawa session_uuid sesi aktif & pesan sesi ARCHIVED tid
   assert.equal(harness.fetchCalls.length, 1);
   assert.equal(harness.fetchCalls[0].after_sequence, 18);
   assert.equal(harness.fetchCalls[0].session_uuid, GEN3_SESSION_UUID);
-  assert.deepEqual(workerA.decryptCalls, [19]); // Hanya peer Gen 3 (#19); #20 self, #1/#4/#17 tidak tersentuh
+  // Peer Gen 3 (#19) & multi-device Gen 3 (#20 yang tidak ada di historyStore D3) didekripsi;
+  // pesan sesi ARCHIVED (#1, #4, #17) TIDAK pernah disentuh DECRYPT_MESSAGE.
+  assert.deepEqual(workerA.decryptCalls, [19, 20]);
   assert.deepEqual(
     receivedA.map((m) => m.server_sequence),
     [19, 20]
   );
+  assert.equal(receivedA.find((m) => m.server_sequence === 20)?.plaintext, 'Gen 3 #20');
   assert.equal(subA.getContiguousSequence(), 20);
   // Riwayat lama di IndexedDB tidak dihapus
   assert.ok(harness.historyStore.has(`${D3_UUID}:${ROOM_UUID}:1`));
@@ -1658,5 +1687,237 @@ test('16. Fail-closed perangkat Read-Only History: tidak ada plaintext fallback,
     chatSource.includes('Perangkat ini berada dalam status Read-Only History'),
     'BchatProposalChat.tsx wajib memvalidasi Read-Only History pada pengiriman pesan'
   );
+});
+
+test('17. Multi-device isSelf: transient retry, wajib SHA-256 hash, tombstone kegagalan permanen, dan is_self saat retry exhaustion', async () => {
+  harness.reset();
+  seedBaselineHistory();
+
+  // 17A. Transient error (IndexedDB busy timeout) pada pesan multi-device isSelf (Seq #11) WAJIB di-retry
+  //      dan TIDAK boleh langsung diklasifikasikan sebagai MLS_CRYPTO_ERROR maupun disimpan sebagai tombstone.
+  const msg11TransientSelf = makeServerMessage(11, DOSEN_ID, 'Pesan multi-device pulih setelah retry');
+  const workerRetry = makeMockWorker({ transientFailOnce: new Set([11]) });
+
+  const retryRes = await processInboundMessageItemWithRetry({
+    item: msg11TransientSelf,
+    roomUuid: ROOM_UUID,
+    deviceUuid: D3_UUID,
+    currentUserId: DOSEN_ID,
+    workerRpc: workerRetry,
+    fencing: FENCING,
+    allowCursorAdvance: true,
+  });
+
+  assert.equal(retryRes.success, true);
+  assert.equal(retryRes.decryptedItem.is_self, true);
+  assert.equal(retryRes.decryptedItem.plaintext, 'Pesan multi-device pulih setelah retry');
+  assert.deepEqual(workerRetry.decryptCalls, [11, 11]);
+  assert.equal(harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`)?.plaintext, 'Pesan multi-device pulih setelah retry');
+  assert.equal(harness.persistentCursor, 11);
+
+  // 17B. Payload hash SHA-256 kosong atau tidak valid pada isSelf GAGAL dengan PAYLOAD_INTEGRITY_ERROR
+  //      SEBELUM memanggil Worker DECRYPT_MESSAGE, mencatat tombstone, dan tidak memajukan cursor.
+  harness.reset();
+  seedBaselineHistory();
+  const msg11NoHash = { ...makeServerMessage(11, DOSEN_ID, 'Self tanpa hash'), payload_hash_sha256: '' };
+  const msg12BadHash = makeServerMessage(12, DOSEN_ID, 'Self hash tidak cocok', { tamperHash: '0'.repeat(64) });
+  const msg13ValidSelf = makeServerMessage(13, DOSEN_ID, 'Self valid #13');
+  harness.serverMessages = [msg11NoHash, msg12BadHash, msg13ValidSelf];
+
+  const workerIntegrity = makeMockWorker();
+  const subIntegrity = new BchatRealtimeSubscriber({
+    roomUuid: ROOM_UUID,
+    currentUserId: DOSEN_ID,
+    deviceUuid: D3_UUID,
+    workerRpc: workerIntegrity,
+    fencing: FENCING,
+    initialSequence: 10,
+  });
+  await subIntegrity.initializeFromPersistence();
+  subIntegrity.subscribe();
+  await subIntegrity.reconcileFromRest();
+
+  // #11 dan #12 DITOLAK sebelum Worker; hanya #13 yang masuk ke DECRYPT_MESSAGE!
+  assert.deepEqual(workerIntegrity.decryptCalls, [13]);
+  assert.equal(subIntegrity.getContiguousSequence(), 10);
+  assert.equal(harness.persistentCursor, 10);
+  assert.equal(
+    harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`)?.plaintext,
+    '[Integritas Gagal]'
+  );
+  assert.equal(
+    harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`)?.is_self,
+    true
+  );
+  assert.equal(
+    harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:12`)?.plaintext,
+    '[Integritas Gagal]'
+  );
+  // Rekonsiliasi ulang tidak mengulang dekripsi #13
+  const secondRun = await subIntegrity.reconcileFromRest();
+  assert.equal(secondRun, 0);
+  assert.deepEqual(workerIntegrity.decryptCalls, [13]);
+
+  // 17C. Kegagalan kriptografis permanen (MLS_CRYPTO_ERROR) pada multi-device isSelf mencatat tombstone [Dekripsi Gagal]
+  //      tanpa placeholder palsu "(Pesan terkirim dari sesi Anda)".
+  harness.reset();
+  seedBaselineHistory();
+  const msg11PermFail = makeServerMessage(11, DOSEN_ID, 'Self permanen gagal');
+  const workerPermFail = makeMockWorker({ failSequences: new Set([11]) });
+  const permRes = await processInboundMessageItemWithRetry({
+    item: msg11PermFail,
+    roomUuid: ROOM_UUID,
+    deviceUuid: D3_UUID,
+    currentUserId: DOSEN_ID,
+    workerRpc: workerPermFail,
+    fencing: FENCING,
+    allowCursorAdvance: true,
+  });
+  assert.equal(permRes.success, false);
+  assert.equal(permRes.errorCategory, 'MLS_CRYPTO_ERROR');
+  assert.equal(permRes.requiresRecovery, true);
+  assert.equal(permRes.decryptedItem.is_self, true);
+  assert.equal(permRes.decryptedItem.plaintext, '[Dekripsi Gagal]');
+  assert.deepEqual(workerPermFail.decryptCalls, [11]); // Tidak di-retry untuk permanent MLS error
+  assert.equal(harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`)?.plaintext, '[Dekripsi Gagal]');
+  assert.equal(harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`)?.is_self, true);
+  assert.equal(harness.persistentCursor, 10);
+
+  // 17D. Retry exhaustion untuk transient error pada isSelf tetap melaporkan is_self: true & TIDAK menyimpan tombstone permanen.
+  harness.reset();
+  seedBaselineHistory();
+  const msg11Exhausted = makeServerMessage(11, DOSEN_ID, 'Self selalu timeout');
+  let restoreCalls = 0;
+  const alwaysTransientWorker = {
+    async sendRequest(action) {
+      if (action === 'DECRYPT_MESSAGE') {
+        throw new Error('IndexedDB transaction busy timeout');
+      }
+      if (action === 'RESTORE_GROUP_STATE') {
+        restoreCalls++;
+        return { status: 'FOUND' };
+      }
+      throw new Error(`Unexpected action: ${action}`);
+    },
+  };
+  const exhaustRes = await processInboundMessageItemWithRetry(
+    {
+      item: msg11Exhausted,
+      roomUuid: ROOM_UUID,
+      deviceUuid: D3_UUID,
+      currentUserId: DOSEN_ID,
+      workerRpc: alwaysTransientWorker,
+      fencing: FENCING,
+      allowCursorAdvance: true,
+    },
+    3
+  );
+  assert.equal(exhaustRes.success, false);
+  assert.equal(exhaustRes.errorCategory, 'TRANSIENT_ERROR');
+  assert.equal(exhaustRes.requiresRecovery, false);
+  assert.equal(exhaustRes.decryptedItem.is_self, true);
+  assert.equal(exhaustRes.decryptedItem.plaintext, '[Gagal Memproses Pesan]');
+  assert.equal(restoreCalls, 2); // 3 percobaan -> 2 jeda RESTORE_GROUP_STATE
+  assert.equal(
+    harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`),
+    undefined,
+    'Kegagalan transien tidak boleh disimpan sebagai tombstone permanen di historyStore'
+  );
+});
+
+test('18. Worker mengembalikan plaintext kosong atau undefined: fail-closed MLS_CRYPTO_ERROR (1x decrypt, no retry, tombstone benar, cursor tertahan)', async () => {
+  // 18A. Worker mengembalikan { plaintext: '' } pada pesan multi-device isSelf
+  harness.reset();
+  seedBaselineHistory();
+  const msg11EmptySelf = makeServerMessage(11, DOSEN_ID, 'Self empty plaintext');
+  const emptyDecryptCalls = [];
+  const emptyWorker = {
+    async sendRequest(action, payload) {
+      if (action === 'DECRYPT_MESSAGE') {
+        emptyDecryptCalls.push(11);
+        return { plaintext: '', epoch: '1', senderLeafIndex: 0, stateRevision: '1' };
+      }
+      if (action === 'RESTORE_GROUP_STATE') {
+        return { status: 'FOUND' };
+      }
+      throw new Error(`Unexpected action for seq=${payload?.serverSequence}: ${action}`);
+    },
+  };
+
+  const emptySelfRes = await processInboundMessageItemWithRetry(
+    {
+      item: msg11EmptySelf,
+      roomUuid: ROOM_UUID,
+      deviceUuid: D3_UUID,
+      currentUserId: DOSEN_ID,
+      workerRpc: emptyWorker,
+      fencing: FENCING,
+      allowCursorAdvance: true,
+    },
+    3
+  );
+
+  assert.equal(emptySelfRes.success, false);
+  assert.equal(emptySelfRes.errorCategory, 'MLS_CRYPTO_ERROR');
+  assert.equal(emptySelfRes.requiresRecovery, true);
+  assert.equal(emptySelfRes.decryptedItem.is_self, true);
+  assert.equal(emptySelfRes.decryptedItem.plaintext, '[Dekripsi Gagal]');
+  assert.deepEqual(emptyDecryptCalls, [11], 'Plaintext kosong tidak boleh di-retry');
+  assert.equal(harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`)?.plaintext, '[Dekripsi Gagal]');
+  assert.equal(harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`)?.is_self, true);
+  assert.equal(harness.persistentCursor, 10);
+
+  // 18B. Worker mengembalikan plaintext undefined pada pesan peer via subscriber + reconcileFromRest
+  harness.reset();
+  seedBaselineHistory();
+  const msg11UndefPeer = makeServerMessage(11, MHS_ID, 'Peer undefined plaintext');
+  const msg12ValidPeer = makeServerMessage(12, MHS_ID, 'Peer valid sesudahnya');
+  harness.serverMessages = [msg11UndefPeer, msg12ValidPeer];
+
+  const undefDecryptCalls = [];
+  const undefUiItems = [];
+  const undefWorker = {
+    async sendRequest(action, payload) {
+      if (action === 'DECRYPT_MESSAGE') {
+        const decoded = Buffer.from(payload.ciphertextWireBase64, 'base64').toString('utf8');
+        const match = decoded.match(/^MLS_WIRE:(\d+):(.*)$/);
+        const seq = match ? Number(match[1]) : -1;
+        undefDecryptCalls.push(seq);
+        if (seq === 11) {
+          return { plaintext: undefined, epoch: '1', senderLeafIndex: 1, stateRevision: '1' };
+        }
+        return { plaintext: match ? match[2] : decoded, epoch: '1', senderLeafIndex: 1, stateRevision: '2' };
+      }
+      if (action === 'RESTORE_GROUP_STATE') {
+        return { status: 'FOUND' };
+      }
+      throw new Error(`Unexpected action: ${action}`);
+    },
+  };
+
+  const sub = new BchatRealtimeSubscriber({
+    roomUuid: ROOM_UUID,
+    currentUserId: DOSEN_ID,
+    deviceUuid: D3_UUID,
+    workerRpc: undefWorker,
+    fencing: FENCING,
+    initialSequence: 10,
+    onMessageDecrypted: (m) => undefUiItems.push(m),
+  });
+  await sub.initializeFromPersistence();
+  sub.subscribe();
+  await sub.reconcileFromRest();
+  await sub.reconcileFromRest(); // Re-reconcile tidak boleh memanggil #11 maupun #12 lagi
+
+  assert.deepEqual(undefDecryptCalls, [11, 12], 'Peer #11 plaintext undefined hanya dipanggil 1x tanpa retry');
+  assert.equal(sub.getIsRecoveryRequired(), true);
+  assert.equal(sub.getContiguousSequence(), 10);
+  assert.equal(harness.persistentCursor, 10);
+  const failedItem11 = undefUiItems.find((m) => m.server_sequence === 11);
+  assert.equal(failedItem11?.plaintext, '[Dekripsi Gagal]');
+  assert.equal(failedItem11?.is_self, false);
+  assert.equal(harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`)?.plaintext, '[Dekripsi Gagal]');
+  assert.equal(harness.historyStore.get(`${D3_UUID}:${ROOM_UUID}:11`)?.is_self, false);
+  assert.equal(undefUiItems.find((m) => m.server_sequence === 12)?.plaintext, 'Peer valid sesudahnya');
 });
 

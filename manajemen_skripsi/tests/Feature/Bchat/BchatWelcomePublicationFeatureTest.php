@@ -193,7 +193,7 @@ class BchatWelcomePublicationFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initiatorDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $keyPackage = $this->createTestKeyPackage($recipient, $recipientDevice, false);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -212,7 +212,8 @@ class BchatWelcomePublicationFeatureTest extends TestCase
             'welcome_message'       => $welcomeBase64,
         ];
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $initiatorDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
 
         $response->assertStatus(200);
         $response->assertJson([
@@ -258,7 +259,7 @@ class BchatWelcomePublicationFeatureTest extends TestCase
         $recipient = $this->createTestUser('dosen');
         $stranger = $this->createTestUser('mahasiswa');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initiatorDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $keyPackage = $this->createTestKeyPackage($recipient, $recipientDevice, false);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -273,7 +274,9 @@ class BchatWelcomePublicationFeatureTest extends TestCase
             'welcome_message'       => base64_encode('mls_welcome_bytes'),
         ];
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
+        $strangerDevice = $this->createTestDevice($stranger, 'ACTIVE');
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $strangerDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
 
         $response->assertStatus(403);
         $response->assertJson([
@@ -290,7 +293,7 @@ class BchatWelcomePublicationFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initiatorDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $keyPackage = $this->createTestKeyPackage($recipient, $recipientDevice, false);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -322,7 +325,8 @@ class BchatWelcomePublicationFeatureTest extends TestCase
             'welcome_message'       => base64_encode('mls_welcome_bytes_second'),
         ];
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $initiatorDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
 
         $response->assertStatus(409);
         $response->assertJson([
@@ -398,7 +402,7 @@ class BchatWelcomePublicationFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initiatorDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $consumedKeyPackage = $this->createTestKeyPackage($recipient, $recipientDevice, true);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -413,7 +417,8 @@ class BchatWelcomePublicationFeatureTest extends TestCase
             'welcome_message'       => base64_encode('mls_welcome_bytes'),
         ];
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $initiatorDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
 
         $response->assertStatus(409);
         $response->assertJson([
@@ -452,7 +457,7 @@ class BchatWelcomePublicationFeatureTest extends TestCase
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
 
-        $this->createTestDevice($initiator, 'ACTIVE');
+        $initiatorDevice = $this->createTestDevice($initiator, 'ACTIVE');
         $recipientDevice = $this->createTestDevice($recipient, 'ACTIVE');
         $keyPackage = $this->createTestKeyPackage($recipient, $recipientDevice, false);
 
@@ -469,7 +474,8 @@ class BchatWelcomePublicationFeatureTest extends TestCase
             'welcome_message'       => base64_encode('mls_welcome_bytes'),
         ];
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $initiatorDevice->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome", $payload);
 
         $response->assertStatus(409);
         $response->assertJson([
