@@ -23,7 +23,9 @@ class StorePenugasanPembimbingAdminRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'sk_dokumen_id'   => ['required', 'integer', 'exists:sk_skripsi_dokumen,id'],
+            'tahap'           => ['nullable', 'string', Rule::in(['proposal', 'skripsi'])],
+            'skripsi_id'      => ['required_if:tahap,proposal', 'nullable', 'integer', 'exists:skripsi,id_skripsi'],
+            'sk_dokumen_id'   => ['required_unless:tahap,proposal', 'nullable', 'integer', 'exists:sk_skripsi_dokumen,id'],
             'pembimbing_ke'   => ['required', 'integer', Rule::in([1, 2])],
             'dosen_id'        => ['required', 'integer', 'exists:dosen,id_dosen'],
             'tanggal_mulai'   => ['required', 'date'],
@@ -39,7 +41,10 @@ class StorePenugasanPembimbingAdminRequest extends FormRequest
     public function messages(): array
     {
         return [
-            'sk_dokumen_id.required'         => 'Dokumen SK Pembimbing Skripsi rujukan wajib dipilih.',
+            'tahap.in'                       => 'Tahap penugasan pembimbing harus berupa proposal atau skripsi.',
+            'skripsi_id.required_if'         => 'ID skripsi wajib dipilih untuk penugasan tahap proposal.',
+            'skripsi_id.exists'              => 'Data skripsi tidak ditemukan pada sistem.',
+            'sk_dokumen_id.required_unless'  => 'Dokumen SK Pembimbing Skripsi rujukan wajib dipilih.',
             'sk_dokumen_id.exists'           => 'Dokumen SK rujukan tidak ditemukan pada sistem.',
             'pembimbing_ke.required'         => 'Posisi pembimbing (Pembimbing 1 atau 2) wajib ditentukan.',
             'pembimbing_ke.in'               => 'Posisi pembimbing skripsi hanya diizinkan bernilai 1 atau 2.',

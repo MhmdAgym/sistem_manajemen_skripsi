@@ -12,7 +12,7 @@ class BchatRoomPolicy
      */
     public function viewAny(User $user): bool
     {
-        return in_array($user->role, ['admin', 'dosen', 'mahasiswa'], true);
+        return in_array($user->role, ['dosen', 'mahasiswa'], true);
     }
 
     /**

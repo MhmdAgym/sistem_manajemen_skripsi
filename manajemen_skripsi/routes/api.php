@@ -259,6 +259,7 @@ Route::middleware(['auth:sanctum', 'admin'])->group(function () {
     Route::post('/admin/penugasan-pembimbing', [PenugasanPembimbingAdminController::class, 'store']);
     Route::get('/admin/penugasan-pembimbing/{id}', [PenugasanPembimbingAdminController::class, 'show']);
     Route::patch('/admin/penugasan-pembimbing/{id}/status', [PenugasanPembimbingAdminController::class, 'update']);
+    Route::post('/admin/penugasan-pembimbing/{id}/ganti', [PenugasanPembimbingAdminController::class, 'ganti']);
 
     // Admin & Penetapan Dosen PA
     Route::apiResource('admin', AdminController::class);

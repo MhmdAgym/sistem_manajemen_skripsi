@@ -136,13 +136,13 @@ class PenugasanPembimbing extends Model
     }
 
     /**
-     * Relasi ke event transactional outbox provisioning khusus tahap proposal (PROPOSAL_ROOM_PROVISION).
-     * Kardinalitas 1 : 0..1 (dijamin unique constraint uk_outbox_penugasan_event).
+     * Relasi ke event transactional outbox provisioning untuk penugasan ini.
+     * Kardinalitas 1 : 0..1 per tipe event (dijamin unique constraint uk_outbox_penugasan_event).
      */
     public function bchatRoomProvisioningOutbox(): HasOne
     {
         return $this->hasOne(BchatProvisioningOutbox::class, 'penugasan_pembimbing_id', 'id')
-            ->where('event_type', 'PROPOSAL_ROOM_PROVISION');
+            ->whereIn('event_type', ['PROPOSAL_ROOM_PROVISION', 'SKRIPSI_ROOM_PROVISION']);
     }
 }
 
