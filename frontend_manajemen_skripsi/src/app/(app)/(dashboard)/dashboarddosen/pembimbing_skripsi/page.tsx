@@ -108,7 +108,10 @@ export default function PembimbingSkripsiPage() {
         const res = await fetchRooms(localDevice.deviceUuid);
         if (!isMounted) return;
         const all = (res.data || []) as ProposalRoomSummary[];
-        const filtered = all.filter((r) => r.tahap?.toLowerCase() === "proposal");
+        const filtered = all.filter((r) => {
+          const stage = (r.tahap || "").trim().toLowerCase();
+          return stage === "proposal" || stage === "skripsi";
+        });
         setProposalRooms(filtered);
       } catch {
         // Abaikan error background fetch di halaman ikhtisar
