@@ -134,12 +134,17 @@ export interface BchatActionHint {
 }
 
 export interface BchatPartnerSummary {
+    user_id?: number | null
+    mahasiswa_id?: number | null
+    nim?: string | null
+    prodi?: string | null
     name: string
     role: string | null
     has_active_device: boolean
 }
 
 export interface BchatAssignmentSummary {
+    penugasan_pembimbing_id?: number | null
     status_penugasan: string | null
     judul_skripsi: string
 }
@@ -150,12 +155,14 @@ export interface BchatRoomSummary {
     tahap: string
     pembimbing_ke: number
     current_epoch: string // Formatted as decimal string from backend
+    current_sequence?: number
     my_role: string | null
     is_active: boolean
     is_initiator: boolean
     partner: BchatPartnerSummary
     assignment: BchatAssignmentSummary
     action_hint: BchatActionHint
+    last_message_at?: string | null
     created_at?: string | null
     updated_at?: string | null
 }
