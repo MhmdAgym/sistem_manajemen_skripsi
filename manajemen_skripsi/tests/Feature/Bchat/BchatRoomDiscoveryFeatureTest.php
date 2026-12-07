@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Bchat;
 
+use App\Models\BchatMessage;
 use App\Models\BchatRoom;
 use App\Models\BchatRoomMember;
+use App\Models\BchatRoomSession;
 use App\Models\BchatUserDevice;
 use App\Models\BchatWelcomeChallenge;
 use App\Models\Dosen;
 use App\Models\Mahasiswa;
 use App\Models\PenugasanPembimbing;
+use App\Models\SkSkripsiDokumen;
 use App\Models\Skripsi;
 use App\Models\User;
 use Carbon\Carbon;
@@ -935,8 +938,368 @@ class BchatRoomDiscoveryFeatureTest extends TestCase
             $this->assertNotNull($item['partner']['user_id']);
             $this->assertNotNull($item['partner']['mahasiswa_id']);
             $this->assertNotNull($item['partner']['nim']);
+            $this->assertNotNull($item['partner']['prodi']);
             $this->assertEquals('mahasiswa', $item['partner']['role']);
         }
+    }
+
+    /**
+     * 20. Gate 2B-8E: Metadata inbox baru (partner.prodi, assignment.penugasan_pembimbing_id,
+     *     current_sequence, last_message_at) hadir secara backward-compatible, memakai timestamp
+     *     pesan terbaru (bukan room.updated_at), dan bernilai null jika belum ada pesan.
+     */
+    public function test_20_room_summary_exposes_inbox_metadata_and_distinct_last_message_timestamp(): void
+    {
+        $dosenUser = $this->createTestUser('dosen');
+        $dosen = Dosen::create([
+            'user_id'    => $dosenUser->id,
+            'NIDN'       => $dosenUser->nomor_induk,
+            'nama_dosen' => 'Dr. Dosen Inbox Tester',
+            'prodi'      => 'Informatika',
+        ]);
+
+        // Mahasiswa A: prodi Sistem Informasi, memiliki 2 pesan di Proposal Room & 0 pesan di Skripsi Room
+        $mhsUser = User::factory()->create([
+            'role'        => 'mahasiswa',
+            'name'        => 'Aisyah Inbox Tester',
+            'nomor_induk' => '210401777',
+        ]);
+        $mhs = Mahasiswa::create([
+            'user_id'        => $mhsUser->id,
+            'NIM'            => '210401777',
+            'nama_mahasiswa' => 'Aisyah Inbox Tester',
+            'prodi'          => 'Sistem Informasi',
+        ]);
+        $skripsi = Skripsi::create([
+            'id_mahasiswa' => $mhs->id_mahasiswa,
+            'judul'        => 'Perancangan Inbox E2EE',
+            'status_judul' => 'disetujui',
+        ]);
+
+        $skDokumen = SkSkripsiDokumen::create([
+            'skripsi_id'        => $skripsi->id_skripsi,
+            'mahasiswa_id'      => $mhs->id_mahasiswa,
+            'versi_ke'          => 1,
+            'is_terkini'        => true,
+            'nomor_sk'          => 'SK/INBOX/2026',
+            'tanggal_sk'        => now()->toDateString(),
+            'file_path'         => 'sk_dokumen/' . Str::uuid() . '.pdf',
+            'file_hash_sha256'  => hash('sha256', 'sk_inbox_contract'),
+            'file_size_bytes'   => 102400,
+            'status_dokumen'    => 'TERVERIFIKASI',
+            'admin_id'          => $this->createTestUser('admin')->id,
+            'diperiksa_at'      => now(),
+            'dosen_1_usulan_id' => $dosen->id_dosen,
+            'dosen_2_usulan_id' => $dosen->id_dosen,
+        ]);
+
+        $penugasanProposal = PenugasanPembimbing::create([
+            'skripsi_id'       => $skripsi->id_skripsi,
+            'tahap'            => 'proposal',
+            'pembimbing_ke'    => 1,
+            'dosen_id'         => $dosen->id_dosen,
+            'status_penugasan' => 'AKTIF',
+            'tanggal_mulai'    => now()->toDateString(),
+        ]);
+        $penugasanSkripsi = PenugasanPembimbing::create([
+            'skripsi_id'       => $skripsi->id_skripsi,
+            'tahap'            => 'skripsi',
+            'pembimbing_ke'    => 2,
+            'dosen_id'         => $dosen->id_dosen,
+            'sk_dokumen_id'    => $skDokumen->id,
+            'status_penugasan' => 'AKTIF',
+            'tanggal_mulai'    => now()->toDateString(),
+        ]);
+
+        $roomProposal = BchatRoom::create([
+            'room_uuid'               => (string) Str::uuid(),
+            'penugasan_pembimbing_id' => $penugasanProposal->id,
+            'tahap'                   => 'proposal',
+            'pembimbing_ke'           => 1,
+            'current_sequence'        => 2,
+            'status'                  => 'ACTIVE',
+            'current_epoch'           => 2,
+            'group_id_hash'           => hash('sha256', 'group_inbox_proposal'),
+        ]);
+        $roomSkripsi = BchatRoom::create([
+            'room_uuid'               => (string) Str::uuid(),
+            'penugasan_pembimbing_id' => $penugasanSkripsi->id,
+            'tahap'                   => 'skripsi',
+            'pembimbing_ke'           => 2,
+            'current_sequence'        => 0,
+            'status'                  => 'ACTIVE',
+            'current_epoch'           => 1,
+            'group_id_hash'           => hash('sha256', 'group_inbox_skripsi'),
+        ]);
+
+        foreach ([$roomProposal, $roomSkripsi] as $r) {
+            BchatRoomMember::create([
+                'room_id'         => $r->id,
+                'user_id'         => $mhsUser->id,
+                'role'            => 'mahasiswa',
+                'is_initiator'    => true,
+                'is_active'       => true,
+                'joined_at_epoch' => 1,
+            ]);
+            BchatRoomMember::create([
+                'room_id'         => $r->id,
+                'user_id'         => $dosenUser->id,
+                'role'            => 'dosen_pembimbing',
+                'is_initiator'    => false,
+                'is_active'       => true,
+                'joined_at_epoch' => 1,
+            ]);
+        }
+
+        $sessionProposal = BchatRoomSession::create([
+            'session_uuid'      => (string) Str::uuid(),
+            'room_id'           => $roomProposal->id,
+            'generation_number' => 1,
+            'status'            => 'ACTIVE',
+            'group_id_hash'     => $roomProposal->group_id_hash,
+            'start_epoch'       => 1,
+            'start_sequence'    => 1,
+            'current_sequence'  => 2,
+            'activated_at'      => now()->subDays(2),
+        ]);
+
+        $tMsg1 = Carbon::parse('2026-12-06 10:00:00');
+        $tMsg2 = Carbon::parse('2026-12-06 12:30:45');
+        $tRoomUpdated = Carbon::parse('2026-12-07 09:15:00');
+
+        $rawCipher1 = random_bytes(64);
+        $rawCipher2 = random_bytes(64);
+
+        $msg1 = new BchatMessage([
+            'room_id'             => $roomProposal->id,
+            'session_id'          => $sessionProposal->id,
+            'server_sequence'     => 1,
+            'message_uuid'        => (string) Str::uuid(),
+            'sender_id'           => $mhsUser->id,
+            'epoch'               => 1,
+            'generation'          => 0,
+            'content_type'        => 1,
+            'ciphertext_payload'  => $rawCipher1,
+            'payload_hash_sha256' => hash('sha256', $rawCipher1),
+            'client_sent_at'      => $tMsg1,
+        ]);
+        $msg1->created_at = $tMsg1;
+        $msg1->updated_at = $tMsg1;
+        $msg1->save();
+
+        $msg2 = new BchatMessage([
+            'room_id'             => $roomProposal->id,
+            'session_id'          => $sessionProposal->id,
+            'server_sequence'     => 2,
+            'message_uuid'        => (string) Str::uuid(),
+            'sender_id'           => $dosenUser->id,
+            'epoch'               => 2,
+            'generation'          => 0,
+            'content_type'        => 1,
+            'ciphertext_payload'  => $rawCipher2,
+            'payload_hash_sha256' => hash('sha256', $rawCipher2),
+            'client_sent_at'      => $tMsg2,
+        ]);
+        $msg2->created_at = $tMsg2;
+        $msg2->updated_at = $tMsg2;
+        $msg2->save();
+
+        // Paksa room.updated_at lebih baru dari pesan terakhir (simulasi Commit/Welcome mutating updated_at)
+        DB::table('bchat_rooms')
+            ->where('id', $roomProposal->id)
+            ->update(['updated_at' => $tRoomUpdated->toDateTimeString()]);
+
+        $dosenDev = $this->createTestDevice($dosenUser, 'ACTIVE');
+        Sanctum::actingAs($dosenUser);
+
+        $executedQueries = [];
+        DB::listen(function ($query) use (&$executedQueries) {
+            $executedQueries[] = $query->sql;
+        });
+
+        $response = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $dosenDev->device_uuid,
+        ]);
+
+        $response->assertStatus(200);
+        $rooms = collect($response->json('data'));
+        $this->assertCount(2, $rooms);
+
+        $prop = $rooms->firstWhere('room_uuid', $roomProposal->room_uuid);
+        $skrip = $rooms->firstWhere('room_uuid', $roomSkripsi->room_uuid);
+
+        $this->assertNotNull($prop);
+        $this->assertNotNull($skrip);
+
+        // Room Proposal dan Skripsi tetap terpisah dengan identitas penugasan masing-masing
+        $this->assertNotSame($prop['room_uuid'], $skrip['room_uuid']);
+        $this->assertSame('proposal', $prop['tahap']);
+        $this->assertSame(1, $prop['pembimbing_ke']);
+        $this->assertSame('skripsi', $skrip['tahap']);
+        $this->assertSame(2, $skrip['pembimbing_ke']);
+
+        // Metadata baru + backward compatibility pada Room Proposal (punya pesan)
+        $this->assertSame($penugasanProposal->id, $prop['assignment']['penugasan_pembimbing_id']);
+        $this->assertSame('AKTIF', $prop['assignment']['status_penugasan']);
+        $this->assertSame('Perancangan Inbox E2EE', $prop['assignment']['judul_skripsi']);
+        $this->assertSame('Sistem Informasi', $prop['partner']['prodi']);
+        $this->assertSame('210401777', $prop['partner']['nim']);
+        $this->assertSame('Aisyah Inbox Tester', $prop['partner']['name']);
+        $this->assertSame('mahasiswa', $prop['partner']['role']);
+        $this->assertSame('2', $prop['current_epoch']);
+        $this->assertSame(2, $prop['current_sequence']);
+        $this->assertSame($tMsg2->toIso8601String(), $prop['last_message_at']);
+        $this->assertSame($tRoomUpdated->toIso8601String(), $prop['updated_at']);
+        $this->assertNotSame($prop['updated_at'], $prop['last_message_at']);
+        $this->assertArrayHasKey('action_hint', $prop);
+        $this->assertArrayHasKey('created_at', $prop);
+        $this->assertArrayHasKey('my_role', $prop);
+        $this->assertArrayHasKey('is_active', $prop);
+        $this->assertArrayHasKey('is_initiator', $prop);
+
+        // Room Skripsi tanpa pesan menghasilkan last_message_at = null & current_sequence = 0
+        $this->assertSame($penugasanSkripsi->id, $skrip['assignment']['penugasan_pembimbing_id']);
+        $this->assertSame('Sistem Informasi', $skrip['partner']['prodi']);
+        $this->assertSame(0, $skrip['current_sequence']);
+        $this->assertNull($skrip['last_message_at']);
+
+        // Pastikan tidak ada N+1 query ke bchat_messages (hanya 1 query bchat_rooms via withMax)
+        $messageQueries = array_filter($executedQueries, fn ($sql) => stripos($sql, 'bchat_messages') !== false);
+        $this->assertLessThanOrEqual(1, count($messageQueries));
+    }
+
+    /**
+     * 21. Gate 2B-8E: partner.prodi tidak mengarang nilai saat prodi kosong/null atau saat partner adalah dosen.
+     */
+    public function test_21_partner_prodi_is_null_when_absent_or_when_partner_is_lecturer(): void
+    {
+        $mhsUser = $this->createTestUser('mahasiswa');
+        $dosenUser = $this->createTestUser('dosen');
+        $mhs = Mahasiswa::create([
+            'user_id'        => $mhsUser->id,
+            'NIM'            => $mhsUser->nomor_induk,
+            'nama_mahasiswa' => 'Mahasiswa Tanpa Prodi',
+            'prodi'          => '',
+        ]);
+        $skripsi = Skripsi::create([
+            'id_mahasiswa' => $mhs->id_mahasiswa,
+            'judul'        => 'Skripsi Tanpa Prodi',
+            'status_judul' => 'diajukan',
+        ]);
+        $dosen = Dosen::create([
+            'user_id'    => $dosenUser->id,
+            'NIDN'       => $dosenUser->nomor_induk,
+            'nama_dosen' => 'Dr. Prodi Null Test',
+            'prodi'      => 'Informatika',
+        ]);
+        $penugasan = PenugasanPembimbing::create([
+            'skripsi_id'       => $skripsi->id_skripsi,
+            'tahap'            => 'proposal',
+            'pembimbing_ke'    => 1,
+            'dosen_id'         => $dosen->id_dosen,
+            'status_penugasan' => 'AKTIF',
+            'tanggal_mulai'    => now()->toDateString(),
+        ]);
+        $room = BchatRoom::create([
+            'room_uuid'               => (string) Str::uuid(),
+            'penugasan_pembimbing_id' => $penugasan->id,
+            'tahap'                   => 'proposal',
+            'pembimbing_ke'           => 1,
+            'current_sequence'        => 0,
+            'status'                  => 'ACTIVE',
+            'current_epoch'           => 1,
+            'group_id_hash'           => hash('sha256', 'group_prodi_null'),
+        ]);
+        BchatRoomMember::create([
+            'room_id'         => $room->id,
+            'user_id'         => $mhsUser->id,
+            'role'            => 'mahasiswa',
+            'is_initiator'    => true,
+            'is_active'       => true,
+            'joined_at_epoch' => 1,
+        ]);
+        BchatRoomMember::create([
+            'room_id'         => $room->id,
+            'user_id'         => $dosenUser->id,
+            'role'            => 'dosen_pembimbing',
+            'is_initiator'    => false,
+            'is_active'       => true,
+            'joined_at_epoch' => 1,
+        ]);
+
+        // Dari sisi dosen: prodi mahasiswa kosong -> null (tidak fallback ke nama/NIM/prodi dosen)
+        $dosDev = $this->createTestDevice($dosenUser, 'ACTIVE');
+        Sanctum::actingAs($dosenUser);
+        $resDosen = $this->getJson('/api/bchat/rooms', ['X-Bchat-Device-Uuid' => $dosDev->device_uuid]);
+        $resDosen->assertStatus(200);
+        $this->assertNull($resDosen->json('data.0.partner.prodi'));
+
+        // Dari sisi mahasiswa: partner adalah dosen_pembimbing -> partner.prodi = null
+        $mhsDev = $this->createTestDevice($mhsUser, 'ACTIVE');
+        Sanctum::actingAs($mhsUser);
+        $resMhs = $this->getJson('/api/bchat/rooms', ['X-Bchat-Device-Uuid' => $mhsDev->device_uuid]);
+        $resMhs->assertStatus(200);
+        $this->assertSame('dosen_pembimbing', $resMhs->json('data.0.partner.role'));
+        $this->assertNull($resMhs->json('data.0.partner.prodi'));
+    }
+
+    /**
+     * 22. Gate 2B-8E: Room ARCHIVED_READONLY tetap dapat dibedakan melalui status dan tidak dimutasi.
+     */
+    public function test_22_archived_readonly_room_remains_distinguishable_and_unmutated(): void
+    {
+        $mhsUser = $this->createTestUser('mahasiswa');
+        $dosenUser = $this->createTestUser('dosen');
+        $data = $this->createTestRoomWithMembers(
+            $mhsUser,
+            $dosenUser,
+            'DIGANTI',
+            'ARCHIVED_READONLY',
+            true,
+            true,
+            true,
+            false
+        );
+
+        $room = $data['room'];
+        $room->current_sequence = 4;
+        $room->save();
+
+        $dosDev = $this->createTestDevice($dosenUser, 'ACTIVE');
+        Sanctum::actingAs($dosenUser);
+
+        $response = $this->getJson('/api/bchat/rooms', [
+            'X-Bchat-Device-Uuid' => $dosDev->device_uuid,
+        ]);
+
+        $response->assertStatus(200);
+        $item = $response->json('data.0');
+        $this->assertSame($room->room_uuid, $item['room_uuid']);
+        $this->assertSame('ARCHIVED_READONLY', $item['status']);
+        $this->assertSame('DIGANTI', $item['assignment']['status_penugasan']);
+        $this->assertSame($data['penugasan']->id, $item['assignment']['penugasan_pembimbing_id']);
+        $this->assertSame(4, $item['current_sequence']);
+        $this->assertSame('Informatika', $item['partner']['prodi']);
+        $this->assertNull($item['last_message_at']);
+
+        // Status di DB tetap ARCHIVED_READONLY (tidak reaktif/terhapus)
+        $this->assertSame('ARCHIVED_READONLY', BchatRoom::find($room->id)->status);
+    }
+
+    /**
+     * 23. Gate 2B-8E: Admin tetap ditolak (HTTP 403) mengakses daftar room dan tidak membocorkan metadata.
+     */
+    public function test_23_admin_cannot_access_rooms_list_with_new_metadata(): void
+    {
+        $mhs = $this->createTestUser('mahasiswa');
+        $dosen = $this->createTestUser('dosen');
+        $this->createTestRoomWithMembers($mhs, $dosen, 'AKTIF', 'ACTIVE', true, true, true, false);
+
+        $admin = $this->createTestUser('admin');
+        Sanctum::actingAs($admin);
+
+        $response = $this->getJson('/api/bchat/rooms');
+        $response->assertStatus(403);
     }
 }
 

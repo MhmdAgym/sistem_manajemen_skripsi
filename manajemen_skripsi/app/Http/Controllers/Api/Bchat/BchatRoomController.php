@@ -66,6 +66,7 @@ class BchatRoomController extends Controller
                     $query->where('operation_status', 'ACTIVE')->orderBy('id', 'asc');
                 },
             ])
+            ->withMax('messages', 'created_at')
             ->whereHas('members', fn ($q) => $q->where('user_id', $user->id))
             ->whereNotIn('status', ['PENDING_OFFICIAL_SK', 'SUSPENDED', 'TERMINATED'])
             ->whereHas('penugasanPembimbing', fn ($q) => $q->where('status_penugasan', '!=', 'DIBATALKAN'))
