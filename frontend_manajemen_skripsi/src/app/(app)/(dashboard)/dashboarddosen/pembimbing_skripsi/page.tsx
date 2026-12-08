@@ -3,7 +3,9 @@
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { ClipboardList, MessageSquare, ArrowRight, ShieldCheck } from "lucide-react";
+import axios from "@/lib/axios";
 import { fetchRooms } from "@/lib/bchat/api/bchat-api-client";
+import { resolveActiveLocalDeviceForUser } from "@/lib/bchat/device/bchat-device-registration";
 import type { BchatRoomSummary } from "@/lib/bchat/api/bchat-api-types";
 
 type PartnerWithStudentIdentity = BchatRoomSummary["partner"] & {
@@ -97,16 +99,24 @@ export default function PembimbingSkripsiPage() {
 
   useEffect(() => {
     let isMounted = true;
-    fetchRooms()
-      .then((res) => {
+    (async () => {
+      try {
+        const userRes = await axios.get("/api/user").catch(() => null);
+        const userId = userRes?.data?.id ?? null;
+        const localDevice = await resolveActiveLocalDeviceForUser({ userId });
+        if (!isMounted || !localDevice?.deviceUuid) return;
+        const res = await fetchRooms(localDevice.deviceUuid);
         if (!isMounted) return;
         const all = (res.data || []) as ProposalRoomSummary[];
-        const filtered = all.filter((r) => r.tahap?.toLowerCase() === "proposal");
+        const filtered = all.filter((r) => {
+          const stage = (r.tahap || "").trim().toLowerCase();
+          return stage === "proposal" || stage === "skripsi";
+        });
         setProposalRooms(filtered);
-      })
-      .catch(() => {
+      } catch {
         // Abaikan error background fetch di halaman ikhtisar
-      });
+      }
+    })();
 
     return () => {
       isMounted = false;

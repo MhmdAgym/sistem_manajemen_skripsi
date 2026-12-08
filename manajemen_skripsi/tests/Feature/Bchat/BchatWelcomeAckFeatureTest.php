@@ -261,7 +261,8 @@ class BchatWelcomeAckFeatureTest extends TestCase
 
         Sanctum::actingAs($recipient);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $deviceData['device']->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $signatureBase64,
         ]);
@@ -297,9 +298,11 @@ class BchatWelcomeAckFeatureTest extends TestCase
 
         $signatureBase64 = $this->generateValidSignature($room, $recipient, $challenge, $deviceData['secretKey']);
 
+        $initDev = $this->createTestDevice($initiator);
         Sanctum::actingAs($initiator); // Login sebagai inisiator
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $initDev['device']->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $signatureBase64,
         ]);
@@ -325,9 +328,11 @@ class BchatWelcomeAckFeatureTest extends TestCase
 
         $signatureBase64 = $this->generateValidSignature($room, $recipient, $challenge, $deviceData['secretKey']);
 
+        $strangerDev = $this->createTestDevice($stranger);
         Sanctum::actingAs($stranger);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $strangerDev['device']->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $signatureBase64,
         ]);
@@ -355,7 +360,8 @@ class BchatWelcomeAckFeatureTest extends TestCase
 
         Sanctum::actingAs($recipient);
 
-        $response = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
+        $response = $this->withHeader('X-Bchat-Device-Uuid', $deviceData['device']->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $invalidSig,
         ]);
@@ -383,14 +389,16 @@ class BchatWelcomeAckFeatureTest extends TestCase
         Sanctum::actingAs($recipient);
 
         // Request 1 sukses
-        $res1 = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
+        $res1 = $this->withHeader('X-Bchat-Device-Uuid', $deviceData['device']->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $signatureBase64,
         ]);
         $res1->assertStatus(200);
 
         // Request 2 replay ditolak
-        $res2 = $this->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
+        $res2 = $this->withHeader('X-Bchat-Device-Uuid', $deviceData['device']->device_uuid)
+            ->postJson("/api/bchat/rooms/{$room->room_uuid}/welcome-ack", [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $signatureBase64,
         ]);

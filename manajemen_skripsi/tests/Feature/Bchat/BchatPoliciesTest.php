@@ -188,6 +188,20 @@ class BchatPoliciesTest extends TestCase
     }
 
     /**
+     * Skenario 2b: BchatRoomPolicy::viewAny() - Menolak Admin mutlak dan mengizinkan Mahasiswa/Dosen.
+     */
+    public function test_bchat_room_policy_view_any_rejects_admin_and_allows_mahasiswa_dosen(): void
+    {
+        ['user' => $mhsUser] = $this->buatMahasiswa();
+        ['user' => $dsnUser] = $this->buatDosen();
+        $adminUser = User::factory()->create(['role' => 'admin']);
+
+        $this->assertFalse(Gate::forUser($adminUser)->allows('viewAny', BchatRoom::class));
+        $this->assertTrue(Gate::forUser($mhsUser)->allows('viewAny', BchatRoom::class));
+        $this->assertTrue(Gate::forUser($dsnUser)->allows('viewAny', BchatRoom::class));
+    }
+
+    /**
      * Skenario 3: BchatRoomPolicy::view() - Akses anggota vs non-anggota pada room ACTIVE.
      */
     public function test_bchat_room_policy_view_active_room_and_membership(): void

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Exceptions\BchatRoomSessionException;
+use App\Models\BchatCommit;
+use App\Models\BchatDeviceEviction;
 use App\Models\BchatKeyPackage;
 use App\Models\BchatRoom;
 use App\Models\BchatRoomMember;
@@ -16,6 +18,7 @@ use App\Models\User;
 use App\Services\BchatWelcomeAckVerificationService;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Throwable;
 
@@ -51,11 +54,12 @@ class BchatRoomSessionService
     public function createNextSession(
         User $creator,
         BchatRoom|string $roomOrUuid,
-        ?string $groupIdHash = null
+        ?string $groupIdHash = null,
+        ?string $callerDeviceUuid = null
     ): BchatRoomSession {
         $room = $this->resolveRoom($roomOrUuid);
 
-        $this->authorizeSessionAction($creator, $room);
+        $this->authorizeSessionAction($creator, $room, $callerDeviceUuid);
 
         try {
             return DB::transaction(function () use ($room, $creator, $groupIdHash) {
@@ -74,6 +78,20 @@ class BchatRoomSessionService
                         'SESSION_ALREADY_PENDING',
                         409
                     );
+                }
+
+                if (Schema::hasTable('bchat_commits')) {
+                    $pendingCommit = BchatCommit::where('room_id', $lockedRoom->id)
+                        ->where('status', 'PENDING_ACKS')
+                        ->lockForUpdate()
+                        ->first();
+                    if ($pendingCommit) {
+                        throw new BchatRoomSessionException(
+                            "Tidak dapat memulai rotasi sesi baru ketika transisi Commit [{$pendingCommit->commit_uuid}] berstatus PENDING_ACKS.",
+                            'TRANSITION_ALREADY_PENDING',
+                            409
+                        );
+                    }
                 }
 
                 // PENTING: Sesi ACTIVE yang lama TIDAK diarsipkan di sini.
@@ -129,7 +147,8 @@ class BchatRoomSessionService
     public function publishSessionWelcome(
         User $initiator,
         BchatRoomSession $session,
-        array $payloadData
+        array $payloadData,
+        ?string $callerDeviceUuid = null
     ): BchatWelcomeChallenge {
         if ($session->status !== 'PENDING') {
             throw new BchatRoomSessionException(
@@ -144,7 +163,7 @@ class BchatRoomSessionService
             throw new BchatRoomSessionException('Ruang obrolan tidak ditemukan.', 'ROOM_NOT_FOUND', 404);
         }
 
-        $this->authorizeSessionAction($initiator, $room);
+        $this->authorizeSessionAction($initiator, $room, $callerDeviceUuid);
 
         // Ambil data anggota penerima
         $recipientMember = $room->members()->where('user_id', '!=', $initiator->id)->first();
@@ -173,11 +192,28 @@ class BchatRoomSessionService
                 $groupIdHash,
                 $rawWelcome
             ) {
+                // Hierarki penguncian konsisten: bchat_rooms -> bchat_room_sessions -> bchat_welcome_challenges -> bchat_user_devices -> bchat_key_packages
+                BchatRoom::where('id', $room->id)->lockForUpdate()->firstOrFail();
+
                 $lockedSession = BchatRoomSession::where('id', $session->id)->lockForUpdate()->firstOrFail();
                 if ($lockedSession->status !== 'PENDING') {
                     throw new BchatRoomSessionException(
                         'Status sesi berubah dan bukan PENDING.',
                         'INVALID_SESSION_STATUS',
+                        409
+                    );
+                }
+
+                // Cek operasi Welcome aktif untuk sesi/room ini (anti-duplikasi)
+                $existingActiveChallenge = BchatWelcomeChallenge::where('room_id', $room->id)
+                    ->where('operation_status', 'ACTIVE')
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($existingActiveChallenge) {
+                    throw new BchatRoomSessionException(
+                        'Operasi Welcome aktif sudah ada untuk sesi atau ruang obrolan ini.',
+                        'ACTIVE_WELCOME_OPERATION_EXISTS',
                         409
                     );
                 }
@@ -202,20 +238,6 @@ class BchatRoomSessionService
                         'Perangkat penerima belum berstatus tepercaya.',
                         'DEVICE_NOT_TRUSTED',
                         403
-                    );
-                }
-
-                // Cek operasi Welcome aktif untuk sesi/room ini (anti-duplikasi)
-                $existingActiveChallenge = BchatWelcomeChallenge::where('room_id', $room->id)
-                    ->where('operation_status', 'ACTIVE')
-                    ->lockForUpdate()
-                    ->first();
-
-                if ($existingActiveChallenge) {
-                    throw new BchatRoomSessionException(
-                        'Operasi Welcome aktif sudah ada untuk sesi atau ruang obrolan ini.',
-                        'ACTIVE_WELCOME_OPERATION_EXISTS',
-                        409
                     );
                 }
 
@@ -299,7 +321,8 @@ class BchatRoomSessionService
         BchatRoomSession $session,
         array $payloadData,
         ?string $ipAddress = null,
-        ?string $userAgent = null
+        ?string $userAgent = null,
+        ?string $callerDeviceUuid = null
     ): BchatRoomSession {
         if ($session->status !== 'PENDING') {
             throw new BchatRoomSessionException(
@@ -326,17 +349,43 @@ class BchatRoomSessionService
             );
         }
 
+        // Validasi perangkat pemanggil secara fail-closed (tanpa fallback)
+        try {
+            $callingDevice = BchatDeviceService::requireVerifiedDevice(
+                user: $recipient,
+                rawDeviceUuid: $callerDeviceUuid ?? request()->header('X-Bchat-Device-Uuid'),
+                requireTrusted: true,
+                inactiveErrorCode: 'DEVICE_NOT_ACTIVE',
+                inactiveHttpStatus: 403,
+                missingHeaderHttpStatus: 403,
+                missingHeaderErrorCode: 'DEVICE_NOT_ACTIVE',
+                untrustedErrorCode: 'DEVICE_NOT_TRUSTED',
+                inactiveMessagePrefix: 'Aktivasi Welcome ACK sesi ditolak.'
+            );
+        } catch (\App\Exceptions\BchatDeviceException $e) {
+            throw new BchatRoomSessionException(
+                $e->getMessage(),
+                $e->getErrorCode(),
+                $e->getHttpStatus(),
+                $e
+            );
+        }
+
         try {
             return DB::transaction(function () use (
                 $session,
                 $room,
                 $recipient,
+                $callingDevice,
                 $challengeUuid,
                 $signatureBinary,
                 $signatureBase64,
                 $ipAddress,
                 $userAgent
             ) {
+                // Hierarki penguncian konsisten: bchat_rooms -> bchat_room_sessions -> bchat_welcome_challenges -> bchat_user_devices
+                $lockedRoom = BchatRoom::where('id', $room->id)->lockForUpdate()->firstOrFail();
+
                 $lockedSession = BchatRoomSession::where('id', $session->id)->lockForUpdate()->firstOrFail();
                 if ($lockedSession->status !== 'PENDING') {
                     throw new BchatRoomSessionException(
@@ -345,8 +394,6 @@ class BchatRoomSessionService
                         409
                     );
                 }
-
-                $lockedRoom = BchatRoom::where('id', $room->id)->lockForUpdate()->firstOrFail();
 
                 // Cari welcome challenge aktif yang terikat ke sesi ini
                 $lockedChallenge = BchatWelcomeChallenge::where('session_id', $lockedSession->id)
@@ -392,6 +439,14 @@ class BchatRoomSessionService
                     throw new BchatRoomSessionException(
                         'Perangkat penerima belum berstatus tepercaya. Lakukan pairing terlebih dahulu.',
                         'DEVICE_NOT_TRUSTED',
+                        403
+                    );
+                }
+
+                if ((int) $lockedDevice->id !== (int) $callingDevice->id) {
+                    throw new BchatRoomSessionException(
+                        'Operasi Welcome aktif ditujukan untuk perangkat yang berbeda.',
+                        'RECIPIENT_DEVICE_MISMATCH',
                         403
                     );
                 }
@@ -468,6 +523,22 @@ class BchatRoomSessionService
                 }
                 $lockedRoom->save();
 
+                // Tandai seluruh eviksi perangkat yang belum selesai sebagai SUPERSEDED_BY_NEW_SESSION
+                if (Schema::hasTable('bchat_device_evictions')) {
+                    BchatDeviceEviction::where('room_id', $lockedRoom->id)
+                        ->whereIn('resolution_mode', BchatDeviceEviction::UNRESOLVED_MODES)
+                        ->orderBy('id', 'asc')
+                        ->lockForUpdate()
+                        ->get()
+                        ->each(function (BchatDeviceEviction $eviction) use ($lockedSession, $now): void {
+                            $eviction->update([
+                                'resolution_mode'     => BchatDeviceEviction::MODE_SUPERSEDED_BY_NEW_SESSION,
+                                'fallback_session_id' => $lockedSession->id,
+                                'resolved_at'         => $now,
+                            ]);
+                        });
+                }
+
                 return $lockedSession;
             }, 3);
         } catch (BchatRoomSessionException $e) {
@@ -517,7 +588,8 @@ class BchatRoomSessionService
      */
     public function getSessionWelcomeChallenge(
         User $recipient,
-        BchatRoomSession $session
+        BchatRoomSession $session,
+        ?string $callerDeviceUuid = null
     ): array {
         if ($session->status !== 'PENDING') {
             throw new BchatRoomSessionException(
@@ -532,14 +604,12 @@ class BchatRoomSessionService
             throw new BchatRoomSessionException('Ruang obrolan tidak ditemukan.', 'ROOM_NOT_FOUND', 404);
         }
 
-        $this->authorizeSessionAction($recipient, $room);
+        $callingDevice = $this->authorizeSessionAction($recipient, $room, $callerDeviceUuid);
 
-        $requestDeviceUuid = request()->header('X-Bchat-Device-Uuid');
-        $cleanRequestDeviceUuid = ($requestDeviceUuid !== null && trim($requestDeviceUuid) !== '')
-            ? strtolower(trim($requestDeviceUuid))
-            : null;
+        return DB::transaction(function () use ($session, $room, $recipient, $callingDevice) {
+            // Hierarki penguncian konsisten: bchat_rooms -> bchat_room_sessions -> bchat_welcome_challenges -> bchat_user_devices
+            BchatRoom::where('id', $room->id)->lockForUpdate()->firstOrFail();
 
-        return DB::transaction(function () use ($session, $room, $recipient, $cleanRequestDeviceUuid) {
             $lockedSession = BchatRoomSession::where('id', $session->id)->lockForUpdate()->firstOrFail();
             if ($lockedSession->status !== 'PENDING') {
                 throw new BchatRoomSessionException(
@@ -591,7 +661,7 @@ class BchatRoomSessionService
                 );
             }
 
-            if ($cleanRequestDeviceUuid !== null && strtolower((string) $lockedDevice->device_uuid) !== $cleanRequestDeviceUuid) {
+            if (strtolower((string) $lockedDevice->device_uuid) !== strtolower((string) $callingDevice->device_uuid)) {
                 throw new BchatRoomSessionException(
                     'Operasi Welcome aktif ditujukan untuk perangkat yang berbeda.',
                     'RECIPIENT_DEVICE_MISMATCH',
@@ -711,8 +781,11 @@ class BchatRoomSessionService
     /**
      * Helper otorisasi inisiasi/manajemen sesi.
      */
-    protected function authorizeSessionAction(User $user, BchatRoom $room): void
-    {
+    protected function authorizeSessionAction(
+        User $user,
+        BchatRoom $room,
+        ?string $callerDeviceUuid = null
+    ): BchatUserDevice {
         $member = $room->members()->where('user_id', $user->id)->first();
         if (!$member) {
             throw new BchatRoomSessionException(
@@ -739,27 +812,25 @@ class BchatRoomSessionService
             );
         }
 
-        // Validasi perangkat aktif dan tepercaya
-        $deviceQuery = BchatUserDevice::where('user_id', $user->id);
-        $requestDeviceUuid = request()->header('X-Bchat-Device-Uuid');
-        if ($requestDeviceUuid !== null && trim($requestDeviceUuid) !== '') {
-            $deviceQuery->where('device_uuid', strtolower(trim($requestDeviceUuid)));
-        }
-        $device = $deviceQuery->where('status', 'ACTIVE')->first();
-
-        if (!$device) {
-            throw new BchatRoomSessionException(
-                'Perangkat pengguna tidak ditemukan atau tidak berstatus aktif.',
-                'DEVICE_NOT_ACTIVE',
-                403
+        // Validasi perangkat aktif dan tepercaya secara fail-closed (tanpa fallback)
+        try {
+            return BchatDeviceService::requireVerifiedDevice(
+                user: $user,
+                rawDeviceUuid: $callerDeviceUuid ?? request()->header('X-Bchat-Device-Uuid'),
+                requireTrusted: true,
+                inactiveErrorCode: 'DEVICE_NOT_ACTIVE',
+                inactiveHttpStatus: 403,
+                missingHeaderHttpStatus: 403,
+                missingHeaderErrorCode: 'DEVICE_NOT_ACTIVE',
+                untrustedErrorCode: 'DEVICE_NOT_TRUSTED',
+                inactiveMessagePrefix: 'Operasi sesi ditolak.'
             );
-        }
-
-        if (!$device->is_trusted) {
+        } catch (\App\Exceptions\BchatDeviceException $e) {
             throw new BchatRoomSessionException(
-                'Perangkat belum berstatus tepercaya. Lakukan pairing terlebih dahulu.',
-                'DEVICE_NOT_TRUSTED',
-                403
+                $e->getMessage(),
+                $e->getErrorCode(),
+                $e->getHttpStatus(),
+                $e
             );
         }
     }

@@ -42,7 +42,8 @@ class BchatWelcomeAckController extends Controller
                 roomUuid: $roomUuid,
                 payloadData: $request->validated(),
                 ipAddress: $request->ip(),
-                userAgent: $request->userAgent()
+                userAgent: $request->userAgent(),
+                callerDeviceUuid: $request->header('X-Bchat-Device-Uuid')
             );
 
             return response()->json([

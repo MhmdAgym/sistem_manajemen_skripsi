@@ -209,7 +209,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
 
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -270,7 +270,8 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $session2 = $sessionService->createNextSession(
             creator: $initiator,
             roomOrUuid: $room,
-            groupIdHash: hash('sha256', 'new_group_session_2')
+            groupIdHash: hash('sha256', 'new_group_session_2'),
+            callerDeviceUuid: $initDev['device']->device_uuid
         );
 
         $this->assertEquals(2, $session2->generation_number);
@@ -294,7 +295,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
 
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -335,7 +336,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
 
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -392,7 +393,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
 
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -499,7 +500,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
 
         // Buat Sesi 2
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
 
         // Arsipkan Sesi 1 secara eksplisit sebelum mengaktifkan Sesi 2 (sesuai invariant uk_session_active_room_slot)
         $session1->status = 'ARCHIVED';
@@ -543,7 +544,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
 
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -585,7 +586,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
 
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -647,7 +648,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $sessionService = app(BchatRoomSessionService::class);
 
         // 1. Buat Sesi 2 (status: PENDING)
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
         $this->assertEquals('PENDING', $session2->status);
 
         // 2. Publikasikan Welcome untuk Sesi 2
@@ -659,7 +660,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $keyPackage->key_package_hash,
             'group_id_hash'         => hash('sha256', 'group_session_2'),
             'welcome_message'       => base64_encode($rawWelcome),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         $this->assertNotNull($challenge);
         $this->assertEquals($session2->id, $challenge->session_id);
@@ -671,7 +672,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             $sessionService->processSessionWelcomeAck($recipient, $session2, [
                 'challenge_uuid' => $challenge->challenge_uuid,
                 'signature'      => $fakeSignature,
-            ]);
+            ], null, null, $recipDev['device']->device_uuid);
             $this->fail('Harus gagal karena signature palsu');
         } catch (BchatRoomSessionException $e) {
             $this->assertEquals('SIGNATURE_VERIFICATION_FAILED', $e->getErrorCode());
@@ -697,7 +698,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $activatedSession = $sessionService->processSessionWelcomeAck($recipient, $session2, [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $validSigBase64,
-        ]);
+        ], null, null, $recipDev['device']->device_uuid);
 
         $this->assertEquals('ACTIVE', $activatedSession->status);
         $this->assertNotNull($activatedSession->activated_at);
@@ -712,7 +713,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
 
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -733,14 +734,14 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $sessionService = app(BchatRoomSessionService::class);
 
         // Request pertama membuat Sesi 2 (PENDING)
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
         $this->assertEquals('PENDING', $session2->status);
 
         // Request kedua saat Sesi 2 masih PENDING harus ditolak dengan SESSION_ALREADY_PENDING (409)
         $this->expectException(BchatRoomSessionException::class);
         $this->expectExceptionMessage('Sesi generasi baru masih menunggu verifikasi handshake.');
 
-        $sessionService->createNextSession($initiator, $room);
+        $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
     }
 
     /**
@@ -750,7 +751,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
 
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
@@ -794,9 +795,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $recipient = $this->createTestUser('dosen');
         $stranger = $this->createTestUser('mahasiswa');
 
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
-        $this->createTestDevice($stranger);
+        $strangerDev = $this->createTestDevice($stranger);
 
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -804,7 +805,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
 
         // 1. Orang luar (stranger) ditolak dengan FORBIDDEN_NOT_MEMBER (403)
         try {
-            $sessionService->createNextSession($stranger, $room);
+            $sessionService->createNextSession($stranger, $room, null, $strangerDev['device']->device_uuid);
             $this->fail('Orang luar harus ditolak');
         } catch (BchatRoomSessionException $e) {
             $this->assertEquals(403, $e->getHttpStatus());
@@ -832,10 +833,10 @@ class BchatSessionGenerationFeatureTest extends TestCase
         }
 
         // 3. Pengguna dengan perangkat untrusted ditolak dengan DEVICE_NOT_TRUSTED (403)
-        $this->createTestDevice($userNoDevice, 'ACTIVE', false); // is_trusted = false
+        $untrustedDev = $this->createTestDevice($userNoDevice, 'ACTIVE', false); // is_trusted = false
 
         try {
-            $sessionService->createNextSession($userNoDevice, $room);
+            $sessionService->createNextSession($userNoDevice, $room, null, $untrustedDev['device']->device_uuid);
             $this->fail('Pengguna dengan perangkat untrusted harus ditolak');
         } catch (BchatRoomSessionException $e) {
             $this->assertEquals(403, $e->getHttpStatus());
@@ -915,13 +916,17 @@ class BchatSessionGenerationFeatureTest extends TestCase
         Sanctum::actingAs($initiator);
 
         // List sessions
-        $resList = $this->getJson("/api/bchat/rooms/{$room->room_uuid}/sessions");
+        $resList = $this->getJson("/api/bchat/rooms/{$room->room_uuid}/sessions", [
+            'X-Bchat-Device-Uuid' => $initDev['device']->device_uuid,
+        ]);
         $resList->assertStatus(200)
             ->assertJsonCount(1, 'data')
             ->assertJsonPath('data.0.session_uuid', $session1->session_uuid);
 
         // Get active session
-        $resActive = $this->getJson("/api/bchat/rooms/{$room->room_uuid}/sessions/active");
+        $resActive = $this->getJson("/api/bchat/rooms/{$room->room_uuid}/sessions/active", [
+            'X-Bchat-Device-Uuid' => $initDev['device']->device_uuid,
+        ]);
         $resActive->assertStatus(200)
             ->assertJsonPath('data.session_uuid', $session1->session_uuid)
             ->assertJsonPath('data.status', 'ACTIVE');
@@ -1150,7 +1155,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $uploadChunkRes = $this->withHeader('X-Bchat-Device-Uuid', $initDev['device']->device_uuid)
             ->call('PUT', "/api/bchat/rooms/{$room->room_uuid}/attachments/upload-session/{$uploadSessionUuid}/chunks/0",
                 [], [], [],
-                ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_CONTENT_SHA256' => $chunkHash],
+                ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_CONTENT_SHA256' => $chunkHash, 'HTTP_X_BCHAT_DEVICE_UUID' => $initDev['device']->device_uuid],
                 $chunkPayload
             );
         $uploadChunkRes->assertStatus(201);
@@ -1579,7 +1584,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $chunkRes = $this->withHeader('X-Bchat-Device-Uuid', $initDev['device']->device_uuid)
             ->call('PUT', "/api/bchat/rooms/{$room->room_uuid}/attachments/upload-session/{$uploadSessUuid}/chunks/0",
                 [], [], [],
-                ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_CONTENT_SHA256' => $chunkHash],
+                ['CONTENT_TYPE' => 'application/octet-stream', 'HTTP_X_CONTENT_SHA256' => $chunkHash, 'HTTP_X_BCHAT_DEVICE_UUID' => $initDev['device']->device_uuid],
                 $chunkBytes
             );
         $chunkRes->assertStatus(201);
@@ -1634,7 +1639,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -1651,7 +1656,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         ]);
 
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
 
         $this->assertEquals('PENDING', $session2->status);
         $this->assertEquals(2, $session2->generation_number);
@@ -1670,7 +1675,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -1707,7 +1712,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
 
         // Buat generasi 2 (PENDING)
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
         $this->assertEquals('PENDING', $session2->status);
 
         // Kirim pesan selama masa PENDING
@@ -1757,7 +1762,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $room->save();
 
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
         $this->assertEquals('PENDING', $session2->status);
 
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev['device']);
@@ -1766,7 +1771,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $keyPackage->key_package_hash,
             'group_id_hash'         => hash('sha256', 'group_session_2'),
             'welcome_message'       => base64_encode('welcome_data_2'),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         $canonicalPayload = BchatWelcomeAckVerificationService::buildPayload(
             roomUuid: $room->room_uuid,
@@ -1784,7 +1789,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $activated = $sessionService->processSessionWelcomeAck($recipient, $session2, [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $validSig,
-        ]);
+        ], null, null, $recipDev['device']->device_uuid);
 
         $this->assertEquals('ACTIVE', $activated->status);
         $this->assertEquals(11, $activated->start_sequence);
@@ -1808,7 +1813,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -1825,7 +1830,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         ]);
 
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
 
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev['device']);
         $challenge = $sessionService->publishSessionWelcome($initiator, $session2, [
@@ -1833,14 +1838,14 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $keyPackage->key_package_hash,
             'group_id_hash'         => hash('sha256', 'group_session_2'),
             'welcome_message'       => base64_encode('welcome_data_2'),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         // Signature palsu
         try {
             $sessionService->processSessionWelcomeAck($recipient, $session2, [
                 'challenge_uuid' => $challenge->challenge_uuid,
                 'signature'      => base64_encode(random_bytes(64)),
-            ]);
+            ], null, null, $recipDev['device']->device_uuid);
             $this->fail('Harus gagal karena signature palsu');
         } catch (BchatRoomSessionException $e) {
             $this->assertEquals('SIGNATURE_VERIFICATION_FAILED', $e->getErrorCode());
@@ -1858,7 +1863,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -1875,7 +1880,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         ]);
 
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
 
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev['device']);
         $challenge = $sessionService->publishSessionWelcome($initiator, $session2, [
@@ -1883,7 +1888,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $keyPackage->key_package_hash,
             'group_id_hash'         => hash('sha256', 'group_session_2'),
             'welcome_message'       => base64_encode('welcome_data_2'),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         // Kedaluwarsa-kan challenge
         $challenge->expires_at = now()->subMinutes(10);
@@ -1893,7 +1898,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             $sessionService->processSessionWelcomeAck($recipient, $session2, [
                 'challenge_uuid' => $challenge->challenge_uuid,
                 'signature'      => base64_encode(random_bytes(64)),
-            ]);
+            ], null, null, $recipDev['device']->device_uuid);
             $this->fail('Harus gagal karena challenge kedaluwarsa');
         } catch (BchatRoomSessionException $e) {
             $this->assertEquals('CHALLENGE_EXPIRED', $e->getErrorCode());
@@ -1912,7 +1917,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $recipDev = $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -1929,7 +1934,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         ]);
 
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
 
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev['device']);
         $challenge = $sessionService->publishSessionWelcome($initiator, $session2, [
@@ -1937,7 +1942,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $keyPackage->key_package_hash,
             'group_id_hash'         => hash('sha256', 'group_session_2'),
             'welcome_message'       => base64_encode('welcome_data_2'),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         $canonicalPayload = BchatWelcomeAckVerificationService::buildPayload(
             roomUuid: $room->room_uuid,
@@ -1956,14 +1961,14 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $sessionService->processSessionWelcomeAck($recipient, $session2, [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $validSig,
-        ]);
+        ], null, null, $recipDev['device']->device_uuid);
 
         // Pemrosesan ACK kedua untuk challenge yang sama ditolak (CHALLENGE_ALREADY_CONSUMED atau INVALID_SESSION_STATUS)
         try {
             $sessionService->processSessionWelcomeAck($recipient, $session2, [
                 'challenge_uuid' => $challenge->challenge_uuid,
                 'signature'      => $validSig,
-            ]);
+            ], null, null, $recipDev['device']->device_uuid);
             $this->fail('ACK kedua harus gagal');
         } catch (BchatRoomSessionException $e) {
             $this->assertContains($e->getErrorCode(), ['CHALLENGE_ALREADY_CONSUMED', 'INVALID_SESSION_STATUS', 'SESSION_NOT_PENDING']);
@@ -1980,7 +1985,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -2030,7 +2035,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
     {
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
-        $this->createTestDevice($initiator);
+        $initDev = $this->createTestDevice($initiator);
         $this->createTestDevice($recipient);
         $room = $this->createTestRoomWithMembers($initiator, $recipient);
 
@@ -2124,7 +2129,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $room->save();
 
         // 1. Buat Gen 2 PENDING
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
 
         // Mahasiswa publish welcome
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev['device']);
@@ -2134,7 +2139,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $keyPackage->key_package_hash,
             'group_id_hash'         => hash('sha256', 'group_gen_2'),
             'welcome_message'       => base64_encode($rawWelcome),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         // Dosen cek pending session
         Sanctum::actingAs($recipient);
@@ -2179,7 +2184,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $room->save();
 
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
 
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev['device']);
         $challenge = $sessionService->publishSessionWelcome($initiator, $session2, [
@@ -2187,7 +2192,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $keyPackage->key_package_hash,
             'group_id_hash'         => hash('sha256', 'group_gen_2'),
             'welcome_message'       => base64_encode('welcome_data'),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         // Simulasikan waktu lewat dari expired
         $challenge->expires_at = now()->subMinutes(10);
@@ -2209,7 +2214,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             $sessionService->processSessionWelcomeAck($recipient, $session2, [
                 'challenge_uuid' => $challenge->challenge_uuid,
                 'signature'      => $validSig,
-            ]);
+            ], null, null, $recipDev['device']->device_uuid);
             $this->fail('Harus gagal karena challenge kedaluwarsa');
         } catch (BchatRoomSessionException $e) {
             $this->assertEquals('CHALLENGE_EXPIRED', $e->getErrorCode());
@@ -2247,7 +2252,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $room->save();
 
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
 
         $keyPackage = $this->createTestKeyPackage($recipient, $recipDev['device']);
         $challenge = $sessionService->publishSessionWelcome($initiator, $session2, [
@@ -2255,7 +2260,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $keyPackage->key_package_hash,
             'group_id_hash'         => hash('sha256', 'group_gen_2'),
             'welcome_message'       => base64_encode('welcome_data'),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         $canonicalPayload = BchatWelcomeAckVerificationService::buildPayload(
             roomUuid: $room->room_uuid,
@@ -2273,7 +2278,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $activated = $sessionService->processSessionWelcomeAck($recipient, $session2, [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $validSig,
-        ]);
+        ], null, null, $recipDev['device']->device_uuid);
         $this->assertEquals('ACTIVE', $activated->status);
 
         // Replay ACK kedua harus ditolak
@@ -2281,7 +2286,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             $sessionService->processSessionWelcomeAck($recipient, $session2, [
                 'challenge_uuid' => $challenge->challenge_uuid,
                 'signature'      => $validSig,
-            ]);
+            ], null, null, $recipDev['device']->device_uuid);
             $this->fail('Replay ACK harus ditolak');
         } catch (BchatRoomSessionException $e) {
             $this->assertEquals('INVALID_SESSION_STATUS', $e->getErrorCode());
@@ -2340,7 +2345,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
 
         // 1. Sebelum dosen mengunggah KeyPackage: partner.has_key_package = false, pending_session = null
         Sanctum::actingAs($initiator);
-        $detailBeforeKp = $this->getJson("/api/bchat/rooms/{$room->room_uuid}");
+        $detailBeforeKp = $this->getJson("/api/bchat/rooms/{$room->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $initDev['device']->device_uuid,
+        ]);
         $detailBeforeKp->assertStatus(200)
             ->assertJsonPath('data.status', 'ACTIVE')
             ->assertJsonPath('data.action_hint.action_type', 'NONE')
@@ -2351,7 +2358,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
 
         // 2. Setelah dosen punya KeyPackage belum dikonsumsi: partner.has_key_package = true
         $kp = $this->createTestKeyPackage($recipient, $recipDev['device']);
-        $detailAfterKp = $this->getJson("/api/bchat/rooms/{$room->room_uuid}");
+        $detailAfterKp = $this->getJson("/api/bchat/rooms/{$room->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $initDev['device']->device_uuid,
+        ]);
         $detailAfterKp->assertStatus(200)
             ->assertJsonPath('data.partner.has_key_package', true);
 
@@ -2362,7 +2371,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $session2Uuid = $nextRes->json('data.session_uuid');
 
         // Mahasiswa melihat pending_session: PUBLISH_SESSION_WELCOME
-        $this->getJson("/api/bchat/rooms/{$room->room_uuid}")
+        $this->getJson("/api/bchat/rooms/{$room->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $initDev['device']->device_uuid,
+        ])
             ->assertStatus(200)
             ->assertJsonPath('data.pending_session.session_uuid', $session2Uuid)
             ->assertJsonPath('data.pending_session.has_active_challenge', false)
@@ -2371,7 +2382,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
 
         // Dosen melihat pending_session: AWAIT_PARTNER_SESSION_WELCOME
         Sanctum::actingAs($recipient);
-        $this->getJson("/api/bchat/rooms/{$room->room_uuid}")
+        $this->getJson("/api/bchat/rooms/{$room->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $recipDev['device']->device_uuid,
+        ])
             ->assertStatus(200)
             ->assertJsonPath('data.pending_session.session_uuid', $session2Uuid)
             ->assertJsonPath('data.pending_session.has_active_challenge', false)
@@ -2402,7 +2415,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
             ->assertJsonPath('error_code', 'ACTIVE_WELCOME_OPERATION_EXISTS');
 
         // Mahasiswa melihat pending_session: AWAIT_PARTNER_SESSION_ACK
-        $this->getJson("/api/bchat/rooms/{$room->room_uuid}")
+        $this->getJson("/api/bchat/rooms/{$room->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $initDev['device']->device_uuid,
+        ])
             ->assertStatus(200)
             ->assertJsonPath('data.pending_session.has_active_challenge', true)
             ->assertJsonPath('data.pending_session.action_type', 'AWAIT_PARTNER_SESSION_ACK')
@@ -2410,7 +2425,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
 
         // Dosen melihat pending_session: FETCH_SESSION_CHALLENGE_AND_ACK
         Sanctum::actingAs($recipient);
-        $this->getJson("/api/bchat/rooms/{$room->room_uuid}")
+        $this->getJson("/api/bchat/rooms/{$room->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $recipDev['device']->device_uuid,
+        ])
             ->assertStatus(200)
             ->assertJsonPath('data.pending_session.has_active_challenge', true)
             ->assertJsonPath('data.pending_session.action_required', true)
@@ -2447,7 +2464,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         ]);
 
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
         $kp = $this->createTestKeyPackage($recipient, $recipDev['device']);
         $groupIdHash = hash('sha256', $room->room_uuid);
 
@@ -2456,7 +2473,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $kp->key_package_hash,
             'group_id_hash'         => $groupIdHash,
             'welcome_message'       => base64_encode('welcome_payload_rotate_test'),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         $originalChallengeUuid = $challenge->challenge_uuid;
         $originalNonce = $challenge->challenge_nonce;
@@ -2520,7 +2537,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $this->assertEquals('ACTIVE', $session2->fresh()->status);
 
         // 5. Setelah ACK sukses, pending_session kembali null dan active_session menjadi Gen 2
-        $this->getJson("/api/bchat/rooms/{$room->room_uuid}")
+        $this->getJson("/api/bchat/rooms/{$room->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $recipDev['device']->device_uuid,
+        ])
             ->assertStatus(200)
             ->assertJsonPath('data.pending_session', null)
             ->assertJsonPath('data.active_session.session_uuid', $session2->session_uuid)
@@ -2552,7 +2571,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
 
         // Inisiasi & aktifkan sesi generasi 2
         $sessionService = app(BchatRoomSessionService::class);
-        $session2 = $sessionService->createNextSession($initiator, $room);
+        $session2 = $sessionService->createNextSession($initiator, $room, null, $initDev['device']->device_uuid);
         $kp = $this->createTestKeyPackage($recipient, $recipDev['device']);
         $groupIdHash = hash('sha256', $room->room_uuid);
 
@@ -2561,7 +2580,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
             'key_package_hash'      => $kp->key_package_hash,
             'group_id_hash'         => $groupIdHash,
             'welcome_message'       => base64_encode('welcome_gen2_two_way'),
-        ]);
+        ], $initDev['device']->device_uuid);
 
         $canonicalPayload = BchatWelcomeAckVerificationService::buildPayload(
             roomUuid: $room->room_uuid,
@@ -2577,7 +2596,7 @@ class BchatSessionGenerationFeatureTest extends TestCase
         $sessionService->processSessionWelcomeAck($recipient, $session2, [
             'challenge_uuid' => $challenge->challenge_uuid,
             'signature'      => $validSig,
-        ]);
+        ], null, null, $recipDev['device']->device_uuid);
 
         // Mahasiswa mengirim pesan pertama pada sesi baru (Seq #1)
         Sanctum::actingAs($initiator);
@@ -2650,7 +2669,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
                 ->assertStatus(200);
         }
         for ($i = 0; $i < 5; $i++) {
-            $this->getJson("/api/bchat/rooms/{$room->room_uuid}")
+            $this->getJson("/api/bchat/rooms/{$room->room_uuid}", [
+                'X-Bchat-Device-Uuid' => $initDev['device']->device_uuid,
+            ])
                 ->assertStatus(200);
         }
 
@@ -2685,7 +2706,9 @@ class BchatSessionGenerationFeatureTest extends TestCase
                 ->assertStatus(200);
         }
         for ($i = 0; $i < 5; $i++) {
-            $this->getJson("/api/bchat/rooms/{$room->room_uuid}")
+            $this->getJson("/api/bchat/rooms/{$room->room_uuid}", [
+                'X-Bchat-Device-Uuid' => $recipDev['device']->device_uuid,
+            ])
                 ->assertStatus(200);
         }
 

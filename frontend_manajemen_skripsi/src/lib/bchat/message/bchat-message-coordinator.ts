@@ -14,7 +14,7 @@
  * - Monotonic Sequence & Idempotence: Pengiriman ulang ciphertext yang sama dengan message_uuid yang sama menghasilkan 200 OK idempoten.
  * - Integrity Check: Payload hash SHA-256 64-karakter hex dihitung atas raw binary ciphertext dan divalidasi ketat pada backend dan frontend.
  * - Zero Leakage: Plaintext, secret tree, private keys, dan KEK TIDAK PERNAH keluar dari Worker atau terekspos ke log/backend.
- * - Inbound Decryption: Hanya pesan dari peer yang diproses via DECRYPT_MESSAGE. Pesan diri sendiri (self-sent) tidak memajukan inbound ratchet.
+ * - Inbound Decryption: Pesan perangkat sendiri (local-origin) membaca cache terenkripsi lokal, sedangkan pesan perangkat lain akun yang sama dan pesan peer divalidasi integritasnya lalu diproses via DECRYPT_MESSAGE.
  */
 
 import {
@@ -264,7 +264,8 @@ export function isHistoryTombstonePlaintext(plaintext: string | null | undefined
     trimmed.startsWith('[Dekripsi Gagal') ||
     trimmed.startsWith('[Integritas Gagal') ||
     trimmed.startsWith('[Format Corrupt') ||
-    trimmed.startsWith('[Gagal Memproses Pesan')
+    trimmed.startsWith('[Gagal Memproses Pesan') ||
+    trimmed.startsWith('(Pesan terkirim')
   );
 }
 
@@ -588,14 +589,15 @@ export function classifyInboundError(
 async function fetchWithTransientRetry(
   roomUuid: string,
   query: BchatFetchMessagesQuery,
-  maxAttempts = 3
+  maxAttempts = 3,
+  deviceUuid?: string
 ) {
   let attempt = 0;
   let lastError: unknown;
   while (attempt < maxAttempts) {
     attempt++;
     try {
-      return await fetchMessages(roomUuid, query);
+      return await fetchMessages(roomUuid, query, deviceUuid);
     } catch (err: any) {
       lastError = err;
       if (attempt < maxAttempts) {
@@ -747,7 +749,7 @@ export async function sendApplicationMessageFlow(
 
   // 4. Kirim ciphertext ke Backend REST API
   try {
-    const res = await sendMessage(roomUuid, sendPayload);
+    const res = await sendMessage(roomUuid, sendPayload, deviceUuid);
 
     // 5. Berhasil: Tandai outbox message lokal sebagai 'acked'
     try {
@@ -839,14 +841,177 @@ export async function sendApplicationMessageFlow(
 // WORKFLOW 2: INBOUND APPLICATION MESSAGE PROCESSING & RECONCILIATION
 // -----------------------------------------------------------------------------
 
+type FailureTombstoneMarker =
+  | '[Format Corrupt]'
+  | '[Integritas Gagal]'
+  | '[Dekripsi Gagal]'
+  | '[Gagal Memproses Pesan]';
+
+/**
+ * Mencatat tombstone kegagalan pemrosesan permanen ke riwayat lokal terenkripsi tanpa memajukan kursor.
+ */
+async function persistInboundFailureTombstone(params: {
+  deviceUuid: string;
+  roomUuid: string;
+  item: BchatMessageData;
+  isSelf: boolean;
+  marker: FailureTombstoneMarker;
+}): Promise<void> {
+  const { deviceUuid, roomUuid, item, isSelf, marker } = params;
+  try {
+    await saveEncryptedHistoryItem({
+      deviceUuid,
+      roomUuid,
+      sequenceNumber: item.server_sequence,
+      messageUuid: item.message_uuid,
+      senderUserId: item.sender_id,
+      isSelf,
+      plaintext: marker,
+      contentType: item.content_type,
+      clientSentAt: item.client_sent_at,
+      createdAt: item.created_at || item.client_sent_at,
+    });
+  } catch {
+    // Non-fatal: kegagalan sekunder penyimpanan tombstone tidak membatalkan respons fail-closed
+  }
+}
+
+function buildInboundFailureResult(params: {
+  item: BchatMessageData;
+  isSelf: boolean;
+  errorCategory: BchatInboundErrorCategory;
+  requiresRecovery: boolean;
+  error: string;
+  plaintext: FailureTombstoneMarker;
+}): ProcessInboundMessageResult {
+  const { item, isSelf, errorCategory, requiresRecovery, error, plaintext } = params;
+  return {
+    success: false,
+    errorCategory,
+    requiresRecovery,
+    error,
+    decryptedItem: {
+      server_sequence: item.server_sequence,
+      message_uuid: item.message_uuid,
+      sender_id: item.sender_id,
+      epoch: item.epoch,
+      generation: item.generation,
+      content_type: item.content_type,
+      is_self: isSelf,
+      plaintext,
+      client_sent_at: item.client_sent_at,
+      created_at: item.created_at,
+      error,
+    },
+  };
+}
+
+/**
+ * Memvalidasi keberadaan ciphertext Base64 dan integritas SHA-256 (64-hex wajib ada) sebelum pemanggilan Worker.
+ */
+async function validateInboundCiphertextIntegrity(params: {
+  item: BchatMessageData;
+  deviceUuid: string;
+  roomUuid: string;
+  isSelf: boolean;
+}): Promise<ProcessInboundMessageResult | null> {
+  const { item, deviceUuid, roomUuid, isSelf } = params;
+  const seq = item.server_sequence;
+
+  if (!item.ciphertext_payload || typeof item.ciphertext_payload !== 'string') {
+    const errorMsg = `Payload ciphertext kosong pada sequence ${seq}.`;
+    await persistInboundFailureTombstone({
+      deviceUuid,
+      roomUuid,
+      item,
+      isSelf,
+      marker: '[Format Corrupt]',
+    });
+    return buildInboundFailureResult({
+      item,
+      isSelf,
+      errorCategory: 'PAYLOAD_INTEGRITY_ERROR',
+      requiresRecovery: true,
+      error: errorMsg,
+      plaintext: '[Format Corrupt]',
+    });
+  }
+
+  let rawBytes: Uint8Array;
+  try {
+    rawBytes = base64ToBytes(item.ciphertext_payload);
+  } catch (b64Err: any) {
+    const errorMsg = `Format Base64 ciphertext corrupt pada sequence ${seq}: ${b64Err?.message || 'Invalid base64'}`;
+    await persistInboundFailureTombstone({
+      deviceUuid,
+      roomUuid,
+      item,
+      isSelf,
+      marker: '[Format Corrupt]',
+    });
+    return buildInboundFailureResult({
+      item,
+      isSelf,
+      errorCategory: 'PAYLOAD_INTEGRITY_ERROR',
+      requiresRecovery: true,
+      error: errorMsg,
+      plaintext: '[Format Corrupt]',
+    });
+  }
+
+  const expectedHash =
+    typeof item.payload_hash_sha256 === 'string'
+      ? item.payload_hash_sha256.trim().toLowerCase()
+      : '';
+  if (!/^[0-9a-f]{64}$/.test(expectedHash)) {
+    const errorMsg = `Payload hash SHA-256 wajib tersedia dan berupa 64 karakter hex pada sequence ${seq}.`;
+    await persistInboundFailureTombstone({
+      deviceUuid,
+      roomUuid,
+      item,
+      isSelf,
+      marker: '[Integritas Gagal]',
+    });
+    return buildInboundFailureResult({
+      item,
+      isSelf,
+      errorCategory: 'PAYLOAD_INTEGRITY_ERROR',
+      requiresRecovery: true,
+      error: errorMsg,
+      plaintext: '[Integritas Gagal]',
+    });
+  }
+
+  const computedHash = await computePayloadSha256(rawBytes);
+  if (computedHash.toLowerCase() !== expectedHash) {
+    const errorMsg = `Integritas SHA-256 gagal pada sequence ${seq}! Hash tersimpan: ${item.payload_hash_sha256}, hash dihitung: ${computedHash}`;
+    await persistInboundFailureTombstone({
+      deviceUuid,
+      roomUuid,
+      item,
+      isSelf,
+      marker: '[Integritas Gagal]',
+    });
+    return buildInboundFailureResult({
+      item,
+      isSelf,
+      errorCategory: 'PAYLOAD_INTEGRITY_ERROR',
+      requiresRecovery: true,
+      error: errorMsg,
+      plaintext: '[Integritas Gagal]',
+    });
+  }
+
+  return null;
+}
+
 /**
  * Memproses satu item pesan inbound secara aman dan terisolasi:
- * 1. Self-sent message: lewati Worker DECRYPT_MESSAGE, perbarui kursor monotonik secara atomik di IDB.
- * 2. Peer message:
- *    a. Validasi Base64 dan integritas SHA-256 payload ciphertext.
+ * 1. Pesan lokal milik perangkat sendiri (sudah ada di encrypted_history non-tombstone): baca cache, lewati DECRYPT_MESSAGE.
+ * 2. Pesan perangkat lain akun yang sama (multi-device `isSelf`) dan pesan peer:
+ *    a. Validasi Base64 dan keberadaan + kecocokan hash SHA-256 payload ciphertext sebelum Worker.
  *    b. Kirim RPC DECRYPT_MESSAGE ke MLS Worker (Inbound Persist-Before-Adopt).
- *    c. Worker menyimpan candidate GroupState + last_processed_sequence secara atomik sebelum mengadopsi state.
- * 3. Error Isolation: Kegagalan dekripsi atau integritas ditangkap, diisolasi, dan TIDAK memajukan kursor sequence.
+ *    c. Klasifikasi error dengan `classifyInboundError`: error transien di-retry tanpa tombstone, kegagalan permanen dicatat tombstone tanpa memajukan kursor.
  */
 export async function processInboundMessageItem(
   params: ProcessInboundMessageParams
@@ -863,7 +1028,19 @@ export async function processInboundMessageItem(
   const seq = item.server_sequence;
   const isSelf = item.sender_id === currentUserId;
 
-  if (isSelf) {
+  // 1. Jika pesan berasal dari perangkat lokal ini sendiri (plaintext valid tersimpan di cache IDB),
+  //    gunakan cache lokal tanpa memanggil Worker DECRYPT_MESSAGE.
+  let cachedLocalPlaintext: string | null = null;
+  try {
+    const existing = await getEncryptedHistoryItem(deviceUuid, roomUuid, seq);
+    if (existing && existing.plaintext && !isHistoryTombstonePlaintext(existing.plaintext)) {
+      cachedLocalPlaintext = existing.plaintext;
+    }
+  } catch {
+    // Non-fatal: lanjutkan ke validasi integritas & Worker DECRYPT_MESSAGE jika baca cache gagal
+  }
+
+  if (isSelf && cachedLocalPlaintext) {
     if (allowCursorAdvance) {
       try {
         await updateGroupStateCursor({
@@ -876,130 +1053,12 @@ export async function processInboundMessageItem(
           },
         });
       } catch {
-        // Non-fatal: State outbox acked diabaikan jika worker sibuk, karena backend sudah persisten
+        // Non-fatal: kegagalan sinkronisasi kursor sekunder diabaikan karena outbox sudah acked
       }
     }
-
-    // Periksa apakah pesan ini sudah tersimpan di riwayat lokal kita dengan plaintext aslinya
-    let selfPlaintext = '(Pesan terkirim dari sesi Anda)';
-    try {
-      const existing = await getEncryptedHistoryItem(deviceUuid, roomUuid, seq);
-      if (existing && existing.plaintext && !existing.plaintext.startsWith('(Pesan terkirim')) {
-        selfPlaintext = existing.plaintext;
-      }
-    } catch {
-      // fallback
-    }
-
-    if (selfPlaintext === '(Pesan terkirim dari sesi Anda)' && item.ciphertext_payload) {
-      // Multi-device: jika pesan dikirim oleh perangkat lain dari akun yang sama,
-      // lakukan dekripsi ciphertext MLS via Worker RPC DECRYPT_MESSAGE
-      if (workerRpc) {
-        try {
-          const decResult = await workerRpc.sendRequest<any, DecryptMessageResult>(
-            'DECRYPT_MESSAGE',
-            {
-              ciphertextWireBase64: item.ciphertext_payload,
-              deviceUuid,
-              roomUuid,
-              fencing,
-              serverSequence: allowCursorAdvance ? seq : undefined,
-            }
-          );
-          if (
-            decResult &&
-            typeof decResult.plaintext === 'string' &&
-            decResult.plaintext.trim() !== ''
-          ) {
-            selfPlaintext = decResult.plaintext;
-          }
-        } catch (_decErr) {
-          // Fallback aman: jika pesan berasal dari epoch lampau sebelum perangkat ini bergabung
-          // (RFC 9420 Forward Secrecy), pertahankan placeholder pesan terkirim sesi Anda
-        }
-      }
-
-      if (selfPlaintext === '(Pesan terkirim dari sesi Anda)') {
-        try {
-          const decoded = new TextDecoder().decode(base64ToBytes(item.ciphertext_payload));
-          if (decoded.startsWith('{') && decoded.includes('"text":')) {
-            const parsed = JSON.parse(decoded);
-            if (parsed && typeof parsed.text === 'string') {
-              selfPlaintext = parsed.text;
-            }
-          }
-        } catch {
-          // safe ignore
-        }
-      }
-    }
-
-    // Persistensikan ke riwayat lokal terenkripsi
-    try {
-      await saveEncryptedHistoryItem({
-        deviceUuid,
-        roomUuid,
-        sequenceNumber: seq,
-        messageUuid: item.message_uuid,
-        senderUserId: item.sender_id,
-        isSelf: true,
-        plaintext: selfPlaintext,
-        contentType: item.content_type,
-        clientSentAt: item.client_sent_at,
-        createdAt: item.created_at || item.client_sent_at,
-      });
-    } catch {
-      // safe ignore
-    }
-
-    const decryptedItem: DecryptedMessageItem = {
-      server_sequence: seq,
-      message_uuid: item.message_uuid,
-      sender_id: item.sender_id,
-      epoch: item.epoch,
-      generation: item.generation,
-      content_type: item.content_type,
-      is_self: true,
-      plaintext: selfPlaintext,
-      client_sent_at: item.client_sent_at,
-      created_at: item.created_at,
-    };
 
     return {
       success: true,
-      decryptedItem,
-      advancedSequence: seq,
-    };
-  }
-
-  // Peer message: Validasi Base64 & integritas SHA-256
-  let rawBytes: Uint8Array;
-  try {
-    rawBytes = base64ToBytes(item.ciphertext_payload);
-  } catch (b64Err: any) {
-    const errorMsg = `Format Base64 ciphertext corrupt pada sequence ${seq}: ${b64Err?.message || 'Invalid base64'}`;
-    // Catat tombstone ke encrypted history lokal secara aman demi jejak riwayat lokal tanpa memajukan kursor
-    try {
-      await saveEncryptedHistoryItem({
-        deviceUuid,
-        roomUuid,
-        sequenceNumber: seq,
-        messageUuid: item.message_uuid,
-        senderUserId: item.sender_id,
-        isSelf: false,
-        plaintext: '[Format Corrupt]',
-        contentType: item.content_type,
-        clientSentAt: item.client_sent_at,
-        createdAt: item.created_at,
-      });
-    } catch {
-      // safe ignore secondary IDB error
-    }
-    return {
-      success: false,
-      errorCategory: 'PAYLOAD_INTEGRITY_ERROR',
-      requiresRecovery: true,
-      error: errorMsg,
       decryptedItem: {
         server_sequence: seq,
         message_uuid: item.message_uuid,
@@ -1007,105 +1066,62 @@ export async function processInboundMessageItem(
         epoch: item.epoch,
         generation: item.generation,
         content_type: item.content_type,
-        is_self: false,
-        plaintext: '[Format Corrupt]',
+        is_self: true,
+        plaintext: cachedLocalPlaintext,
         client_sent_at: item.client_sent_at,
         created_at: item.created_at,
-        error: errorMsg,
       },
+      advancedSequence: allowCursorAdvance ? seq : undefined,
     };
   }
 
-  const computedHash = await computePayloadSha256(rawBytes);
-  if (computedHash.toLowerCase() !== item.payload_hash_sha256.toLowerCase()) {
-    const errorMsg = `Integritas SHA-256 gagal pada sequence ${seq}! Hash tersimpan: ${item.payload_hash_sha256}, hash dihitung: ${computedHash}`;
-    // Catat tombstone record ke encrypted history lokal secara aman
-    try {
-      await saveEncryptedHistoryItem({
-        deviceUuid,
-        roomUuid,
-        sequenceNumber: seq,
-        messageUuid: item.message_uuid,
-        senderUserId: item.sender_id,
-        isSelf: false,
-        plaintext: '[Integritas Gagal]',
-        contentType: item.content_type,
-        clientSentAt: item.client_sent_at,
-        createdAt: item.created_at,
-      });
-    } catch {
-      // safe ignore secondary IDB error
-    }
-    return {
-      success: false,
-      errorCategory: 'PAYLOAD_INTEGRITY_ERROR',
-      requiresRecovery: true,
-      error: errorMsg,
-      decryptedItem: {
-        server_sequence: seq,
-        message_uuid: item.message_uuid,
-        sender_id: item.sender_id,
-        epoch: item.epoch,
-        generation: item.generation,
-        content_type: item.content_type,
-        is_self: false,
-        plaintext: '[Integritas Gagal]',
-        client_sent_at: item.client_sent_at,
-        created_at: item.created_at,
-        error: errorMsg,
-      },
-    };
+  // 2. Validasi Base64 & integritas SHA-256 sebelum memanggil Worker (berlaku seragam untuk peer & multi-device isSelf)
+  const integrityFailure = await validateInboundCiphertextIntegrity({
+    item,
+    deviceUuid,
+    roomUuid,
+    isSelf,
+  });
+  if (integrityFailure) {
+    return integrityFailure;
   }
 
-  // Cek apakah pesan peer ini sudah pernah didekripsi SECARA VALID dan tersimpan di riwayat lokal terenkripsi.
-  // Tombstone kegagalan ([Dekripsi Gagal], [Integritas Gagal], [Format Corrupt]) TIDAK BOLEH dianggap sukses
-  // dan tidak boleh memajukan cursor kontigu.
-  try {
-    const existingHistory = await getEncryptedHistoryItem(deviceUuid, roomUuid, seq);
-    if (
-      existingHistory &&
-      existingHistory.plaintext &&
-      !isHistoryTombstonePlaintext(existingHistory.plaintext)
-    ) {
-      if (allowCursorAdvance) {
-        try {
-          await updateGroupStateCursor({
-            deviceUuid,
-            roomUuid,
-            sequence: seq,
-            fencing: {
-              ownerToken: fencing.ownerToken,
-              generation: fencing.generation,
-            },
-          });
-        } catch {
-          // non-fatal
-        }
+  // 3. Untuk pesan peer yang sudah pernah didekripsi sah secara lokal, gunakan hasil cache tanpa dekripsi ulang
+  if (!isSelf && cachedLocalPlaintext) {
+    if (allowCursorAdvance) {
+      try {
+        await updateGroupStateCursor({
+          deviceUuid,
+          roomUuid,
+          sequence: seq,
+          fencing: {
+            ownerToken: fencing.ownerToken,
+            generation: fencing.generation,
+          },
+        });
+      } catch {
+        // Non-fatal
       }
-      return {
-        success: true,
-        decryptedItem: {
-          server_sequence: seq,
-          message_uuid: item.message_uuid,
-          sender_id: item.sender_id,
-          epoch: item.epoch,
-          generation: item.generation,
-          content_type: item.content_type,
-          is_self: false,
-          plaintext: existingHistory.plaintext,
-          client_sent_at: item.client_sent_at,
-          created_at: item.created_at,
-        },
-        advancedSequence: allowCursorAdvance ? seq : undefined,
-      };
     }
-  } catch {
-    // Non-fatal: lanjutkan ke Worker DECRYPT_MESSAGE jika query history lokal gagal
+    return {
+      success: true,
+      decryptedItem: {
+        server_sequence: seq,
+        message_uuid: item.message_uuid,
+        sender_id: item.sender_id,
+        epoch: item.epoch,
+        generation: item.generation,
+        content_type: item.content_type,
+        is_self: false,
+        plaintext: cachedLocalPlaintext,
+        client_sent_at: item.client_sent_at,
+        created_at: item.created_at,
+      },
+      advancedSequence: allowCursorAdvance ? seq : undefined,
+    };
   }
 
-  // Panggil Worker MLS DECRYPT_MESSAGE
-  // Jika allowCursorAdvance=false (sedang ada sequence gap di belakangnya), jangan kirim serverSequence
-  // agar Worker tetap mem-persist GroupState ratchet MLS secara atomik TANPA memajukan last_processed_sequence melewati gap.
+  // 4. Dekripsi melalui MLS Worker (berlaku untuk pesan peer maupun pesan multi-device dari akun sendiri)
   try {
     if (!workerRpc) {
       throw new Error('Worker MLS tidak tersedia atau perangkat berada dalam mode Read-Only History.');
@@ -1122,7 +1138,13 @@ export async function processInboundMessageItem(
       }
     );
 
-    // Persistensikan pesan peer terdekripsi ke riwayat lokal terenkripsi (AES-256-GCM via KEK)
+    if (!decResult || typeof decResult.plaintext !== 'string' || decResult.plaintext.trim() === '') {
+      throw new Error(
+        `[ValidationError] Dekripsi MLS gagal: Worker tidak mengembalikan plaintext yang sah pada sequence ${seq}.`
+      );
+    }
+
+    // Persistensikan pesan terdekripsi ke riwayat lokal terenkripsi (AES-256-GCM via KEK)
     try {
       await saveEncryptedHistoryItem({
         deviceUuid,
@@ -1130,64 +1152,18 @@ export async function processInboundMessageItem(
         sequenceNumber: seq,
         messageUuid: item.message_uuid,
         senderUserId: item.sender_id,
-        isSelf: false,
+        isSelf,
         plaintext: decResult.plaintext,
         contentType: item.content_type,
         clientSentAt: item.client_sent_at,
-        createdAt: item.created_at,
+        createdAt: item.created_at || item.client_sent_at,
       });
     } catch {
       // Non-fatal jika penyimpanan riwayat lokal mengalami kendala sekunder
     }
 
-    const decryptedItem: DecryptedMessageItem = {
-      server_sequence: seq,
-      message_uuid: item.message_uuid,
-      sender_id: item.sender_id,
-      epoch: item.epoch,
-      generation: item.generation,
-      content_type: item.content_type,
-      is_self: false,
-      plaintext: decResult.plaintext,
-      client_sent_at: item.client_sent_at,
-      created_at: item.created_at,
-    };
-
     return {
       success: true,
-      decryptedItem,
-      advancedSequence: seq,
-    };
-  } catch (decErr: any) {
-    const errorMsg = decErr?.message || 'Dekripsi MLS gagal';
-    const category = classifyInboundError(decErr, { source: 'DECRYPT_MESSAGE' });
-    const isCryptoFatal = category === 'MLS_CRYPTO_ERROR';
-
-    // Catat kegagalan ke riwayat lokal jika bukan transient error
-    if (category !== 'TRANSIENT_ERROR') {
-      try {
-        await saveEncryptedHistoryItem({
-          deviceUuid,
-          roomUuid,
-          sequenceNumber: seq,
-          messageUuid: item.message_uuid,
-          senderUserId: item.sender_id,
-          isSelf: false,
-          plaintext: '[Dekripsi Gagal]',
-          contentType: item.content_type,
-          clientSentAt: item.client_sent_at,
-          createdAt: item.created_at,
-        });
-      } catch {
-        // safe ignore secondary IDB error
-      }
-    }
-
-    return {
-      success: false,
-      errorCategory: category,
-      requiresRecovery: isCryptoFatal,
-      error: errorMsg,
       decryptedItem: {
         server_sequence: seq,
         message_uuid: item.message_uuid,
@@ -1195,13 +1171,38 @@ export async function processInboundMessageItem(
         epoch: item.epoch,
         generation: item.generation,
         content_type: item.content_type,
-        is_self: false,
-        plaintext: '[Dekripsi Gagal]',
+        is_self: isSelf,
+        plaintext: decResult.plaintext,
         client_sent_at: item.client_sent_at,
         created_at: item.created_at,
-        error: errorMsg,
       },
+      advancedSequence: allowCursorAdvance ? seq : undefined,
     };
+  } catch (decErr: any) {
+    const rawMsg = decErr?.message || 'Dekripsi MLS gagal';
+    const errorMsg = isSelf ? `Dekripsi pesan multi-device #${seq} gagal: ${rawMsg}` : rawMsg;
+    const category = classifyInboundError(decErr, { source: 'DECRYPT_MESSAGE' });
+    const isCryptoFatal = category === 'MLS_CRYPTO_ERROR';
+
+    // Hanya catat tombstone bila kegagalan bersifat permanen (BUKAN error transien yang bisa di-retry)
+    if (category !== 'TRANSIENT_ERROR') {
+      await persistInboundFailureTombstone({
+        deviceUuid,
+        roomUuid,
+        item,
+        isSelf,
+        marker: category === 'PAYLOAD_INTEGRITY_ERROR' ? '[Format Corrupt]' : '[Dekripsi Gagal]',
+      });
+    }
+
+    return buildInboundFailureResult({
+      item,
+      isSelf,
+      errorCategory: category,
+      requiresRecovery: isCryptoFatal,
+      error: errorMsg,
+      plaintext: category === 'PAYLOAD_INTEGRITY_ERROR' ? '[Format Corrupt]' : '[Dekripsi Gagal]',
+    });
   }
 }
 
@@ -1213,6 +1214,7 @@ export async function processInboundMessageItemWithRetry(
   params: ProcessInboundMessageParams,
   maxRetries = 3
 ): Promise<ProcessInboundMessageResult> {
+  const isSelf = params.item.sender_id === params.currentUserId;
   let attempt = 0;
   while (attempt < maxRetries) {
     attempt++;
@@ -1237,13 +1239,7 @@ export async function processInboundMessageItemWithRetry(
           params.roomUuid,
           params.item.server_sequence
         );
-        if (
-          existing &&
-          existing.plaintext &&
-          !existing.plaintext.startsWith('[Dekripsi Gagal') &&
-          !existing.plaintext.startsWith('[Integritas Gagal') &&
-          !existing.plaintext.startsWith('[Format Corrupt')
-        ) {
+        if (existing && existing.plaintext && !isHistoryTombstonePlaintext(existing.plaintext)) {
           return {
             success: true,
             decryptedItem: {
@@ -1253,12 +1249,12 @@ export async function processInboundMessageItemWithRetry(
               epoch: params.item.epoch,
               generation: params.item.generation,
               content_type: params.item.content_type,
-              is_self: false,
+              is_self: isSelf,
               plaintext: existing.plaintext,
               client_sent_at: params.item.client_sent_at,
               created_at: params.item.created_at,
             },
-            advancedSequence: params.item.server_sequence,
+            advancedSequence: params.allowCursorAdvance === false ? undefined : params.item.server_sequence,
           };
         }
       } catch {
@@ -1279,24 +1275,14 @@ export async function processInboundMessageItemWithRetry(
     }
   }
 
-  return {
-    success: false,
+  return buildInboundFailureResult({
+    item: params.item,
+    isSelf,
     errorCategory: 'TRANSIENT_ERROR',
+    requiresRecovery: false,
     error: `Kegagalan transien persisten setelah ${maxRetries} kali percobaan.`,
-    decryptedItem: {
-      server_sequence: params.item.server_sequence,
-      message_uuid: params.item.message_uuid,
-      sender_id: params.item.sender_id,
-      epoch: params.item.epoch,
-      generation: params.item.generation,
-      content_type: params.item.content_type,
-      is_self: false,
-      plaintext: '[Gagal Memproses Pesan]',
-      client_sent_at: params.item.client_sent_at,
-      created_at: params.item.created_at,
-      error: `Kegagalan transien persisten setelah ${maxRetries} kali percobaan.`,
-    },
-  };
+    plaintext: '[Gagal Memproses Pesan]',
+  });
 }
 
 /**
@@ -1405,7 +1391,7 @@ export async function reconcileInboundMessages(
 
     let fetchRes;
     try {
-      fetchRes = await fetchWithTransientRetry(roomUuid, query, 3);
+      fetchRes = await fetchWithTransientRetry(roomUuid, query, 3, deviceUuid);
     } catch (fetchErr: any) {
       const unresolvedList = Array.from(unresolvedMap.values()).sort(
         (a, b) => a.server_sequence - b.server_sequence

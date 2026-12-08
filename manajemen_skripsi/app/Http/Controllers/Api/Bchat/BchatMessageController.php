@@ -5,10 +5,10 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Api\Bchat;
 
 use App\Exceptions\BchatMessageException;
+use App\Http\Controllers\Api\Bchat\Concerns\ResolvesBchatCallingDevice;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Bchat\BchatSendMessageRequest;
 use App\Http\Resources\Bchat\BchatMessageResource;
-use App\Models\BchatUserDevice;
 use App\Services\BchatMessageService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -23,6 +23,7 @@ use Throwable;
  */
 class BchatMessageController extends Controller
 {
+    use ResolvesBchatCallingDevice;
     public function __construct(
         protected readonly BchatMessageService $messageService
     ) {
@@ -138,66 +139,14 @@ class BchatMessageController extends Controller
     }
 
     /**
-     * Memvalidasi bahwa pengguna memiliki perangkat aktif dan tepercaya,
-     * serta perangkat pemanggil tidak berstatus REVOKED atau UNTRUSTED.
+     * Memvalidasi bahwa perangkat pemanggil teridentifikasi via X-Bchat-Device-Uuid,
+     * berstatus ACTIVE, dan terverifikasi is_trusted = true (fail-closed).
      */
     protected function validateActiveDevice(Request $request, $user): ?JsonResponse
     {
-        $requestDeviceUuid = $request->header('X-Bchat-Device-Uuid');
-        if ($requestDeviceUuid !== null && trim($requestDeviceUuid) !== '') {
-            $cleanUuid = strtolower(trim($requestDeviceUuid));
-            $device = BchatUserDevice::where('user_id', $user->id)
-                ->where('device_uuid', $cleanUuid)
-                ->first();
+        $deviceOrError = $this->resolveCallingDeviceOrResponse($request, $user, 'Operasi pesan ditolak.');
 
-            if (!$device || $device->status !== 'ACTIVE') {
-                return response()->json([
-                    'status'     => 'error',
-                    'message'    => 'Perangkat klien tidak valid atau telah dicabut (REVOKED). Operasi pesan ditolak.',
-                    'error_code' => 'DEVICE_NOT_ACTIVE',
-                ], 403);
-            }
-
-            if (!$device->is_trusted) {
-                return response()->json([
-                    'status'     => 'error',
-                    'message'    => 'Perangkat belum berstatus tepercaya. Lakukan pairing terlebih dahulu.',
-                    'error_code' => 'DEVICE_NOT_TRUSTED',
-                ], 403);
-            }
-
-            return null;
-        }
-
-        // Jika tidak ada header spesifik namun pengguna memiliki riwayat perangkat terdaftar
-        if (BchatUserDevice::where('user_id', $user->id)->exists()) {
-            $hasActive = BchatUserDevice::where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->exists();
-
-            if (!$hasActive) {
-                return response()->json([
-                    'status'     => 'error',
-                    'message'    => 'Pengguna tidak memiliki perangkat berstatus aktif. Operasi pesan ditolak.',
-                    'error_code' => 'DEVICE_NOT_ACTIVE',
-                ], 403);
-            }
-
-            $hasTrusted = BchatUserDevice::where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->where('is_trusted', true)
-                ->exists();
-
-            if (!$hasTrusted) {
-                return response()->json([
-                    'status'     => 'error',
-                    'message'    => 'Pengguna tidak memiliki perangkat tepercaya yang aktif. Lakukan pairing terlebih dahulu.',
-                    'error_code' => 'DEVICE_NOT_TRUSTED',
-                ], 403);
-            }
-        }
-
-        return null;
+        return $deviceOrError instanceof JsonResponse ? $deviceOrError : null;
     }
 }
 

@@ -295,6 +295,8 @@ class BchatCommitRelayFeatureTest extends TestCase
             'ciphertext_payload'  => base64_encode($dummyPayload),
             'payload_hash_sha256' => hash('sha256', $dummyPayload),
             'client_sent_at'      => now()->toIso8601String(),
+        ], [
+            'X-Bchat-Device-Uuid' => $ctx['devMhs']['device']->device_uuid,
         ]);
         $msgRes->assertStatus(409);
         $msgRes->assertJson(['error_code' => 'ROOM_TRANSITIONING_EPOCH']);
@@ -441,6 +443,8 @@ class BchatCommitRelayFeatureTest extends TestCase
             'ciphertext_payload'  => base64_encode($edgePayload),
             'payload_hash_sha256' => hash('sha256', $edgePayload),
             'client_sent_at'      => now()->toIso8601String(),
+        ], [
+            'X-Bchat-Device-Uuid' => $ctx['devEdge']['device']->device_uuid,
         ]);
         $msgResEdge->assertStatus(201);
         $this->assertDatabaseHas('bchat_messages', [
@@ -463,6 +467,8 @@ class BchatCommitRelayFeatureTest extends TestCase
             'ciphertext_payload'  => base64_encode($mhsPayload),
             'payload_hash_sha256' => hash('sha256', $mhsPayload),
             'client_sent_at'      => now()->toIso8601String(),
+        ], [
+            'X-Bchat-Device-Uuid' => $ctx['devMhs']['device']->device_uuid,
         ]);
         $msgResMhs->assertStatus(201);
         $this->assertDatabaseHas('bchat_messages', [
@@ -483,6 +489,8 @@ class BchatCommitRelayFeatureTest extends TestCase
             'ciphertext_payload'  => base64_encode($oldEpochPayload),
             'payload_hash_sha256' => hash('sha256', $oldEpochPayload),
             'client_sent_at'      => now()->toIso8601String(),
+        ], [
+            'X-Bchat-Device-Uuid' => $ctx['devMhs']['device']->device_uuid,
         ]);
         $msgResOld->assertStatus(422);
         $msgResOld->assertJson(['error_code' => 'EPOCH_MISMATCH']);
@@ -538,6 +546,8 @@ class BchatCommitRelayFeatureTest extends TestCase
             'ciphertext_payload'  => base64_encode($dummyPayload),
             'payload_hash_sha256' => hash('sha256', $dummyPayload),
             'client_sent_at'      => now()->toIso8601String(),
+        ], [
+            'X-Bchat-Device-Uuid' => $ctx['devMhs']['device']->device_uuid,
         ]);
         $msgRes->assertStatus(409);
         $msgRes->assertJson(['error_code' => 'ROOM_TRANSITIONING_EPOCH']);
@@ -629,7 +639,9 @@ class BchatCommitRelayFeatureTest extends TestCase
         ]);
 
         // Simulasi Reload Browser: Fetch ulang room info & commit history
-        $roomInfo = $this->getJson("/api/bchat/rooms/{$ctx['room']->room_uuid}");
+        $roomInfo = $this->getJson("/api/bchat/rooms/{$ctx['room']->room_uuid}", [
+            'X-Bchat-Device-Uuid' => $ctx['devEdge']['device']->device_uuid,
+        ]);
         $roomInfo->assertStatus(200);
         $this->assertEquals(2, $roomInfo->json('data.current_epoch'));
 
@@ -770,10 +782,14 @@ class BchatCommitRelayFeatureTest extends TestCase
             'ciphertext_payload'  => base64_encode($newPayload),
             'payload_hash_sha256' => hash('sha256', $newPayload),
             'client_sent_at'      => now()->toIso8601String(),
+        ], [
+            'X-Bchat-Device-Uuid' => $ctx['devEdge']['device']->device_uuid,
         ]);
 
         // Verifikasi endpoint riwayat pesan mengembalikan seluruh pesan (3 pesan Epoch 1 + 1 pesan Epoch 2)
-        $messagesRes = $this->getJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/messages");
+        $messagesRes = $this->getJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/messages", [
+            'X-Bchat-Device-Uuid' => $ctx['devEdge']['device']->device_uuid,
+        ]);
         $messagesRes->assertStatus(200);
         $retrieved = $messagesRes->json('data');
         $this->assertCount(4, $retrieved);
@@ -932,5 +948,523 @@ class BchatCommitRelayFeatureTest extends TestCase
             'success'    => false,
             'error_code' => 'TRANSITION_ALREADY_PENDING',
         ]);
+    }
+
+    /**
+     * Regresi: Commit Relay 1->2 pada generasi sesi baru tidak terblokir oleh Commit generasi lama,
+     * dan daftar commit serta ACK hanya berlaku pada sesi ACTIVE saat ini.
+     */
+    public function test_session_scoped_commit_relay_succeeds_across_session_generations(): void
+    {
+        $ctx = $this->setupActiveRoomWithMembers();
+        Sanctum::actingAs($ctx['userMhs']);
+
+        // 1. Sesi generasi 1 mengeksekusi Commit Relay 1->2 hingga ACTIVE
+        $kpEdgeGen1 = $this->createKeyPackage($ctx['userDsn'], $ctx['devEdge']['device']);
+        $pubGen1 = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", [
+            'device_uuid'         => $ctx['devMhs']['device']->device_uuid,
+            'from_epoch'          => 1,
+            'to_epoch'            => 2,
+            'commit_wire_base64'  => base64_encode(random_bytes(64)),
+            'added_device_uuid'   => $ctx['devEdge']['device']->device_uuid,
+            'key_package_hash'    => $kpEdgeGen1->key_package_hash,
+            'welcome_wire_base64' => base64_encode(random_bytes(64)),
+        ]);
+        $pubGen1->assertStatus(201);
+        $commitGen1Uuid = $pubGen1->json('data.commit_uuid');
+
+        Sanctum::actingAs($ctx['userDsn']);
+        $sigChromeGen1 = sodium_crypto_sign_detached(
+            "COMMIT_ACK:{$ctx['room']->room_uuid}:{$ctx['session']->session_uuid}:{$commitGen1Uuid}:{$ctx['devChrome']['device']->device_uuid}:2",
+            $ctx['devChrome']['privKey']
+        );
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitGen1Uuid}/ack", [
+            'device_uuid' => $ctx['devChrome']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigChromeGen1),
+        ])->assertStatus(200);
+
+        $sigEdgeGen1 = sodium_crypto_sign_detached(
+            "WELCOME_ACK:{$ctx['room']->room_uuid}:{$ctx['session']->session_uuid}:{$commitGen1Uuid}:{$ctx['devEdge']['device']->device_uuid}:2",
+            $ctx['devEdge']['privKey']
+        );
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitGen1Uuid}/welcome-ack", [
+            'device_uuid' => $ctx['devEdge']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigEdgeGen1),
+        ])->assertStatus(200);
+
+        // 2. Arsipkan Sesi 1 dan aktifkan Sesi generasi 2 pada Epoch 1
+        $ctx['session']->update([
+            'status'       => 'ARCHIVED',
+            'end_sequence' => 59,
+            'archived_at'  => now(),
+        ]);
+        $sessionGen2 = BchatRoomSession::create([
+            'room_id'           => $ctx['room']->id,
+            'session_uuid'      => (string) Str::uuid(),
+            'generation_number' => 2,
+            'start_epoch'       => 1,
+            'start_sequence'    => 60,
+            'current_sequence'  => 59,
+            'status'            => 'ACTIVE',
+            'activated_at'      => now(),
+        ]);
+        $ctx['room']->refresh();
+        $ctx['room']->current_epoch = 1;
+        $ctx['room']->current_sequence = 59;
+        $ctx['room']->save();
+
+        // 3. ACK pada commit milik sesi yang sudah diarsipkan harus ditolak (409 SESSION_NOT_ACTIVE)
+        $oldAckRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitGen1Uuid}/ack", [
+            'device_uuid' => $ctx['devChrome']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigChromeGen1),
+        ]);
+        $oldAckRes->assertStatus(409);
+        $oldAckRes->assertJson([
+            'success'    => false,
+            'error_code' => 'SESSION_NOT_ACTIVE',
+        ]);
+
+        // 4. Sesi generasi 2 harus bersih dari commit generasi 1 dan bisa menerbitkan Commit Relay 1->2 baru
+        $listGen2 = $this->getJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits?device_uuid={$ctx['devEdge']['device']->device_uuid}&include_active_welcome=1");
+        $listGen2->assertStatus(200);
+        $listGen2->assertJsonCount(0, 'data');
+
+        Sanctum::actingAs($ctx['userMhs']);
+        $kpEdgeGen2 = $this->createKeyPackage($ctx['userDsn'], $ctx['devEdge']['device']);
+        $pubGen2 = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", [
+            'device_uuid'         => $ctx['devMhs']['device']->device_uuid,
+            'from_epoch'          => 1,
+            'to_epoch'            => 2,
+            'commit_wire_base64'  => base64_encode(random_bytes(64)),
+            'added_device_uuid'   => $ctx['devEdge']['device']->device_uuid,
+            'key_package_hash'    => $kpEdgeGen2->key_package_hash,
+            'welcome_wire_base64' => base64_encode(random_bytes(64)),
+        ]);
+        $this->assertSame(201, $pubGen2->status(), (string) $pubGen2->getContent());
+        $commitGen2Uuid = $pubGen2->json('data.commit_uuid');
+        $this->assertNotEquals($commitGen1Uuid, $commitGen2Uuid);
+        $this->assertDatabaseHas('bchat_commits', [
+            'commit_uuid' => $commitGen2Uuid,
+            'session_id'  => $sessionGen2->id,
+            'from_epoch'  => 1,
+            'to_epoch'    => 2,
+            'status'      => 'PENDING_ACKS',
+        ]);
+
+        // 5. Kedua perangkat menuntaskan ACK pada Generasi 2 -> room & commit Generasi 2 menjadi ACTIVE Epoch 2
+        Sanctum::actingAs($ctx['userDsn']);
+        $sigChromeGen2 = sodium_crypto_sign_detached(
+            "COMMIT_ACK:{$ctx['room']->room_uuid}:{$sessionGen2->session_uuid}:{$commitGen2Uuid}:{$ctx['devChrome']['device']->device_uuid}:2",
+            $ctx['devChrome']['privKey']
+        );
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitGen2Uuid}/ack", [
+            'device_uuid' => $ctx['devChrome']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigChromeGen2),
+        ])->assertStatus(200);
+
+        $sigEdgeGen2 = sodium_crypto_sign_detached(
+            "WELCOME_ACK:{$ctx['room']->room_uuid}:{$sessionGen2->session_uuid}:{$commitGen2Uuid}:{$ctx['devEdge']['device']->device_uuid}:2",
+            $ctx['devEdge']['privKey']
+        );
+        $ackWelcomeGen2 = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitGen2Uuid}/welcome-ack", [
+            'device_uuid' => $ctx['devEdge']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigEdgeGen2),
+        ]);
+        $ackWelcomeGen2->assertStatus(200);
+        $ackWelcomeGen2->assertJson([
+            'success'     => true,
+            'status'      => 'ACTIVE',
+            'is_complete' => true,
+        ]);
+        $this->assertEquals(2, (int) $ctx['room']->fresh()->current_epoch);
+
+        // 6. Verifikasi struktur indeks bchat_commits mencakup session_id & rollback down() fail-closed bila ada data lintas sesi
+        $this->assertSame('manajemen_skripsi_test', \Illuminate\Support\Facades\DB::connection()->getDatabaseName());
+        $newIdxCols = collect(\Illuminate\Support\Facades\DB::select("SHOW INDEX FROM `bchat_commits` WHERE Key_name = 'uk_room_session_epoch_transition'"))
+            ->sortBy('Seq_in_index')
+            ->pluck('Column_name')
+            ->values()
+            ->all();
+        $this->assertSame(['room_id', 'session_id', 'from_epoch', 'to_epoch'], $newIdxCols);
+
+        $migration = require database_path('migrations/testing/2026_11_26_000027_update_bchat_commits_unique_index_for_sessions.php');
+        try {
+            $migration->down();
+            $this->fail('Rollback migration seharusnya gagal ketika terdapat commit 1->2 lintas sesi.');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('Rollback dibatalkan', $e->getMessage());
+        }
+
+        // Data commit generasi 1 dan generasi 2 tetap utuh (tidak dihapus saat rollback ditolak)
+        $this->assertDatabaseHas('bchat_commits', ['commit_uuid' => $commitGen1Uuid]);
+        $this->assertDatabaseHas('bchat_commits', ['commit_uuid' => $commitGen2Uuid]);
+    }
+
+    /**
+     * Regresi: Kegagalan tak terduga dengan byte SQL/biner pada controller tidak menghasilkan
+     * crash InvalidArgumentException (Malformed UTF-8) maupun membocorkan material mentah.
+     */
+    public function test_commit_relay_publish_sanitizes_binary_exception_without_utf8_crash(): void
+    {
+        $ctx = $this->setupActiveRoomWithMembers();
+        Sanctum::actingAs($ctx['userMhs']);
+
+        $mockService = \Mockery::mock(\App\Services\BchatCommitRelayService::class);
+        $mockService->shouldReceive('publishCommit')
+            ->once()
+            ->andThrow(new \RuntimeException(
+                "SQLSTATE[23000]: Integrity constraint violation (Connection: mysql, SQL: insert into bchat_commits (commit_message) values (\xFF\xFE\x00\x80SECRET_BINARY_BYTES))"
+            ));
+        $this->app->instance(\App\Services\BchatCommitRelayService::class, $mockService);
+
+        $res = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", [
+            'device_uuid'        => $ctx['devMhs']['device']->device_uuid,
+            'from_epoch'         => 1,
+            'to_epoch'           => 2,
+            'commit_wire_base64' => base64_encode(random_bytes(32)),
+        ]);
+
+        $res->assertStatus(500);
+        $res->assertJson([
+            'success'    => false,
+            'message'    => 'Terjadi kesalahan sistem saat mempublikasikan Commit.',
+            'error_code' => 'INTERNAL_COMMIT_ERROR',
+        ]);
+        $rawBody = (string) $res->getContent();
+        $this->assertTrue(mb_check_encoding($rawBody, 'UTF-8'));
+        $this->assertStringNotContainsString('SQLSTATE', $rawBody);
+        $this->assertStringNotContainsString('SECRET_BINARY_BYTES', $rawBody);
+    }
+
+    /**
+     * Guard keamanan migration: menolak up() dan down() jika database aktif bukan manajemen_skripsi_test.
+     */
+    public function test_migration_guard_aborts_when_database_is_not_test(): void
+    {
+        \Illuminate\Support\Facades\Config::set('database.connections.non_test_guard_check', [
+            'driver'   => 'sqlite',
+            'database' => ':memory:',
+        ]);
+        $originalDefault = \Illuminate\Support\Facades\Config::get('database.default');
+        \Illuminate\Support\Facades\Config::set('database.default', 'non_test_guard_check');
+        \Illuminate\Support\Facades\DB::purge('non_test_guard_check');
+
+        try {
+            $migration = require database_path('migrations/testing/2026_11_26_000027_update_bchat_commits_unique_index_for_sessions.php');
+
+            try {
+                $migration->up();
+                $this->fail('Guard up() seharusnya menolak database non-test.');
+            } catch (\RuntimeException $e) {
+                $this->assertStringContainsString('manajemen_skripsi_test', $e->getMessage());
+            }
+
+            try {
+                $migration->down();
+                $this->fail('Guard down() seharusnya menolak database non-test.');
+            } catch (\RuntimeException $e) {
+                $this->assertStringContainsString('manajemen_skripsi_test', $e->getMessage());
+            }
+        } finally {
+            \Illuminate\Support\Facades\Config::set('database.default', $originalDefault);
+            \Illuminate\Support\Facades\DB::purge($originalDefault);
+        }
+    }
+
+    /**
+     * Idempotensi publish Commit dalam sesi yang sama:
+     * - Retry identik saat PENDING_ACKS dan setelah ACTIVE mengembalikan 200 is_replayed = true tanpa duplikasi.
+     * - Retry commit_hash sama dengan from_epoch/to_epoch berbeda atau lintas sesi ditolak (409 COMMIT_CONFLICT).
+     */
+    public function test_publish_commit_idempotency_within_same_session_and_context_conflict(): void
+    {
+        $ctx = $this->setupActiveRoomWithMembers();
+        Sanctum::actingAs($ctx['userMhs']);
+
+        $kpEdge = $this->createKeyPackage($ctx['userDsn'], $ctx['devEdge']['device']);
+        $commitWire = base64_encode(random_bytes(64));
+        $welcomeWire = base64_encode(random_bytes(64));
+
+        // 1. Publikasi awal 1->2
+        $payload = [
+            'device_uuid'         => $ctx['devMhs']['device']->device_uuid,
+            'from_epoch'          => 1,
+            'to_epoch'            => 2,
+            'commit_wire_base64'  => $commitWire,
+            'added_device_uuid'   => $ctx['devEdge']['device']->device_uuid,
+            'key_package_hash'    => $kpEdge->key_package_hash,
+            'welcome_wire_base64' => $welcomeWire,
+        ];
+
+        $firstRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", $payload);
+        $firstRes->assertStatus(201);
+        $firstRes->assertJson(['success' => true, 'is_replayed' => false]);
+        $commitUuid = $firstRes->json('data.commit_uuid');
+
+        // 2. Retry commit_hash sama tetapi epoch berbeda saat PENDING_ACKS harus ditolak (409 COMMIT_CONFLICT)
+        $mismatchPendingRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", [
+            ...$payload,
+            'from_epoch' => 2,
+            'to_epoch'   => 3,
+        ]);
+        $mismatchPendingRes->assertStatus(409);
+        $mismatchPendingRes->assertJson(['success' => false, 'error_code' => 'COMMIT_CONFLICT']);
+
+        // 3. Retry identik saat masih PENDING_ACKS -> 200 is_replayed = true (tidak gagal KEY_PACKAGE_ALREADY_CONSUMED)
+        $replayPendingRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", $payload);
+        $replayPendingRes->assertStatus(200);
+        $replayPendingRes->assertJson([
+            'success'     => true,
+            'is_replayed' => true,
+            'data'        => [
+                'commit_uuid' => $commitUuid,
+                'status'      => 'PENDING_ACKS',
+            ],
+        ]);
+        $this->assertSame(1, BchatCommit::where('room_id', $ctx['room']->id)->count());
+
+        // 4. Selesaikan ACK -> commit ACTIVE dan room.current_epoch = 2
+        Sanctum::actingAs($ctx['userDsn']);
+        $sigChrome = sodium_crypto_sign_detached(
+            "COMMIT_ACK:{$ctx['room']->room_uuid}:{$ctx['session']->session_uuid}:{$commitUuid}:{$ctx['devChrome']['device']->device_uuid}:2",
+            $ctx['devChrome']['privKey']
+        );
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitUuid}/ack", [
+            'device_uuid' => $ctx['devChrome']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigChrome),
+        ])->assertStatus(200);
+
+        $sigEdge = sodium_crypto_sign_detached(
+            "WELCOME_ACK:{$ctx['room']->room_uuid}:{$ctx['session']->session_uuid}:{$commitUuid}:{$ctx['devEdge']['device']->device_uuid}:2",
+            $ctx['devEdge']['privKey']
+        );
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitUuid}/welcome-ack", [
+            'device_uuid' => $ctx['devEdge']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigEdge),
+        ])->assertStatus(200);
+
+        // 5. Retry identik setelah ACTIVE (room sudah di epoch 2) tetap 200 is_replayed = true
+        Sanctum::actingAs($ctx['userMhs']);
+        $replayActiveRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", $payload);
+        $replayActiveRes->assertStatus(200);
+        $replayActiveRes->assertJson([
+            'success'     => true,
+            'is_replayed' => true,
+            'data'        => [
+                'commit_uuid' => $commitUuid,
+                'status'      => 'ACTIVE',
+            ],
+        ]);
+
+        // 6. Retry commit_hash sama dengan from_epoch berbeda setelah ACTIVE -> 409 COMMIT_CONFLICT
+        $mismatchActiveRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", [
+            ...$payload,
+            'from_epoch' => 2,
+            'to_epoch'   => 3,
+        ]);
+        $mismatchActiveRes->assertStatus(409);
+        $mismatchActiveRes->assertJson(['success' => false, 'error_code' => 'COMMIT_CONFLICT']);
+
+        // 7. Memakai ulang commit_hash dari sesi lama pada sesi baru -> 409 COMMIT_CONFLICT (tidak mengembalikan commit sesi lama)
+        $ctx['session']->update([
+            'status'       => 'ARCHIVED',
+            'end_epoch'    => 2,
+            'end_sequence' => 10,
+            'archived_at'  => now(),
+        ]);
+        BchatRoomSession::create([
+            'room_id'           => $ctx['room']->id,
+            'session_uuid'      => (string) Str::uuid(),
+            'generation_number' => 2,
+            'start_epoch'       => 1,
+            'start_sequence'    => 11,
+            'current_sequence'  => 10,
+            'status'            => 'ACTIVE',
+            'activated_at'      => now(),
+        ]);
+        $ctx['room']->update(['current_epoch' => 1]);
+
+        $crossSessionHashConflict = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", $payload);
+        $crossSessionHashConflict->assertStatus(409);
+        $crossSessionHashConflict->assertJson(['success' => false, 'error_code' => 'COMMIT_CONFLICT']);
+    }
+
+    /**
+     * Regresi fail-closed:
+     * 1. Duplikasi transisi (room_id, session_id, from_epoch, to_epoch) pada sesi yang sama dengan payload berbeda
+     *    ketika commit lama berstatus ABORTED ditolak rapi dengan 409 EPOCH_TRANSITION_ALREADY_EXISTS (bukan HTTP 500)
+     *    dan tidak mengkonsumsi KeyPackage baru.
+     * 2. Commit berstatus ABORTED tidak dapat di-ACK, ACK baru pada commit ACTIVE tidak memundurkan epoch room,
+     *    dan cross-room commit_uuid ditolak 404 COMMIT_NOT_FOUND.
+     * 3. Commit PENDING_ACKS di sesi ARCHIVED tidak membocorkan daftar GET /commits (dan kosong bila tak ada sesi ACTIVE)
+     *    serta tidak memblokir pengiriman pesan pada sesi ACTIVE baru.
+     */
+    public function test_fail_closed_aborted_transition_conflict_ack_guards_and_archived_session_isolation(): void
+    {
+        $ctx = $this->setupActiveRoomWithMembers();
+
+        // A. Buat commit 1->2 pada sesi 1 lalu tandai ABORTED
+        $abortedCommit = BchatCommit::create([
+            'commit_uuid'      => (string) Str::uuid(),
+            'room_id'          => $ctx['room']->id,
+            'session_id'       => $ctx['session']->id,
+            'sender_user_id'   => $ctx['userMhs']->id,
+            'sender_device_id' => $ctx['devMhs']['device']->id,
+            'from_epoch'       => 1,
+            'to_epoch'         => 2,
+            'commit_message'   => random_bytes(48),
+            'commit_hash'      => hash('sha256', random_bytes(48)),
+            'added_device_id'  => $ctx['devEdge']['device']->id,
+            'status'           => 'ABORTED',
+        ]);
+
+        // Publikasi 1->2 baru dengan payload berbeda di sesi yang sama wajib ditolak 409 EPOCH_TRANSITION_ALREADY_EXISTS
+        Sanctum::actingAs($ctx['userMhs']);
+        $kpFresh = $this->createKeyPackage($ctx['userDsn'], $ctx['devEdge']['device']);
+        $dupSameSessionRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", [
+            'device_uuid'         => $ctx['devMhs']['device']->device_uuid,
+            'from_epoch'          => 1,
+            'to_epoch'            => 2,
+            'commit_wire_base64'  => base64_encode(random_bytes(64)),
+            'added_device_uuid'   => $ctx['devEdge']['device']->device_uuid,
+            'key_package_hash'    => $kpFresh->key_package_hash,
+            'welcome_wire_base64' => base64_encode(random_bytes(64)),
+        ]);
+        $dupSameSessionRes->assertStatus(409);
+        $dupSameSessionRes->assertJson(['success' => false, 'error_code' => 'EPOCH_TRANSITION_ALREADY_EXISTS']);
+        $this->assertFalse((bool) $kpFresh->fresh()->is_consumed);
+
+        // ACK Commit & Welcome ACK terhadap commit ABORTED wajib ditolak fail-closed 409 COMMIT_NOT_ACTIVE_FOR_ACK
+        Sanctum::actingAs($ctx['userDsn']);
+        $sigAbortedCommit = sodium_crypto_sign_detached(
+            "COMMIT_ACK:{$ctx['room']->room_uuid}:{$ctx['session']->session_uuid}:{$abortedCommit->commit_uuid}:{$ctx['devChrome']['device']->device_uuid}:2",
+            $ctx['devChrome']['privKey']
+        );
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$abortedCommit->commit_uuid}/ack", [
+            'device_uuid' => $ctx['devChrome']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigAbortedCommit),
+        ])->assertStatus(409)->assertJson(['success' => false, 'error_code' => 'COMMIT_NOT_ACTIVE_FOR_ACK']);
+
+        $sigAbortedWelcome = sodium_crypto_sign_detached(
+            "WELCOME_ACK:{$ctx['room']->room_uuid}:{$ctx['session']->session_uuid}:{$abortedCommit->commit_uuid}:{$ctx['devEdge']['device']->device_uuid}:2",
+            $ctx['devEdge']['privKey']
+        );
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$abortedCommit->commit_uuid}/welcome-ack", [
+            'device_uuid' => $ctx['devEdge']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigAbortedWelcome),
+        ])->assertStatus(409)->assertJson(['success' => false, 'error_code' => 'COMMIT_NOT_ACTIVE_FOR_ACK']);
+        $this->assertSame('ABORTED', $abortedCommit->fresh()->status);
+
+        // B. Commit PENDING_ACKS pada sesi yang diarsipkan:
+        //    - Jika tidak ada sesi ACTIVE, GET /commits harus mengembalikan [] (tidak membocorkan sesi lama).
+        //    - Setelah sesi generasi 2 ACTIVE, commit PENDING_ACKS dari sesi 1 tidak menghalangi publish 1->2 maupun pesan di sesi 2!
+        $abortedCommit->update(['status' => 'PENDING_ACKS']);
+        $ctx['session']->update([
+            'status'       => 'ARCHIVED',
+            'end_epoch'    => 1,
+            'end_sequence' => 10,
+            'archived_at'  => now(),
+        ]);
+
+        $noActiveListRes = $this->getJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits?device_uuid={$ctx['devEdge']['device']->device_uuid}&include_active_welcome=1");
+        $noActiveListRes->assertStatus(200);
+        $noActiveListRes->assertJsonCount(0, 'data');
+
+        $session2 = BchatRoomSession::create([
+            'room_id'           => $ctx['room']->id,
+            'session_uuid'      => (string) Str::uuid(),
+            'generation_number' => 2,
+            'start_epoch'       => 1,
+            'start_sequence'    => 11,
+            'current_sequence'  => 10,
+            'status'            => 'ACTIVE',
+            'activated_at'      => now(),
+        ]);
+
+        // Kirim pesan pada sesi 2 TIDAK diblokir oleh commit PENDING_ACKS pada sesi 1 yang sudah ARCHIVED
+        Sanctum::actingAs($ctx['userMhs']);
+        $msgBytes = random_bytes(32);
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/messages", [
+            'device_uuid'         => $ctx['devMhs']['device']->device_uuid,
+            'message_uuid'        => (string) Str::uuid(),
+            'epoch'               => 1,
+            'generation'          => 1,
+            'content_type'        => 1,
+            'ciphertext_payload'  => base64_encode($msgBytes),
+            'payload_hash_sha256' => hash('sha256', $msgBytes),
+            'client_sent_at'      => now()->toIso8601String(),
+        ], [
+            'X-Bchat-Device-Uuid' => $ctx['devMhs']['device']->device_uuid,
+        ])->assertStatus(201);
+
+        // Publish & tuntaskan Commit Relay 1->2 pada sesi 2
+        $pubGen2 = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", [
+            'device_uuid'         => $ctx['devMhs']['device']->device_uuid,
+            'from_epoch'          => 1,
+            'to_epoch'            => 2,
+            'commit_wire_base64'  => base64_encode(random_bytes(64)),
+            'added_device_uuid'   => $ctx['devEdge']['device']->device_uuid,
+            'key_package_hash'    => $kpFresh->key_package_hash,
+            'welcome_wire_base64' => base64_encode(random_bytes(64)),
+        ]);
+        $pubGen2->assertStatus(201);
+        $commitGen2Uuid = $pubGen2->json('data.commit_uuid');
+
+        Sanctum::actingAs($ctx['userDsn']);
+        $sigChromeGen2 = sodium_crypto_sign_detached(
+            "COMMIT_ACK:{$ctx['room']->room_uuid}:{$session2->session_uuid}:{$commitGen2Uuid}:{$ctx['devChrome']['device']->device_uuid}:2",
+            $ctx['devChrome']['privKey']
+        );
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitGen2Uuid}/ack", [
+            'device_uuid' => $ctx['devChrome']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigChromeGen2),
+        ])->assertStatus(200);
+
+        $sigEdgeGen2 = sodium_crypto_sign_detached(
+            "WELCOME_ACK:{$ctx['room']->room_uuid}:{$session2->session_uuid}:{$commitGen2Uuid}:{$ctx['devEdge']['device']->device_uuid}:2",
+            $ctx['devEdge']['privKey']
+        );
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitGen2Uuid}/welcome-ack", [
+            'device_uuid' => $ctx['devEdge']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigEdgeGen2),
+        ])->assertStatus(200);
+
+        // C. Non-replayed ACK baru dari perangkat baru pada commit yang sudah ACTIVE (saat room sudah maju ke Epoch 3)
+        //    tidak boleh diterima maupun memundurkan room.current_epoch kembali ke 2.
+        $ctx['room']->update(['current_epoch' => 3]);
+        $lateDevDsn = $this->createDevice($ctx['userDsn'], null, 'Late Untouched Device');
+        $sigLate = sodium_crypto_sign_detached(
+            "COMMIT_ACK:{$ctx['room']->room_uuid}:{$session2->session_uuid}:{$commitGen2Uuid}:{$lateDevDsn['device']->device_uuid}:2",
+            $lateDevDsn['privKey']
+        );
+        $lateAckRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitGen2Uuid}/ack", [
+            'device_uuid' => $lateDevDsn['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigLate),
+        ]);
+        $lateAckRes->assertStatus(409);
+        $lateAckRes->assertJson(['success' => false, 'error_code' => 'INVALID_COMMIT_STATUS']);
+        $this->assertSame(3, (int) $ctx['room']->fresh()->current_epoch);
+
+        // D. Cross-room commit_uuid ditolak 404 COMMIT_NOT_FOUND
+        $wrongRoomUuid = (string) Str::uuid();
+        $wrongRoomAck = $this->postJson("/api/bchat/rooms/{$wrongRoomUuid}/commits/{$commitGen2Uuid}/ack", [
+            'device_uuid' => $ctx['devChrome']['device']->device_uuid,
+            'acked_epoch' => 2,
+            'signature'   => bin2hex($sigChromeGen2),
+        ]);
+        $wrongRoomAck->assertStatus(404);
+        $wrongRoomAck->assertJson(['success' => false, 'error_code' => 'COMMIT_NOT_FOUND']);
     }
 }

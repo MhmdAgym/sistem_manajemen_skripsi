@@ -638,6 +638,8 @@ function createRealMlsWorkerPeer({ role, identity, deviceUuid, mlsContext }) {
           groupIdHash: persistedState.groupIdHash,
           stateRevision: persistedState.revision,
           lastProcessedSequence,
+          sessionUuid: persistedState.sessionUuid ?? null,
+          sessionGeneration: persistedState.sessionGeneration ?? null,
         };
       }
       if (action === 'GENERATE_KEY_PACKAGE') {
@@ -666,7 +668,7 @@ function createRealMlsWorkerPeer({ role, identity, deviceUuid, mlsContext }) {
           keyPackage: localKeyPackage.publicPackage,
           privateKeyPackage: localKeyPackage.privatePackage,
         });
-        persistedState = { roomUuid: payload.roomUuid, state: clientState, groupIdHash, revision: '1' };
+        persistedState = { roomUuid: payload.roomUuid, state: clientState, groupIdHash, revision: '1', sessionUuid: payload.sessionUuid ?? null, sessionGeneration: payload.sessionGeneration ?? null };
         return { epoch: '0', groupIdHash, stateRevision: '1' };
       }
       if (action === 'COMMIT_ADD_MEMBER') {
@@ -683,7 +685,7 @@ function createRealMlsWorkerPeer({ role, identity, deviceUuid, mlsContext }) {
         const commitBytes = encode(mlsMessageEncoder, commitResult.commit);
         clientState = commitResult.newState;
         const groupIdHash = crypto.createHash('sha256').update(clientState.groupContext.groupId).digest('hex');
-        persistedState = { roomUuid: payload.roomUuid, state: clientState, groupIdHash, revision: '2' };
+        persistedState = { roomUuid: payload.roomUuid, state: clientState, groupIdHash, revision: '2', sessionUuid: payload.sessionUuid ?? null, sessionGeneration: payload.sessionGeneration ?? null };
         const commitUuid = crypto.randomUUID();
         const welcomeUuid = crypto.randomUUID();
         const welcomeBase64 = Buffer.from(welcomeBytes).toString('base64');
@@ -726,8 +728,8 @@ function createRealMlsWorkerPeer({ role, identity, deviceUuid, mlsContext }) {
         const rec = harness.pendingKeyPackages.get(`${deviceUuid}:${payload.keyPackageHash}`);
         if (rec) rec.metadata.status = 'consumed';
         const groupIdHash = crypto.createHash('sha256').update(clientState.groupContext.groupId).digest('hex');
-        persistedState = { roomUuid: payload.roomUuid, state: clientState, groupIdHash, revision: '1' };
-        return { epoch: clientState.groupContext.epoch.toString(), groupIdHash, stateRevision: '1' };
+        persistedState = { roomUuid: payload.roomUuid, state: clientState, groupIdHash, revision: '1', sessionUuid: payload.sessionUuid ?? null, sessionGeneration: payload.sessionGeneration ?? null };
+        return { epoch: clientState.groupContext.epoch.toString(), groupIdHash, stateRevision: '1', sessionUuid: payload.sessionUuid ?? null, sessionGeneration: payload.sessionGeneration ?? null };
       }
       if (action === 'ENCRYPT_MESSAGE') {
         const res = await createApplicationMessage({

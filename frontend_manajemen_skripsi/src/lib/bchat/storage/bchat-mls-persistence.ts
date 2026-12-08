@@ -168,6 +168,12 @@ export interface FencingCredentials {
   generation: string; // decimal string eksak (e.g., "1", "100")
 }
 
+export interface SessionTransitionContext {
+  targetSessionUuid: string;
+  targetSessionGeneration: number;
+  expectedFloorSequence?: number;
+}
+
 export interface PersistGroupStateParams {
   deviceUuid: string;
   roomUuid: string;
@@ -177,6 +183,9 @@ export interface PersistGroupStateParams {
   fencing: FencingCredentials;
   lastProcessedSequence?: number;
   metadata?: Record<string, unknown>;
+  sessionUuid?: string;
+  sessionGeneration?: number;
+  sessionTransition?: SessionTransitionContext;
 }
 
 export interface PersistGroupStateResult {
@@ -212,6 +221,9 @@ export interface RestoreGroupStateResult {
   error?: string;
   lastProcessedSequence?: number;
   metadata?: Record<string, unknown>;
+  sessionUuid?: string | null;
+  sessionGeneration?: number | null;
+  groupActiveStateKind?: 'active' | 'suspendedPendingReinit' | 'removedFromGroup';
 }
 
 export interface QuarantineGroupStateParams {
@@ -247,6 +259,11 @@ export interface JoinGroupAndConsumeParams {
   ciphersuiteId?: number;
   fencing: FencingCredentials;
   allowRecoveryReuse?: boolean;
+  lastProcessedSequence?: number;
+  metadata?: Record<string, unknown>;
+  sessionUuid?: string;
+  sessionGeneration?: number;
+  sessionTransition?: SessionTransitionContext;
 }
 
 export interface JoinGroupAndConsumeResult extends PersistGroupStateResult {
@@ -270,16 +287,21 @@ export interface PersistCommitProtocolParams {
   ciphersuiteId?: number;
   fencing: FencingCredentials;
   commitOutbox: ProtocolOutboxInput;
-  welcomeOutbox: ProtocolOutboxInput;
+  welcomeOutbox?: ProtocolOutboxInput;
   operationId?: string;
+  lastProcessedSequence?: number;
+  metadata?: Record<string, unknown>;
+  sessionUuid?: string;
+  sessionGeneration?: number;
+  sessionTransition?: SessionTransitionContext;
 }
 
 export interface PersistCommitProtocolResult extends PersistGroupStateResult {
   commitMessageUuid: string;
-  welcomeMessageUuid: string;
+  welcomeMessageUuid?: string;
   operationId: string;
   commitOutboxRecord: MessageOutboxRecord;
-  welcomeOutboxRecord: MessageOutboxRecord;
+  welcomeOutboxRecord?: MessageOutboxRecord;
 }
 
 export interface ClaimOutboxMessageParams {
@@ -353,6 +375,100 @@ function sanitizeQuarantineReason(err: unknown): string {
   }
   const msg = (err as Error)?.message || 'Unknown integrity verification failure';
   return `Integrity check failed: ${msg.replace(/([0-9a-f]{16,})/gi, '[REDACTED]')}`.slice(0, 255);
+}
+
+interface ResolvedSessionPersistenceState {
+  allowEpochTransition: boolean;
+  lastProcessedSequence: number | undefined;
+  metadata: Record<string, unknown>;
+}
+
+function resolveSessionPersistenceState(
+  existing: GroupStateRecord | undefined,
+  params: {
+    sessionUuid?: string;
+    sessionGeneration?: number;
+    sessionTransition?: SessionTransitionContext;
+    lastProcessedSequence?: number;
+    metadata?: Record<string, unknown>;
+  }
+): ResolvedSessionPersistenceState {
+  const storedSessionUuid =
+    typeof existing?.metadata?.session_uuid === 'string' && existing.metadata.session_uuid.trim() !== ''
+      ? existing.metadata.session_uuid.trim().toLowerCase()
+      : null;
+  const storedSessionGen =
+    typeof existing?.metadata?.session_generation === 'number' &&
+    Number.isFinite(existing.metadata.session_generation)
+      ? existing.metadata.session_generation
+      : 0;
+
+  let allowEpochTransition = false;
+  let resolvedSessionUuid =
+    typeof params.sessionUuid === 'string' && params.sessionUuid.trim() !== ''
+      ? normalizeCanonicalUuid(params.sessionUuid, 'sessionUuid')
+      : storedSessionUuid;
+  let resolvedSessionGen =
+    typeof params.sessionGeneration === 'number' && Number.isFinite(params.sessionGeneration)
+      ? params.sessionGeneration
+      : storedSessionGen;
+
+  if (params.sessionTransition) {
+    const targetUuid = normalizeCanonicalUuid(
+      params.sessionTransition.targetSessionUuid,
+      'sessionTransition.targetSessionUuid'
+    );
+    const targetGen = params.sessionTransition.targetSessionGeneration;
+    if (existing) {
+      if (
+        typeof targetGen === 'number' &&
+        Number.isInteger(targetGen) &&
+        targetGen > storedSessionGen &&
+        targetUuid !== storedSessionUuid
+      ) {
+        allowEpochTransition = true;
+        resolvedSessionUuid = targetUuid;
+        resolvedSessionGen = targetGen;
+      }
+    } else {
+      resolvedSessionUuid = targetUuid;
+      resolvedSessionGen = targetGen;
+    }
+  }
+
+  const existingSeq =
+    existing?.last_processed_sequence ??
+    (typeof existing?.metadata?.last_processed_sequence === 'number'
+      ? existing.metadata.last_processed_sequence
+      : undefined);
+
+  let resolvedSeq: number | undefined;
+  if (allowEpochTransition) {
+    const floorSeq =
+      typeof params.sessionTransition?.expectedFloorSequence === 'number' &&
+      Number.isInteger(params.sessionTransition.expectedFloorSequence) &&
+      params.sessionTransition.expectedFloorSequence >= 0
+        ? params.sessionTransition.expectedFloorSequence
+        : 0;
+    resolvedSeq = Math.max(existingSeq ?? 0, floorSeq, params.lastProcessedSequence ?? 0);
+  } else {
+    resolvedSeq = params.lastProcessedSequence !== undefined ? params.lastProcessedSequence : existingSeq;
+  }
+
+  const baseMetadata = allowEpochTransition ? {} : { ...(existing?.metadata || {}) };
+  const mergedMetadata: Record<string, unknown> = {
+    ...baseMetadata,
+    ...(params.metadata || {}),
+    ...(resolvedSeq !== undefined ? { last_processed_sequence: resolvedSeq } : {}),
+    ...(resolvedSessionUuid ? { session_uuid: resolvedSessionUuid } : {}),
+    ...(resolvedSessionGen > 0 ? { session_generation: resolvedSessionGen } : {}),
+  };
+
+  return {
+    allowEpochTransition,
+    lastProcessedSequence: resolvedSeq,
+    metadata: mergedMetadata,
+  };
 }
 
 // =============================================================================
@@ -536,6 +652,8 @@ async function persistGroupStateInternal(
           throw explicitAbortError;
         }
 
+        const resolvedSession = resolveSessionPersistenceState(existing, params);
+
         if (existing) {
           // Benturan Revisi
           if (existing.state_revision !== params.expectedPreviousRevision) {
@@ -546,9 +664,9 @@ async function persistGroupStateInternal(
             throw explicitAbortError;
           }
 
-          // Pencegahan Regresi Epoch
+          // Pencegahan Regresi Epoch (kecuali transisi sesi generasi baru yang diotorisasi server)
           const storedEpochBigInt = BigInt(existing.epoch);
-          if (epochBigInt < storedEpochBigInt) {
+          if (epochBigInt < storedEpochBigInt && !resolvedSession.allowEpochTransition) {
             explicitAbortError = new BchatEpochRegressionError(
               `Regresi epoch ditolak: epoch kandidat '${epochStr}' lebih rendah dari epoch tersimpan '${existing.epoch}'.`
             );
@@ -600,12 +718,6 @@ async function persistGroupStateInternal(
         }
 
         // D. Tulis Record Baru GroupState (Produksi Ketat)
-        const existingSeq =
-          existing?.last_processed_sequence ??
-          (existing?.metadata?.last_processed_sequence as number | undefined);
-        const resolvedSeq =
-          params.lastProcessedSequence !== undefined ? params.lastProcessedSequence : existingSeq;
-
         const newRecord: GroupStateRecord = {
           device_uuid: canonicalDeviceUuid,
           room_uuid: canonicalRoomUuid,
@@ -621,12 +733,8 @@ async function persistGroupStateInternal(
           status: 'active',
           created_at: existing && existing.created_at ? existing.created_at : now,
           updated_at: now,
-          last_processed_sequence: resolvedSeq,
-          metadata: {
-            ...(existing?.metadata || {}),
-            ...(params.metadata || {}),
-            ...(resolvedSeq !== undefined ? { last_processed_sequence: resolvedSeq } : {}),
-          },
+          last_processed_sequence: resolvedSession.lastProcessedSequence,
+          metadata: resolvedSession.metadata,
         };
 
         groupStore.put(newRecord);
@@ -1228,6 +1336,40 @@ export async function getOutboxMessagesByRoom(
 }
 
 /**
+ * Menghentikan antrean outbox pending/in_transit pada suatu room (misalnya saat perangkat
+ * dicabut melalui Remove Commit) secara aman tanpa menghapus riwayat pesan lokal.
+ */
+export async function failPendingOutboxForRoom(params: {
+  roomUuid: string;
+  reason: string;
+}): Promise<number> {
+  const canonicalRoomUuid = normalizeCanonicalUuid(params.roomUuid, 'roomUuid');
+  const reason = (params.reason || 'DEVICE_REMOVED_FROM_GROUP').slice(0, 255);
+
+  return withReadwriteTransaction(BCAT_STORES.MESSAGE_OUTBOX, async (_tx, getStore) => {
+    const store = getStore(BCAT_STORES.MESSAGE_OUTBOX);
+    const allRecordsReq = store.getAll();
+    const allRecords = await idbRequestToPromise<MessageOutboxRecord[]>(allRecordsReq);
+    let updatedCount = 0;
+
+    for (const rec of allRecords) {
+      if (rec.room_uuid !== canonicalRoomUuid) continue;
+      if (rec.status !== 'pending' && rec.status !== 'in_transit') continue;
+
+      store.put({
+        ...rec,
+        status: 'failed',
+        error_message: reason,
+        claim_token: null,
+      });
+      updatedCount++;
+    }
+
+    return updatedCount;
+  });
+}
+
+/**
  * Menyimpan PrivateKeyPackage terenkripsi secara durable ke store pending_key_packages.
  * Serialisasi TLS RFC 9420 (§13) dan enkripsi WebCrypto dieksekusi LENGKAP di luar transaksi IDB.
  */
@@ -1748,6 +1890,8 @@ export async function joinGroupAndConsumePackage(
           throw explicitAbortError;
         }
 
+        const resolvedSession = resolveSessionPersistenceState(existing, params);
+
         if (existing) {
           if (existing.state_revision !== params.expectedPreviousRevision) {
             explicitAbortError = new BchatRevisionConflictError(
@@ -1758,7 +1902,7 @@ export async function joinGroupAndConsumePackage(
           }
 
           const storedEpochBigInt = BigInt(existing.epoch);
-          if (epochBigInt < storedEpochBigInt) {
+          if (epochBigInt < storedEpochBigInt && !resolvedSession.allowEpochTransition) {
             explicitAbortError = new BchatEpochRegressionError(
               `Regresi epoch ditolak: epoch kandidat '${epochStr}' lebih rendah dari epoch tersimpan '${existing.epoch}'.`
             );
@@ -1797,6 +1941,8 @@ export async function joinGroupAndConsumePackage(
           status: 'active',
           created_at: existing && existing.created_at ? existing.created_at : now,
           updated_at: now,
+          last_processed_sequence: resolvedSession.lastProcessedSequence,
+          metadata: resolvedSession.metadata,
         };
         groupStore.put(newGroupRecord);
 
@@ -1851,14 +1997,16 @@ export async function persistGroupStateAndProtocolOutbox(
   const canonicalDeviceUuid = normalizeCanonicalUuid(params.deviceUuid, 'deviceUuid');
   const canonicalRoomUuid = normalizeCanonicalUuid(params.roomUuid, 'roomUuid');
 
-  if (!params.commitOutbox || !params.welcomeOutbox) {
-    throw new BchatPersistenceError("Parameter 'commitOutbox' dan 'welcomeOutbox' wajib disertakan.");
+  if (!params.commitOutbox) {
+    throw new BchatPersistenceError("Parameter 'commitOutbox' wajib disertakan.");
   }
 
   const canonicalCommitUuid = normalizeCanonicalUuid(params.commitOutbox.clientMessageUuid, 'commitMessageUuid');
-  const canonicalWelcomeUuid = normalizeCanonicalUuid(params.welcomeOutbox.clientMessageUuid, 'welcomeMessageUuid');
+  const canonicalWelcomeUuid = params.welcomeOutbox
+    ? normalizeCanonicalUuid(params.welcomeOutbox.clientMessageUuid, 'welcomeMessageUuid')
+    : undefined;
 
-  if (canonicalCommitUuid === canonicalWelcomeUuid) {
+  if (canonicalWelcomeUuid && canonicalCommitUuid === canonicalWelcomeUuid) {
     throw new BchatPersistenceError('Commit dan Welcome tidak boleh menggunakan client_message_uuid yang sama.');
   }
 
@@ -1866,7 +2014,10 @@ export async function persistGroupStateAndProtocolOutbox(
     throw new BchatPersistenceError('commitOutbox.ciphertextBytes wajib berupa Uint8Array non-kosong.');
   }
 
-  if (!(params.welcomeOutbox.ciphertextBytes instanceof Uint8Array) || params.welcomeOutbox.ciphertextBytes.byteLength === 0) {
+  if (
+    params.welcomeOutbox &&
+    (!(params.welcomeOutbox.ciphertextBytes instanceof Uint8Array) || params.welcomeOutbox.ciphertextBytes.byteLength === 0)
+  ) {
     throw new BchatPersistenceError('welcomeOutbox.ciphertextBytes wajib berupa Uint8Array non-kosong.');
   }
 
@@ -1925,7 +2076,7 @@ export async function persistGroupStateAndProtocolOutbox(
   let explicitAbortError: BchatPersistenceError | null = null;
 
   let commitRecord: MessageOutboxRecord;
-  let welcomeRecord: MessageOutboxRecord;
+  let welcomeRecord: MessageOutboxRecord | undefined;
 
   try {
     await withReadwriteTransaction(
@@ -1995,6 +2146,8 @@ export async function persistGroupStateAndProtocolOutbox(
           throw explicitAbortError;
         }
 
+        const resolvedSession = resolveSessionPersistenceState(existing, params);
+
         if (existing) {
           if (existing.state_revision !== params.expectedPreviousRevision) {
             explicitAbortError = new BchatRevisionConflictError(
@@ -2005,7 +2158,7 @@ export async function persistGroupStateAndProtocolOutbox(
           }
 
           const storedEpochBigInt = BigInt(existing.epoch);
-          if (epochBigInt < storedEpochBigInt) {
+          if (epochBigInt < storedEpochBigInt && !resolvedSession.allowEpochTransition) {
             explicitAbortError = new BchatEpochRegressionError(
               `Regresi epoch ditolak: epoch kandidat '${epochStr}' lebih rendah dari epoch tersimpan '${existing.epoch}'.`
             );
@@ -2039,14 +2192,16 @@ export async function persistGroupStateAndProtocolOutbox(
           throw explicitAbortError;
         }
 
-        const welcomeReq = outboxStore.get(canonicalWelcomeUuid);
-        const existingWelcome = await idbRequestToPromise<MessageOutboxRecord | undefined>(welcomeReq);
-        if (existingWelcome) {
-          explicitAbortError = new BchatPersistenceError(
-            `Welcome outbox dengan UUID [${canonicalWelcomeUuid}] sudah ada. Duplikasi ditolak.`
-          );
-          tx.abort();
-          throw explicitAbortError;
+        if (canonicalWelcomeUuid) {
+          const welcomeReq = outboxStore.get(canonicalWelcomeUuid);
+          const existingWelcome = await idbRequestToPromise<MessageOutboxRecord | undefined>(welcomeReq);
+          if (existingWelcome) {
+            explicitAbortError = new BchatPersistenceError(
+              `Welcome outbox dengan UUID [${canonicalWelcomeUuid}] sudah ada. Duplikasi ditolak.`
+            );
+            tx.abort();
+            throw explicitAbortError;
+          }
         }
 
         // D. Tentukan operationId aman menggunakan CSPRNG fail-closed (H-I3B.2R.2R)
@@ -2084,6 +2239,8 @@ export async function persistGroupStateAndProtocolOutbox(
           status: 'active',
           created_at: existing && existing.created_at ? existing.created_at : now,
           updated_at: now,
+          last_processed_sequence: resolvedSession.lastProcessedSequence,
+          metadata: resolvedSession.metadata,
         };
         groupStore.put(newGroupRecord);
 
@@ -2105,24 +2262,26 @@ export async function persistGroupStateAndProtocolOutbox(
         };
         outboxStore.put(commitRecord);
 
-        // F. Tulis Welcome Outbox (Terikat pada Commit via depends_on_uuid dan operation_id)
-        welcomeRecord = {
-          client_message_uuid: canonicalWelcomeUuid,
-          room_uuid: canonicalRoomUuid,
-          status: 'pending',
-          ciphertext_bytes: params.welcomeOutbox.ciphertextBytes,
-          created_at: now,
-          retry_count: 0,
-          metadata: {
-            ...(params.welcomeOutbox.metadata ?? {}),
-            operation_id: operationId,
-            depends_on_uuid: canonicalCommitUuid,
-            message_type: 'welcome',
-            epoch: epochStr,
-            seq: params.welcomeOutbox.seq ?? 2,
-          },
-        };
-        outboxStore.put(welcomeRecord);
+        // F. Tulis Welcome Outbox (Opsional — hanya untuk ADD Commit, tidak untuk REMOVE Commit)
+        if (params.welcomeOutbox && canonicalWelcomeUuid) {
+          welcomeRecord = {
+            client_message_uuid: canonicalWelcomeUuid,
+            room_uuid: canonicalRoomUuid,
+            status: 'pending',
+            ciphertext_bytes: params.welcomeOutbox.ciphertextBytes,
+            created_at: now,
+            retry_count: 0,
+            metadata: {
+              ...(params.welcomeOutbox.metadata ?? {}),
+              operation_id: operationId,
+              depends_on_uuid: canonicalCommitUuid,
+              message_type: 'welcome',
+              epoch: epochStr,
+              seq: params.welcomeOutbox.seq ?? 2,
+            },
+          };
+          outboxStore.put(welcomeRecord);
+        }
       }
     );
   } catch (err: unknown) {
@@ -2150,9 +2309,9 @@ export async function persistGroupStateAndProtocolOutbox(
     updatedAt: now,
     operationId: commitRecord!.metadata?.operation_id as string,
     commitMessageUuid: canonicalCommitUuid,
-    welcomeMessageUuid: canonicalWelcomeUuid,
+    ...(canonicalWelcomeUuid ? { welcomeMessageUuid: canonicalWelcomeUuid } : {}),
     commitOutboxRecord: commitRecord!,
-    welcomeOutboxRecord: welcomeRecord!,
+    ...(welcomeRecord ? { welcomeOutboxRecord: welcomeRecord } : {}),
   };
 }
 
@@ -2270,6 +2429,13 @@ export async function restoreGroupState(
         (record.metadata?.last_processed_sequence as number | undefined) ??
         0,
       metadata: record.metadata,
+      sessionUuid:
+        typeof record.metadata?.session_uuid === 'string' ? record.metadata.session_uuid : null,
+      sessionGeneration:
+        typeof record.metadata?.session_generation === 'number'
+          ? record.metadata.session_generation
+          : null,
+      groupActiveStateKind: clientState.groupActiveState?.kind ?? 'active',
     };
   } catch (integrityErr: unknown) {
     // Terjadi kegagalan integritas pada record yang sedang tersimpan di disk.

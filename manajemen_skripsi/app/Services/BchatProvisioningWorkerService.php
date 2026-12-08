@@ -20,6 +20,16 @@ use Throwable;
 class BchatProvisioningWorkerService
 {
     /**
+     * Daftar event_type provisioning room yang didukung worker.
+     *
+     * @var array<int, string>
+     */
+    public const SUPPORTED_EVENT_TYPES = [
+        'PROPOSAL_ROOM_PROVISION',
+        'SKRIPSI_ROOM_PROVISION',
+    ];
+
+    /**
      * Identitas unik proses worker (format: worker:{hostname}:{pid}:{random_hex}).
      */
     protected string $workerIdentity;
@@ -116,7 +126,7 @@ class BchatProvisioningWorkerService
 
             $outbox = BchatProvisioningOutbox::on($connection)
                 ->where('status', 'PENDING')
-                ->where('event_type', 'PROPOSAL_ROOM_PROVISION')
+                ->whereIn('event_type', self::SUPPORTED_EVENT_TYPES)
                 ->where(function ($query) use ($nowUtcFormatted) {
                     $query->whereNull('next_attempt_at')
                         ->orWhere('next_attempt_at', '<=', $nowUtcFormatted);
@@ -253,11 +263,11 @@ class BchatProvisioningWorkerService
                 );
             }
 
-            if ($penugasan->tahap !== 'proposal' || (int) $penugasan->pembimbing_ke !== 1) {
+            if (! $this->isAssignmentMatchingOutboxEvent($penugasan, (string) $outbox->event_type)) {
                 return $this->failTerminalConditionA(
                     $outbox,
                     'INVALID_STAGE_OR_ORDINAL',
-                    'Penugasan is not proposal pembimbing 1: tahap=' . $penugasan->tahap . ', ke=' . $penugasan->pembimbing_ke,
+                    'Penugasan stage/ordinal/SK mismatch for ' . $outbox->event_type . ': tahap=' . $penugasan->tahap . ', ke=' . $penugasan->pembimbing_ke,
                     $connection
                 );
             }
@@ -348,8 +358,8 @@ class BchatProvisioningWorkerService
             if ($existingRoom) {
                 // Audit Integritas Room Existing
                 if ((int) $existingRoom->penugasan_pembimbing_id !== (int) $penugasan->id ||
-                    $existingRoom->tahap !== 'proposal' ||
-                    (int) $existingRoom->pembimbing_ke !== 1
+                    $existingRoom->tahap !== $penugasan->tahap ||
+                    (int) $existingRoom->pembimbing_ke !== (int) $penugasan->pembimbing_ke
                 ) {
                     return $this->failTerminalConditionA(
                         $outbox,
@@ -440,8 +450,8 @@ class BchatProvisioningWorkerService
                 $newRoom->setConnection($connection);
                 $newRoom->room_uuid = (string) Str::uuid();
                 $newRoom->penugasan_pembimbing_id = $penugasan->id;
-                $newRoom->tahap = 'proposal';
-                $newRoom->pembimbing_ke = 1;
+                $newRoom->tahap = $penugasan->tahap;
+                $newRoom->pembimbing_ke = (int) $penugasan->pembimbing_ke;
                 $newRoom->current_sequence = 0;
                 $newRoom->status = 'PENDING_WELCOME_ACK';
                 $newRoom->current_epoch = 0;
@@ -632,7 +642,7 @@ class BchatProvisioningWorkerService
 
             $stalledEvents = BchatProvisioningOutbox::on($connection)
                 ->where('status', 'PROCESSING')
-                ->where('event_type', 'PROPOSAL_ROOM_PROVISION')
+                ->whereIn('event_type', self::SUPPORTED_EVENT_TYPES)
                 ->where('locked_at', '<=', $thresholdUtc)
                 ->orderBy('locked_at', 'asc')
                 ->limit(10)
@@ -695,6 +705,25 @@ class BchatProvisioningWorkerService
             (int) $claimed->generation_token,
             $connectionName
         );
+    }
+
+    /**
+     * Validasi kesesuaian tahap, nomor pembimbing, dan prasyarat SK terhadap tipe event outbox.
+     */
+    protected function isAssignmentMatchingOutboxEvent(PenugasanPembimbing $penugasan, string $eventType): bool
+    {
+        if ($eventType === 'PROPOSAL_ROOM_PROVISION') {
+            return $penugasan->tahap === 'proposal'
+                && (int) $penugasan->pembimbing_ke === 1;
+        }
+
+        if ($eventType === 'SKRIPSI_ROOM_PROVISION') {
+            return $penugasan->tahap === 'skripsi'
+                && in_array((int) $penugasan->pembimbing_ke, [1, 2], true)
+                && ! empty($penugasan->sk_dokumen_id);
+        }
+
+        return false;
     }
 
     /**

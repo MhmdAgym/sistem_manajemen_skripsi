@@ -53,10 +53,12 @@ export interface BchatMessageSentSignal {
 export interface BchatCommitPublishedSignal {
   room_uuid: string;
   commit_uuid: string;
+  commit_type?: 'ADD' | 'REMOVE';
   from_epoch: string | number;
   to_epoch: string | number;
   commit_hash: string;
   added_device_uuid: string | null;
+  removed_device_uuid?: string | null;
   created_at: string;
 }
 

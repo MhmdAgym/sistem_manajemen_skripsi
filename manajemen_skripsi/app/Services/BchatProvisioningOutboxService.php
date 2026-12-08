@@ -33,14 +33,45 @@ class BchatProvisioningOutboxService
         // 1. Guard Transaksi Aktif & Koneksi Database
         $this->assertActiveTransactionOnSameConnection($penugasan);
 
-        // 2. Domain Invariant Guards
+        // 2. Domain Invariant Guards khusus proposal
         $this->assertValidProposalAssignment($penugasan);
 
-        // 3. Pre-check Idempotensi Berdasarkan Relasi Unik (penugasan_pembimbing_id, event_type)
+        return $this->recordOutboxEventForType($penugasan, 'PROPOSAL_ROOM_PROVISION');
+    }
+
+    /**
+     * Catat event transactional outbox untuk provisioning room E2EE pada penugasan yang sah
+     * (mendukung tahap proposal Pembimbing 1 serta tahap skripsi Pembimbing 1 dan 2, termasuk pengganti).
+     *
+     * Wajib dieksekusi di dalam transaksi database akademik yang aktif.
+     *
+     * @throws LogicException
+     * @throws InvalidArgumentException
+     * @throws DomainException
+     * @throws QueryException
+     */
+    public function recordRoomProvisioningEvent(PenugasanPembimbing $penugasan): BchatProvisioningOutbox
+    {
+        $this->assertActiveTransactionOnSameConnection($penugasan);
+        $this->assertValidAssignment($penugasan);
+
+        $eventType = $penugasan->tahap === 'proposal'
+            ? 'PROPOSAL_ROOM_PROVISION'
+            : 'SKRIPSI_ROOM_PROVISION';
+
+        return $this->recordOutboxEventForType($penugasan, $eventType);
+    }
+
+    /**
+     * Persistensi atomik event outbox berdasarkan tipe event dengan guard idempotensi dan konkurensi.
+     */
+    protected function recordOutboxEventForType(PenugasanPembimbing $penugasan, string $eventType): BchatProvisioningOutbox
+    {
+        // Pre-check Idempotensi Berdasarkan Relasi Unik (penugasan_pembimbing_id, event_type)
         // Gunakan locking/current read untuk membaca data paling mutakhir di level REPEATABLE READ
         $existingEvent = BchatProvisioningOutbox::on($penugasan->getConnectionName())
             ->where('penugasan_pembimbing_id', $penugasan->id)
-            ->where('event_type', 'PROPOSAL_ROOM_PROVISION')
+            ->where('event_type', $eventType)
             ->lockForUpdate()
             ->first();
 
@@ -48,32 +79,27 @@ class BchatProvisioningOutboxService
             return $this->handleExistingEvent($existingEvent);
         }
 
-        // 4. Susun Payload Minimal (Reference Architecture)
         $payload = [
             'schema_version' => 1,
         ];
 
-        // 5. Buat UUID Event Menggunakan CSPRNG (RFC 4122 v4)
         $eventUuid = (string) Str::uuid();
 
-        // 6. Persistensi Event Outbox ke Database
         try {
             return BchatProvisioningOutbox::on($penugasan->getConnectionName())->create([
                 'event_uuid'              => $eventUuid,
                 'penugasan_pembimbing_id' => $penugasan->id,
-                'event_type'              => 'PROPOSAL_ROOM_PROVISION',
+                'event_type'              => $eventType,
                 'payload'                 => $payload,
                 'status'                  => 'PENDING',
                 'attempts'                => 0,
                 'generation_token'        => 1,
             ]);
         } catch (QueryException $e) {
-            // 7. Penanganan Concurrency Duplicate Key Hanya untuk Constraint uk_outbox_penugasan_event
             if ($this->isAssignmentEventDuplicateKeyViolation($e)) {
-                // Locking/current read untuk membaca state terkini committed row (menghindari snapshot usang pada REPEATABLE READ)
                 $concurrentEvent = BchatProvisioningOutbox::on($penugasan->getConnectionName())
                     ->where('penugasan_pembimbing_id', $penugasan->id)
-                    ->where('event_type', 'PROPOSAL_ROOM_PROVISION')
+                    ->where('event_type', $eventType)
                     ->lockForUpdate()
                     ->first();
 
@@ -81,8 +107,6 @@ class BchatProvisioningOutboxService
                     return $this->handleExistingEvent($concurrentEvent);
                 }
 
-                // Jika event tidak ditemukan (misalnya transaksi paralel pemenang melakukan rollback),
-                // lempar exception kegagalan integritas konkurensi (jangan mengembalikan event palsu/kosong)
                 throw new DomainException(
                     "Terdeteksi duplikasi antrean outbox pada penugasan [{$penugasan->id}], namun baris pemenang tidak dapat dimuat melalui locking read.",
                     409,
@@ -90,7 +114,6 @@ class BchatProvisioningOutboxService
                 );
             }
 
-            // Lempar kembali seluruh integrity conflict lain (UUID conflict, FK violation, dll)
             throw $e;
         }
     }
@@ -133,6 +156,24 @@ class BchatProvisioningOutboxService
     }
 
     /**
+     * Validasi domain invariant dasar penugasan pembimbing sebelum dicatat ke outbox.
+     */
+    protected function assertValidCommonAssignmentFields(PenugasanPembimbing $penugasan): void
+    {
+        if (!$penugasan->exists || empty($penugasan->id)) {
+            throw new InvalidArgumentException('Penugasan pembimbing belum disimpan ke database.');
+        }
+
+        if ($penugasan->status_penugasan !== 'AKTIF') {
+            throw new InvalidArgumentException("Penugasan pembimbing harus berstatus AKTIF (status saat ini: [{$penugasan->status_penugasan}]).");
+        }
+
+        if (empty($penugasan->skripsi_id) || empty($penugasan->dosen_id)) {
+            throw new InvalidArgumentException('Penugasan pembimbing tidak memiliki relasi skripsi atau dosen yang valid.');
+        }
+    }
+
+    /**
      * Validasi domain invariant penugasan pembimbing proposal.
      *
      * @param  PenugasanPembimbing  $penugasan
@@ -152,13 +193,36 @@ class BchatProvisioningOutboxService
             throw new InvalidArgumentException("Nomor pembimbing proposal wajib bernilai 1 (nilai saat ini: [{$penugasan->pembimbing_ke}]).");
         }
 
-        if ($penugasan->status_penugasan !== 'AKTIF') {
-            throw new InvalidArgumentException("Penugasan pembimbing harus berstatus AKTIF (status saat ini: [{$penugasan->status_penugasan}]).");
+        $this->assertValidCommonAssignmentFields($penugasan);
+    }
+
+    /**
+     * Validasi domain invariant penugasan pembimbing umum (proposal maupun skripsi).
+     *
+     * @throws InvalidArgumentException
+     */
+    protected function assertValidAssignment(PenugasanPembimbing $penugasan): void
+    {
+        $this->assertValidCommonAssignmentFields($penugasan);
+
+        if ($penugasan->tahap === 'proposal') {
+            if ((int) $penugasan->pembimbing_ke !== 1) {
+                throw new InvalidArgumentException("Nomor pembimbing proposal wajib bernilai 1 (nilai saat ini: [{$penugasan->pembimbing_ke}]).");
+            }
+            return;
         }
 
-        if (empty($penugasan->skripsi_id) || empty($penugasan->dosen_id)) {
-            throw new InvalidArgumentException('Penugasan pembimbing tidak memiliki relasi skripsi atau dosen yang valid.');
+        if ($penugasan->tahap === 'skripsi') {
+            if (!in_array((int) $penugasan->pembimbing_ke, [1, 2], true)) {
+                throw new InvalidArgumentException("Nomor pembimbing skripsi harus bernilai 1 atau 2 (nilai saat ini: [{$penugasan->pembimbing_ke}]).");
+            }
+            if (empty($penugasan->sk_dokumen_id)) {
+                throw new InvalidArgumentException('Penugasan pembimbing tahap skripsi wajib merujuk ke dokumen SK yang sah.');
+            }
+            return;
         }
+
+        throw new InvalidArgumentException("Tahap penugasan pembimbing tidak valid: [{$penugasan->tahap}].");
     }
 
     /**

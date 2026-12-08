@@ -47,6 +47,7 @@ import {
   fetchRoomDetail,
   getDeviceStatus,
   fetchPendingCommits,
+  BchatApiError,
 } from '@/lib/bchat/api/bchat-api-client';
 import type {
   BchatRoomSummary,
@@ -68,8 +69,10 @@ import {
   evaluateActiveRoomFoundState,
   shouldPollIncomingHistoryTransfers,
   checkAndInitiateMultiDeviceCommitRelayFlow,
+  initiateRemoveDeviceCommitRelayFlow,
   processPendingCommitRelayFlow,
   recoverActiveWelcomeFlow,
+  syncSubsequentCommitsFlow,
   BchatHandshakeCoordinatorError,
 } from '@/lib/bchat/handshake/bchat-handshake-coordinator';
 import type {
@@ -157,37 +160,49 @@ function formatMessageTime(dateStr?: string | null): string {
 export interface BchatProposalChatProps {
   initialRoomUuid?: string;
   onBack?: () => void;
+  embeddedInInbox?: boolean;
+  preloadedRooms?: BchatRoomSummary[];
+  preloadedDeviceUuid?: string | null;
+  hideSwitchRoomButton?: boolean;
 }
 
-export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChatProps) {
+export function BchatProposalChat({
+  initialRoomUuid,
+  onBack,
+  embeddedInInbox = false,
+  preloadedRooms,
+  preloadedDeviceUuid = null,
+  hideSwitchRoomButton = false,
+}: BchatProposalChatProps) {
   const router = useRouter();
   const { user } = useAuth({ middleware: 'auth' });
   const userRef = useRef(user);
   userRef.current = user;
+  const embeddedInInboxRef = useRef(embeddedInInbox);
+  embeddedInInboxRef.current = embeddedInInbox;
+  const preloadedRoomsRef = useRef(preloadedRooms);
+  preloadedRoomsRef.current = preloadedRooms;
+  const preloadedDeviceUuidRef = useRef(preloadedDeviceUuid);
+  preloadedDeviceUuidRef.current = preloadedDeviceUuid;
 
-  // Onboarding Gate
-  const [onboardingGate, setOnboardingGate] = useState<OnboardingGate>('ONBOARDING');
+  // Onboarding Gate (jika sudah lulus di Inbox parent, langsung PASSED)
+  const [onboardingGate, setOnboardingGate] = useState<OnboardingGate>(
+    embeddedInInbox && preloadedDeviceUuid ? 'PASSED' : 'ONBOARDING'
+  );
 
-  // State Multi-Advisee Room Selection (Dosen)
+  // State Multi-Room Selection (Proposal & Skripsi)
   const [selectedRoomUuid, setSelectedRoomUuid] = useState<string | null>(initialRoomUuid || null);
   const [availableProposalRooms, setAvailableProposalRooms] = useState<BchatRoomSummary[]>([]);
   const [isSelectingAdvisee, setIsSelectingAdvisee] = useState<boolean>(false);
-
-  // Sinkronkan selectedRoomUuid jika initialRoomUuid berubah dari luar (URL query param)
-  useEffect(() => {
-    if (initialRoomUuid) {
-      setSelectedRoomUuid(initialRoomUuid);
-      setIsSelectingAdvisee(false);
-    } else {
-      setSelectedRoomUuid(null);
-    }
-  }, [initialRoomUuid]);
+  const manualRoomSelectRef = useRef<boolean>(false);
 
   // State Room & Kredensial
-  const [deviceUuid, setDeviceUuid] = useState<string | null>(null);
+  const [deviceUuid, setDeviceUuid] = useState<string | null>(preloadedDeviceUuid || null);
   const [isDeviceModalOpen, setIsDeviceModalOpen] = useState<boolean>(false);
   const [roomSummary, setRoomSummary] = useState<BchatRoomSummary | null>(null);
   const [roomDetail, setRoomDetail] = useState<BchatRoomDetail | null>(null);
+  const activeRoomUuidRef = useRef<string | null>(null);
+  activeRoomUuidRef.current = roomSummary?.room_uuid ? roomSummary.room_uuid.toLowerCase() : null;
 
   // State History Transfer E2EE (Tahap 2B)
   const [isHistoryTransferModalOpen, setIsHistoryTransferModalOpen] = useState<boolean>(false);
@@ -196,7 +211,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
   // State Pesan & Input
   const [messages, setMessages] = useState<DecryptedMessageItem[]>([]);
   const [inputText, setInputText] = useState('');
-  const [isSending, setIsSending] = useState(false);
+  const [sendingSessionMap, setSendingSessionMap] = useState<Record<number, boolean>>({});
   const [sendError, setSendError] = useState<string | null>(null);
 
   // State Lampiran E2EE (Stage 4)
@@ -219,6 +234,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       }
     >
   >({});
+  const activeBlobUrlsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // State Koneksi & Status Real-Time
@@ -247,7 +263,13 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
   } | null>(null);
   const [hasLocalGroupState, setHasLocalGroupState] = useState<boolean>(false);
   const hasLocalGroupStateRef = useRef<boolean>(false);
+  const [isRemovedFromGroup, setIsRemovedFromGroup] = useState<boolean>(false);
+  const isRemovedFromGroupRef = useRef<boolean>(false);
   const [isTransitioningEpoch, setIsTransitioningEpoch] = useState<boolean>(false);
+  const [sessionDivergenceInfo, setSessionDivergenceInfo] = useState<{
+    reason: string;
+    canInitiateNewSession: boolean;
+  } | null>(null);
   const isTransitioningEpochRef = useRef<boolean>(false);
   const commitRelayInProgressRef = useRef<boolean>(false);
   const hasAttemptedRecoveryRef = useRef<boolean>(false);
@@ -270,6 +292,9 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
   const subscriberRef = useRef<BchatRealtimeSubscriber | null>(null);
   const fencingRef = useRef<FencingRpcInput | null>(null);
   const sessionIdRef = useRef(0);
+  const [activeSessionId, setActiveSessionId] = useState(0);
+  const isMountedRef = useRef(true);
+  const isSending = Boolean(sendingSessionMap[activeSessionId]);
 
   const scrollToBottom = useCallback((smooth = true) => {
     if (messagesEndRef.current) {
@@ -318,8 +343,66 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
   }, [messages, deviceUuid, roomSummary, connectionStatus, isUnrecoverableActiveRoom, initError]);
 
   // ---------------------------------------------------------------------------
-  // INISIALISASI PROTOKOL & PERSIAPAN SESI
+  // RESET STATE PRESENTASI PER-ROOM & INISIALISASI PROTOKOL
   // ---------------------------------------------------------------------------
+
+  const revokeComponentBlobUrls = useCallback(() => {
+    if (activeBlobUrlsRef.current.size === 0) return;
+    const urlsToRevoke = Array.from(activeBlobUrlsRef.current);
+    activeBlobUrlsRef.current.clear();
+    urlsToRevoke.forEach((url) => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Abaikan error revoke bila URL sudah dilepas oleh browser
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      revokeComponentBlobUrls();
+    };
+  }, [revokeComponentBlobUrls]);
+
+  const resetRoomPresentationState = useCallback(() => {
+    setMessages([]);
+    setInputText('');
+    setSendError(null);
+    setPendingFiles([]);
+    setAttachmentError(null);
+    setUploadProgress(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+    revokeComponentBlobUrls();
+    setDownloadStateMap({});
+    setIsHistoryTransferModalOpen(false);
+    setIncomingTransferRequest(null);
+    setInitError(null);
+    setRecoveryState(null);
+    setIsRetryingRecovery(false);
+    setWaitingState(null);
+    setIsUnrecoverableActiveRoom(false);
+    setUnrecoverableMode('NONE');
+    setPendingWelcomeRecoveryInfo(null);
+    setHasLocalGroupState(false);
+    hasLocalGroupStateRef.current = false;
+    setIsRemovedFromGroup(false);
+    isRemovedFromGroupRef.current = false;
+    setIsTransitioningEpoch(false);
+    isTransitioningEpochRef.current = false;
+    setSessionDivergenceInfo(null);
+    setIsInitiatingSession(false);
+    setSessionInitError(null);
+    setShowNewSessionConfirm(false);
+    setShowScrollBottom(false);
+    hasAttemptedRecoveryRef.current = false;
+    commitRelayInProgressRef.current = false;
+    handshakeInProgressRef.current = false;
+  }, [revokeComponentBlobUrls]);
 
   const initializeChatSession = useCallback(async () => {
     const currentUser = userRef.current;
@@ -327,132 +410,226 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
 
     sessionIdRef.current += 1;
     const currentSessionId = sessionIdRef.current;
+    setActiveSessionId(currentSessionId);
 
-    // Bersihkan timer polling sebelumnya jika masih aktif
+    // Bersihkan timer polling & saluran room sebelumnya sebelum memulai sesi baru
     if (pollingTimerRef.current) {
       clearInterval(pollingTimerRef.current);
       pollingTimerRef.current = null;
     }
+    if (messageSyncFallbackTimerRef.current) {
+      clearInterval(messageSyncFallbackTimerRef.current);
+      messageSyncFallbackTimerRef.current = null;
+    }
+    if (subscriberRef.current) {
+      subscriberRef.current.unsubscribe();
+      subscriberRef.current = null;
+    }
+    if (workerClientRef.current) {
+      workerClientRef.current.terminate();
+      workerClientRef.current = null;
+    }
 
     setConnectionStatus('INITIALIZING');
     setStatusDetail('Mendeteksi perangkat aktif...');
-    setInitError(null);
-    setWaitingState(null);
-    setIsUnrecoverableActiveRoom(false);
-    setUnrecoverableMode('NONE');
-    setPendingWelcomeRecoveryInfo(null);
-    setHasLocalGroupState(false);
-    hasAttemptedRecoveryRef.current = false;
-    setSessionInitError(null);
-    setShowNewSessionConfirm(false);
+    resetRoomPresentationState();
+    setRoomSummary(null);
+    setRoomDetail(null);
 
     try {
-      // 1. Ambil status perangkat akun login dari backend & resolusi perangkat lokal terikat user_id
-      let activeList: import('@/lib/bchat/api/bchat-api-types').BchatActiveDeviceInfo[] = [];
-      let backendStatusAvailable = false;
-      try {
-        const devStatusRes = await getDeviceStatus();
-        if (sessionIdRef.current !== currentSessionId) return;
-        activeList =
-          devStatusRes.data.active_devices ??
-          (devStatusRes.data.active_device ? [devStatusRes.data.active_device] : []);
-        backendStatusAvailable = true;
-      } catch {
-        // Jika backend tidak terjangkau sementara, gunakan fallback resolusi lokal berbasis user_id
-      }
-
-      const localDevice = await resolveActiveLocalDeviceForUser({
-        userId: currentUser.id,
-        backendActiveDeviceUuids: backendStatusAvailable
-          ? activeList.map((d) => d.device_uuid)
-          : undefined,
-      });
-      if (sessionIdRef.current !== currentSessionId) return;
-
-      if (!localDevice) {
-        // Perangkat belum terdaftar untuk akun ini — alihkan ke onboarding gate
-        setOnboardingGate('ONBOARDING');
+      // Dalam mode embedded Inbox dengan preloadedDeviceUuid yang sudah terverifikasi,
+      // hentikan lebih awal bila belum ada room terpilih agar tidak memanggil API/Worker.
+      const effectivePreSelectedUuid = selectedRoomUuid?.trim();
+      if (embeddedInInboxRef.current && !effectivePreSelectedUuid) {
+        if (preloadedDeviceUuidRef.current) {
+          setDeviceUuid(preloadedDeviceUuidRef.current);
+          setOnboardingGate('PASSED');
+        }
+        setIsSelectingAdvisee(false);
+        setConnectionStatus('CONNECTED');
+        setStatusDetail('Pilih ruang bimbingan mahasiswa.');
         return;
       }
-      const activeDevUuid = localDevice.deviceUuid;
-      setDeviceUuid(activeDevUuid);
 
-      // 1b. Verifikasi kecocokan eksak & status kepercayaan perangkat aktif di backend (tanpa fallback UUID lain)
-      if (backendStatusAvailable) {
-        const matched = activeList.find(
-          (d) => d.device_uuid.toLowerCase() === activeDevUuid.toLowerCase()
-        );
+      // 1. Ambil status perangkat akun login dari backend & resolusi perangkat lokal terikat user_id
+      let activeDevUuid = preloadedDeviceUuidRef.current?.trim() || null;
+      let activeList: import('@/lib/bchat/api/bchat-api-types').BchatActiveDeviceInfo[] = [];
+      let eligibleSources: import('@/lib/bchat/api/bchat-api-types').BchatActiveDeviceInfo[] = [];
 
-        if (!matched) {
+      if (activeDevUuid && embeddedInInboxRef.current) {
+        setDeviceUuid(activeDevUuid);
+        setOnboardingGate('PASSED');
+        try {
+          const devStatusRes = await getDeviceStatus();
+          if (sessionIdRef.current !== currentSessionId) return;
+          activeList =
+            devStatusRes.data.active_devices ??
+            (devStatusRes.data.active_device ? [devStatusRes.data.active_device] : []);
+          eligibleSources = activeList.filter(
+            (d) =>
+              d.device_uuid.toLowerCase() !== activeDevUuid!.toLowerCase() &&
+              d.status === 'ACTIVE' &&
+              d.is_trusted === true
+          );
+          setHasTransferSourceDevices(eligibleSources.length > 0);
+        } catch {
+          // Non-fatal: history transfer source check bersifat sekunder saat device sudah terverifikasi Inbox
+        }
+      } else {
+        let backendStatusAvailable = false;
+        try {
+          const devStatusRes = await getDeviceStatus();
+          if (sessionIdRef.current !== currentSessionId) return;
+          activeList =
+            devStatusRes.data.active_devices ??
+            (devStatusRes.data.active_device ? [devStatusRes.data.active_device] : []);
+          backendStatusAvailable = true;
+        } catch {
+          // Jika backend tidak terjangkau sementara, gunakan fallback resolusi lokal berbasis user_id
+        }
+
+        const localDevice = await resolveActiveLocalDeviceForUser({
+          userId: currentUser.id,
+          backendActiveDeviceUuids: backendStatusAvailable
+            ? activeList.map((d) => d.device_uuid)
+            : undefined,
+        });
+        if (sessionIdRef.current !== currentSessionId) return;
+
+        if (!localDevice) {
+          // Perangkat belum terdaftar untuk akun ini — alihkan ke onboarding gate
           setOnboardingGate('ONBOARDING');
           return;
         }
+        activeDevUuid = localDevice.deviceUuid;
+        setDeviceUuid(activeDevUuid);
 
-        if (matched.is_trusted === false) {
-          setOnboardingGate('PAIRING');
-          return;
+        // 1b. Verifikasi kecocokan eksak & status kepercayaan perangkat aktif di backend (tanpa fallback UUID lain)
+        if (backendStatusAvailable) {
+          const matched = activeList.find(
+            (d) => d.device_uuid.toLowerCase() === activeDevUuid!.toLowerCase()
+          );
+
+          if (!matched) {
+            setOnboardingGate('ONBOARDING');
+            return;
+          }
+
+          if (matched.is_trusted === false) {
+            setOnboardingGate('PAIRING');
+            return;
+          }
         }
+
+        eligibleSources = activeList.filter(
+          (d) =>
+            d.device_uuid.toLowerCase() !== activeDevUuid!.toLowerCase() &&
+            d.status === 'ACTIVE' &&
+            d.is_trusted === true
+        );
+        setHasTransferSourceDevices(eligibleSources.length > 0);
+
+        setOnboardingGate('PASSED');
       }
 
-      const eligibleSources = activeList.filter(
-        (d) =>
-          d.device_uuid.toLowerCase() !== activeDevUuid.toLowerCase() &&
-          d.status === 'ACTIVE' &&
-          d.is_trusted === true
-      );
-      setHasTransferSourceDevices(eligibleSources.length > 0);
+      // 2. Ambil Daftar Room B-CHAT dari cache Inbox atau REST API
+      let allRooms: BchatRoomSummary[];
+      const cachedRooms = preloadedRoomsRef.current;
+      if (embeddedInInboxRef.current && Array.isArray(cachedRooms) && cachedRooms.length > 0) {
+        allRooms = cachedRooms;
+      } else {
+        setStatusDetail('Mengambil data ruang bimbingan...');
+        const roomsRes = await fetchRooms(activeDevUuid);
+        if (sessionIdRef.current !== currentSessionId) return;
+        allRooms = roomsRes.data || [];
+      }
+      const supportedRooms = allRooms.filter((r) => {
+        const normalizedStage = (r.tahap || '').trim().toLowerCase();
+        return normalizedStage === 'proposal' || normalizedStage === 'skripsi';
+      });
+      setAvailableProposalRooms(supportedRooms);
 
-      setOnboardingGate('PASSED');
-
-      // 2. Ambil Daftar Room B-CHAT dari REST API
-      setStatusDetail('Mengambil data ruang bimbingan...');
-      const roomsRes = await fetchRooms();
-      if (sessionIdRef.current !== currentSessionId) return;
-      const allRooms = roomsRes.data || [];
-      const proposalRooms = allRooms.filter((r) => r.tahap?.toLowerCase() === 'proposal');
-      setAvailableProposalRooms(proposalRooms);
-
-      // Resolusi target room berdasarkan parameter eksplisit atau seleksi
-      const effectiveRoomUuid = selectedRoomUuid || initialRoomUuid;
+      // Resolusi target room berdasarkan state sinkronisasi (?room=) atau seleksi aman
+      const effectiveRoomUuid = selectedRoomUuid?.trim();
       let targetRoom: BchatRoomSummary | undefined;
 
       if (effectiveRoomUuid) {
+        manualRoomSelectRef.current = false;
+
         // Validasi format UUID kanonis
-        const trimmedUuid = effectiveRoomUuid.trim();
-        if (!CANONICAL_UUID_REGEX.test(trimmedUuid)) {
+        if (!CANONICAL_UUID_REGEX.test(effectiveRoomUuid.toLowerCase())) {
           setConnectionStatus('ERROR');
           setInitError('Format ID ruang obrolan tidak valid. Akses ditolak.');
           return;
         }
 
-        // Cari room dengan UUID yang sama secara case-insensitive
-        targetRoom = allRooms.find(
-          (r) => r.room_uuid.toLowerCase() === trimmedUuid.toLowerCase()
+        // Cari room dengan UUID yang sama secara case-insensitive pada daftar supportedRooms milik user
+        targetRoom = supportedRooms.find(
+          (r) => r.room_uuid.toLowerCase() === effectiveRoomUuid.toLowerCase()
         );
 
         if (!targetRoom) {
-          // FAIL-CLOSED: JANGAN PERNAH fallback ke allRooms[0] atau room lain!
+          // FAIL-CLOSED: JANGAN PERNAH fallback otomatis ke Proposal Room atau room lain!
           setConnectionStatus('ERROR');
           setInitError(
-            'Ruang obrolan tidak ditemukan atau Anda tidak memiliki akses ke bimbingan mahasiswa ini.'
+            'Ruang obrolan tidak ditemukan atau Anda tidak memiliki akses ke ruang bimbingan ini.'
           );
           return;
         }
+      } else if (embeddedInInboxRef.current) {
+        setIsSelectingAdvisee(false);
+        setConnectionStatus('CONNECTED');
+        return;
+      } else if (manualRoomSelectRef.current) {
+        if (supportedRooms.length > 0) {
+          setIsSelectingAdvisee(true);
+          setConnectionStatus('CONNECTED');
+          return;
+        }
+        manualRoomSelectRef.current = false;
+        setConnectionStatus('ERROR');
+        setInitError(
+          'Tidak ditemukan ruang obrolan bimbingan yang aktif. Pastikan penugasan pembimbing Anda telah disetujui.'
+        );
+        return;
       } else {
-        // initialRoomUuid TIDAK tersedia
-        if (proposalRooms.length === 1) {
-          // Hanya ada 1 room Proposal -> pilih otomatis
+        // initialRoomUuid & selectedRoomUuid tidak tersedia
+        const proposalRooms = supportedRooms.filter(
+          (r) => (r.tahap || '').trim().toLowerCase() === 'proposal'
+        );
+
+        if (currentUser.role === 'dosen') {
+          // Untuk dosen tanpa ?room=, JANGAN auto-open satu Proposal Room bila ada banyak room;
+          // hanya auto-open jika memang hanya ada tepat 1 room total.
+          if (supportedRooms.length === 1) {
+            targetRoom = supportedRooms[0];
+          } else if (supportedRooms.length > 1) {
+            setIsSelectingAdvisee(true);
+            setConnectionStatus('CONNECTED');
+            return;
+          } else {
+            setConnectionStatus('ERROR');
+            setInitError(
+              'Tidak ditemukan ruang obrolan bimbingan yang aktif. Pastikan penugasan pembimbing Anda telah disetujui.'
+            );
+            return;
+          }
+        } else if (proposalRooms.length === 1) {
+          // Backward compatibility halaman mahasiswa: tetap buka Proposal Room tunggal secara default
           targetRoom = proposalRooms[0];
-        } else if (proposalRooms.length > 1) {
-          // Ada beberapa room Proposal -> tampilkan pemilih mahasiswa (Advisee Selector)
+        } else if (proposalRooms.length === 0 && supportedRooms.length === 1) {
+          // Mahasiswa hanya memiliki 1 ruang Skripsi aktif
+          targetRoom = supportedRooms[0];
+        } else if (supportedRooms.length > 1) {
+          // Terdapat lebih dari satu room tanpa pilihan eksplisit -> tampilkan selector
           setIsSelectingAdvisee(true);
           setConnectionStatus('CONNECTED');
           return;
         } else {
-          // Tidak ada room Proposal sama sekali
+          // Tidak ada room Proposal/Skripsi yang aktif
           setConnectionStatus('ERROR');
           setInitError(
-            'Tidak ditemukan ruang obrolan bimbingan Proposal yang aktif. Pastikan penugasan pembimbing Anda telah disetujui.'
+            'Tidak ditemukan ruang obrolan bimbingan yang aktif. Pastikan penugasan pembimbing Anda telah disetujui.'
           );
           return;
         }
@@ -465,7 +642,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       setStatusDetail('Mengambil status ruang obrolan...');
       let detailRes;
       try {
-        detailRes = await fetchRoomDetail(roomUuid);
+        detailRes = await fetchRoomDetail(roomUuid, activeDevUuid);
       } catch (apiErr: any) {
         if (sessionIdRef.current !== currentSessionId) return;
         setConnectionStatus('ERROR');
@@ -556,7 +733,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             return;
           }
           try {
-            const checkRes = await fetchRoomDetail(roomUuid);
+            const checkRes = await fetchRoomDetail(roomUuid, activeDevUuid);
             if (sessionIdRef.current !== currentSessionId) return;
             const updated = checkRes.data;
 
@@ -634,7 +811,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             if (sessionIdRef.current !== currentSessionId) return;
 
             // Refresh status room setelah publikasi Welcome
-            const refreshedDetail = await fetchRoomDetail(roomUuid);
+            const refreshedDetail = await fetchRoomDetail(roomUuid, activeDevUuid);
             if (sessionIdRef.current !== currentSessionId) return;
             currentDetail = refreshedDetail.data;
             setRoomDetail(currentDetail);
@@ -697,7 +874,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             if (sessionIdRef.current !== currentSessionId) return;
 
             // Refresh status room setelah ACK terkirim
-            const refreshedDetail = await fetchRoomDetail(roomUuid);
+            const refreshedDetail = await fetchRoomDetail(roomUuid, activeDevUuid);
             if (sessionIdRef.current !== currentSessionId) return;
             currentDetail = refreshedDetail.data;
             setRoomDetail(currentDetail);
@@ -828,7 +1005,55 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
           outboxMessages,
         });
 
-        if (foundDecision.action === 'AWAIT_PARTNER_SESSION_ACK') {
+        if (foundDecision.action === 'COMPLETE_PENDING_SESSION_WELCOME_ACK') {
+          setStatusDetail(`Memproses Welcome sesi baru Generasi #${foundDecision.generationNumber}...`);
+          try {
+            await completePendingSessionHandshakeFlow(
+              workerClient,
+              roomUuid,
+              activeDevUuid,
+              {
+                fencing,
+                userId: Number(currentUser.id),
+                expectedSessionUuid: foundDecision.sessionUuid,
+              }
+            );
+            const refreshedDetailRes = await fetchRoomDetail(roomUuid, activeDevUuid);
+            if (sessionIdRef.current !== currentSessionId) return;
+            currentDetail = refreshedDetailRes.data;
+            setRoomDetail(currentDetail);
+            restoreRes = await workerClient.restoreGroupState({
+              roomUuid,
+              deviceUuid: activeDevUuid,
+              fencing,
+            });
+            if (sessionIdRef.current !== currentSessionId) return;
+
+            const activeUuidAfterAck = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
+            const restoredUuidAfterAck = restoreRes.sessionUuid?.toLowerCase() ?? null;
+            if (
+              restoreRes.status !== 'FOUND' ||
+              String(restoreRes.epoch) !== '1' ||
+              (restoredUuidAfterAck && activeUuidAfterAck && restoredUuidAfterAck !== activeUuidAfterAck)
+            ) {
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setSessionDivergenceInfo({
+                reason: 'Sinkronisasi GroupState sesi baru belum konsisten setelah Welcome ACK.',
+                canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+              });
+              return;
+            }
+          } catch (ackErr: any) {
+            setHasLocalGroupState(false);
+            hasLocalGroupStateRef.current = false;
+            setSessionDivergenceInfo({
+              reason: ackErr?.message || 'Gagal menyelesaikan Welcome ACK sesi baru.',
+              canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+            });
+            return;
+          }
+        } else if (foundDecision.action === 'AWAIT_PARTNER_SESSION_ACK') {
           setHasLocalGroupState(false);
           setWaitingState({
             type: 'AWAIT_PARTNER_ACK',
@@ -866,45 +1091,271 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
           return;
         }
 
-        setHasLocalGroupState(true);
-        hasLocalGroupStateRef.current = true;
+        let localEpoch = parseInt(String(restoreRes.epoch), 10);
+        const serverEpoch = parseInt(String(currentDetail.current_epoch), 10);
+        let activeSessionUuid = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
+        let restoredSessionUuid = restoreRes.sessionUuid?.toLowerCase() ?? null;
+        const hasSessionMismatch = Boolean(
+          restoredSessionUuid && activeSessionUuid && restoredSessionUuid !== activeSessionUuid
+        );
 
-        // Periksa apakah terdapat transisi Commit Relay Opsi B yang sedang berlangsung
-        try {
-          const pendingCommitsRes = await fetchPendingCommits(roomUuid, activeDevUuid);
-          const pendingCommits = pendingCommitsRes.data || [];
-          const activeTransition = pendingCommits.find((c) => c.status === 'PENDING_ACKS');
-          if (activeTransition) {
-            setIsTransitioningEpoch(true);
-            await processPendingCommitRelayFlow(
-              workerClient,
-              roomUuid,
-              activeDevUuid,
-              { fencing, activeSessionUuid: currentDetail.active_session?.session_uuid, userId: Number(currentUser.id) }
+        // Bila GroupState sesi aktif saat ini sudah berstatus removedFromGroup, hentikan pengiriman & handshake
+        // tetapi pertahankan pemuatan riwayat lokal terenkripsi (Read-Only).
+        if (restoreRes.groupActiveStateKind === 'removedFromGroup' && !hasSessionMismatch) {
+          setIsRemovedFromGroup(true);
+          isRemovedFromGroupRef.current = true;
+          setHasLocalGroupState(false);
+          hasLocalGroupStateRef.current = false;
+          setIsTransitioningEpoch(false);
+          setSessionDivergenceInfo(null);
+          setStatusDetail('Perangkat ini telah dicabut dari sesi B-CHAT aktif');
+        } else {
+          setIsRemovedFromGroup(false);
+          isRemovedFromGroupRef.current = false;
+
+        // Jika terjadi ketidakcocokan sesi atau epoch, periksa terlebih dahulu apakah ada Welcome
+        // Commit Relay (PENDING_ACKS atau ACTIVE) yang menargetkan perangkat ini agar dapat bergabung.
+        let isDiverged = false;
+        let divergenceReason = '';
+
+        if (hasSessionMismatch || (!isNaN(localEpoch) && !isNaN(serverEpoch) && localEpoch !== serverEpoch)) {
+          try {
+            const commitCheckRes = await fetchPendingCommits(roomUuid, activeDevUuid, undefined, true);
+            const allRoomCommits = commitCheckRes.data || [];
+            const pendingRelayForMe = allRoomCommits.find(
+              (c) =>
+                c.status === 'PENDING_ACKS' &&
+                c.added_device_uuid?.toLowerCase() === activeDevUuid.toLowerCase()
             );
-          } else {
-            // Jika tidak ada transisi berjalan, cek apakah ada perangkat kedua terverifikasi yang perlu di-relay (Opsi B)
-            if (!commitRelayInProgressRef.current) {
-              commitRelayInProgressRef.current = true;
-              checkAndInitiateMultiDeviceCommitRelayFlow(
+            const activeRelayForMe = allRoomCommits.find(
+              (c) =>
+                c.status === 'ACTIVE' &&
+                c.added_device_uuid?.toLowerCase() === activeDevUuid.toLowerCase() &&
+                !!(c as any).welcome_wire_base64
+            );
+
+            if (pendingRelayForMe) {
+              setStatusDetail('Memproses Welcome Commit Relay untuk sinkronisasi sesi aktif...');
+              const relayRes = await processPendingCommitRelayFlow(
                 workerClient,
                 roomUuid,
                 activeDevUuid,
-                { fencing, userId: Number(currentUser.id) }
-              ).then((initResult) => {
-                if (initResult.initiated) {
-                  setIsTransitioningEpoch(true);
-                  setStatusDetail('Menerbitkan transisi penambahan perangkat multi-device (MLS Commit)...');
+                { fencing, activeSessionUuid: currentDetail.active_session?.session_uuid, userId: Number(currentUser.id) }
+              );
+              if (relayRes.processed) {
+                const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                if (refreshed?.data && sessionIdRef.current === currentSessionId) {
+                  currentDetail = refreshed.data;
+                  setRoomDetail(currentDetail);
+                  activeSessionUuid = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
                 }
-              }).catch((_initErr) => {
-                // Abaikan kesalahan inisiasi jika prasyarat belum terpenuhi
-              }).finally(() => {
-                commitRelayInProgressRef.current = false;
-              });
+                restoreRes = await workerClient.restoreGroupState({
+                  roomUuid,
+                  deviceUuid: activeDevUuid,
+                  fencing,
+                });
+                localEpoch = restoreRes.status === 'FOUND' ? parseInt(String(restoreRes.epoch), 10) : NaN;
+                restoredSessionUuid = restoreRes.status === 'FOUND' ? (restoreRes.sessionUuid?.toLowerCase() ?? null) : null;
+              }
+            } else if (activeRelayForMe && (hasSessionMismatch || !restoredSessionUuid)) {
+              const recRes = await recoverActiveWelcomeFlow(
+                workerClient,
+                roomUuid,
+                activeDevUuid,
+                {
+                  fencing,
+                  activeSessionUuid: currentDetail.active_session?.session_uuid,
+                  expectedEpoch: parseInt(String(currentDetail.current_epoch), 10),
+                }
+              );
+              if (recRes.recovered) {
+                const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                if (refreshed?.data && sessionIdRef.current === currentSessionId) {
+                  currentDetail = refreshed.data;
+                  setRoomDetail(currentDetail);
+                  activeSessionUuid = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
+                }
+                restoreRes = await workerClient.restoreGroupState({
+                  roomUuid,
+                  deviceUuid: activeDevUuid,
+                  fencing,
+                });
+                localEpoch = restoreRes.status === 'FOUND' ? parseInt(String(restoreRes.epoch), 10) : NaN;
+                restoredSessionUuid = restoreRes.status === 'FOUND' ? (restoreRes.sessionUuid?.toLowerCase() ?? null) : null;
+              }
             }
+          } catch (relayCheckErr: any) {
+            console.warn('[B-CHAT] Pemeriksaan Welcome Commit Relay lintas sesi:', relayCheckErr?.message);
           }
-        } catch {
-          // Abaikan kegagalan jaringan awal
+        }
+
+        const updatedServerEpoch = parseInt(String(currentDetail.current_epoch), 10);
+        const stillHasSessionMismatch = Boolean(
+          restoredSessionUuid && activeSessionUuid && restoredSessionUuid !== activeSessionUuid
+        );
+
+        if (stillHasSessionMismatch) {
+          isDiverged = true;
+          divergenceReason =
+            'Perangkat ini masih menyimpan GroupState dari generasi sesi sebelumnya. Diperlukan sinkronisasi atau rotasi sesi aman generasi baru.';
+        } else if (!isNaN(localEpoch) && !isNaN(updatedServerEpoch) && updatedServerEpoch > localEpoch) {
+          // 1. Periksa apakah Worker GroupState lokal tertinggal di belakang epoch aktif server
+          setIsTransitioningEpoch(true);
+          setStatusDetail(`Menyelaraskan epoch MLS (${localEpoch} -> ${updatedServerEpoch})...`);
+          try {
+            const syncRes = await syncSubsequentCommitsFlow(
+              workerClient,
+              roomUuid,
+              activeDevUuid,
+              localEpoch,
+              {
+                fencing,
+                activeSessionUuid: currentDetail.active_session?.session_uuid,
+                targetEpoch: updatedServerEpoch,
+              }
+            );
+            if (syncRes.synced && syncRes.finalEpoch === updatedServerEpoch) {
+              localEpoch = syncRes.finalEpoch;
+              const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+              if (refreshed?.data && sessionIdRef.current === currentSessionId) {
+                currentDetail = refreshed.data;
+                setRoomDetail(currentDetail);
+              }
+              restoreRes = await workerClient.restoreGroupState({
+                roomUuid,
+                deviceUuid: activeDevUuid,
+                fencing,
+              });
+              localEpoch = restoreRes.status === 'FOUND' ? parseInt(String(restoreRes.epoch), 10) : NaN;
+            } else if (syncRes.selfRemoved) {
+              setIsRemovedFromGroup(true);
+              isRemovedFromGroupRef.current = true;
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setStatusDetail('Perangkat ini telah dicabut dari sesi B-CHAT aktif');
+            } else {
+              isDiverged = true;
+              divergenceReason =
+                syncRes.reason ||
+                `Gagal menyelaraskan epoch lokal [${localEpoch}] ke epoch server [${updatedServerEpoch}].`;
+            }
+          } catch (syncErr: any) {
+            isDiverged = true;
+            divergenceReason = syncErr?.message || 'Gagal menyelaraskan epoch MLS dengan server.';
+          } finally {
+            setIsTransitioningEpoch(false);
+          }
+        } else if (!isNaN(localEpoch) && !isNaN(updatedServerEpoch) && localEpoch > updatedServerEpoch) {
+          isDiverged = true;
+          divergenceReason = `Epoch MLS lokal [${localEpoch}] melebihi epoch aktif server [${updatedServerEpoch}] (kemungkinan commit sebelumnya dibatalkan). Diperlukan sesi aman generasi baru.`;
+        }
+
+        if (isRemovedFromGroupRef.current) {
+          setHasLocalGroupState(false);
+          hasLocalGroupStateRef.current = false;
+        } else if (isDiverged) {
+          setHasLocalGroupState(false);
+          hasLocalGroupStateRef.current = false;
+          setIsTransitioningEpoch(false);
+          setSessionDivergenceInfo({
+            reason: divergenceReason,
+            canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+          });
+        } else {
+          setHasLocalGroupState(true);
+          hasLocalGroupStateRef.current = true;
+          setSessionDivergenceInfo(null);
+
+          // 2. Periksa apakah terdapat transisi Commit Relay Opsi B atau eviksi perangkat tertunda
+          try {
+            const pendingCommitsRes = await fetchPendingCommits(roomUuid, activeDevUuid);
+            const pendingCommits = pendingCommitsRes.data || [];
+            const activeTransition = pendingCommits.find((c) => c.status === 'PENDING_ACKS');
+            if (activeTransition) {
+              setIsTransitioningEpoch(true);
+              const procRes = await processPendingCommitRelayFlow(
+                workerClient,
+                roomUuid,
+                activeDevUuid,
+                { fencing, activeSessionUuid: currentDetail.active_session?.session_uuid, userId: Number(currentUser.id) }
+              );
+              if (procRes.selfRemoved) {
+                setIsRemovedFromGroup(true);
+                isRemovedFromGroupRef.current = true;
+                setHasLocalGroupState(false);
+                hasLocalGroupStateRef.current = false;
+                setIsTransitioningEpoch(false);
+                setStatusDetail('Perangkat ini telah dicabut dari sesi B-CHAT aktif');
+              } else if (procRes.isComplete || procRes.status === 'ACTIVE') {
+                setIsTransitioningEpoch(false);
+              } else if (!procRes.processed) {
+                setIsTransitioningEpoch(false);
+                if (procRes.reason?.startsWith('LOCAL_EPOCH_MISMATCH')) {
+                  setHasLocalGroupState(false);
+                  hasLocalGroupStateRef.current = false;
+                  setSessionDivergenceInfo({
+                    reason: `State MLS lokal tidak cocok dengan transisi commit aktif (${procRes.reason}).`,
+                    canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+                  });
+                }
+              }
+            } else {
+              const pendingRemoveEviction = (currentDetail.pending_evictions ?? []).find(
+                (ev) => ev.resolution_mode === 'PENDING_REMOVE_COMMIT'
+              );
+              if (pendingRemoveEviction && !commitRelayInProgressRef.current) {
+                commitRelayInProgressRef.current = true;
+                initiateRemoveDeviceCommitRelayFlow(
+                  workerClient,
+                  roomUuid,
+                  activeDevUuid,
+                  pendingRemoveEviction,
+                  { fencing }
+                )
+                  .then(async (removeRes) => {
+                    if (removeRes.selfRemoved) {
+                      setIsRemovedFromGroup(true);
+                      isRemovedFromGroupRef.current = true;
+                      setHasLocalGroupState(false);
+                      hasLocalGroupStateRef.current = false;
+                    } else if (removeRes.initiated) {
+                      setIsTransitioningEpoch(true);
+                      setStatusDetail('Mengeluarkan perangkat yang dicabut (MLS Remove Commit)...');
+                    } else if (removeRes.requiresFallback) {
+                      const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                      if (refreshed?.data && sessionIdRef.current === currentSessionId) {
+                        setRoomDetail(refreshed.data);
+                      }
+                    }
+                  })
+                  .catch(() => {})
+                  .finally(() => {
+                    commitRelayInProgressRef.current = false;
+                  });
+              } else if (!currentDetail.eviction_gate?.has_blocking_eviction && !commitRelayInProgressRef.current) {
+                // Jika tidak ada transisi berjalan & tidak ada eviksi memblokir, cek penambahan perangkat multi-device
+                commitRelayInProgressRef.current = true;
+                checkAndInitiateMultiDeviceCommitRelayFlow(
+                  workerClient,
+                  roomUuid,
+                  activeDevUuid,
+                  { fencing, userId: Number(currentUser.id) }
+                ).then((initResult) => {
+                  if (initResult.initiated) {
+                    setIsTransitioningEpoch(true);
+                    setStatusDetail('Menerbitkan transisi penambahan perangkat multi-device (MLS Commit)...');
+                  }
+                }).catch((_initErr) => {
+                  // Abaikan kesalahan inisiasi jika prasyarat belum terpenuhi
+                }).finally(() => {
+                  commitRelayInProgressRef.current = false;
+                });
+              }
+            }
+          } catch {
+            // Abaikan kegagalan jaringan awal
+          }
+        }
         }
       } else if (restoreRes.status === 'NOT_FOUND') {
         // Periksa apakah terdapat Welcome dari Commit Relay Opsi B yang menargetkan perangkat ini
@@ -1010,7 +1461,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               if (sessionIdRef.current !== currentSessionId) return;
 
               // Refresh detail room dan restore GroupState yang baru dipersistensikan
-              const refreshed = await fetchRoomDetail(roomUuid);
+              const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid);
               if (sessionIdRef.current !== currentSessionId) return;
               currentDetail = refreshed.data;
               setRoomDetail(currentDetail);
@@ -1201,6 +1652,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         },
         onCommitPublished: async (_signal) => {
           if (sessionIdRef.current !== currentSessionId) return;
+          if (isRemovedFromGroupRef.current) return;
           setIsTransitioningEpoch(true);
           try {
             const relayRes = await processPendingCommitRelayFlow(
@@ -1209,19 +1661,44 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               activeDevUuid,
               { fencing, activeSessionUuid, userId: Number(currentUser.id) }
             );
+            if (relayRes.selfRemoved) {
+              setIsRemovedFromGroup(true);
+              isRemovedFromGroupRef.current = true;
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setIsTransitioningEpoch(false);
+              setSessionDivergenceInfo(null);
+              setStatusDetail('Perangkat ini telah dikeluarkan dari grup melalui Remove Commit');
+              subscriberRef.current?.unsubscribe();
+              return;
+            }
             if (relayRes.processed) {
               if (relayRes.isComplete || relayRes.status === 'ACTIVE') {
                 setIsTransitioningEpoch(false);
                 setHasLocalGroupState(true);
                 hasLocalGroupStateRef.current = true;
-                const refreshed = await fetchRoomDetail(roomUuid).catch(() => null);
+                setSessionDivergenceInfo(null);
+                const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
                 if (refreshed?.data && sessionIdRef.current === currentSessionId) {
                   setRoomDetail(refreshed.data);
                 }
+                if (relayRes.type === 'WELCOME_ACK') {
+                  initializeChatSession();
+                }
+              }
+            } else {
+              setIsTransitioningEpoch(false);
+              if (relayRes.reason?.startsWith('LOCAL_EPOCH_MISMATCH')) {
+                setHasLocalGroupState(false);
+                hasLocalGroupStateRef.current = false;
+                setSessionDivergenceInfo({
+                  reason: `Perangkat menerima commit baru namun state lokal tidak selaras (${relayRes.reason}).`,
+                  canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
+                });
               }
             }
           } catch (_err: any) {
-            // Abaikan kesalahan sinyal Commit jika terjadi gangguan jaringan transien
+            setIsTransitioningEpoch(false);
           }
         },
         onMessageDecrypted: (newMsg: DecryptedMessageItem) => {
@@ -1309,55 +1786,141 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       setConnectionStatus('ERROR');
       setInitError(err?.message || 'Gagal menyiapkan sesi obrolan E2EE.');
     }
-  }, [initialRoomUuid, selectedRoomUuid, scrollToBottom]);
+  }, [selectedRoomUuid, scrollToBottom, resetRoomPresentationState]);
 
-  // Handler Pemilihan Mahasiswa Bimbingan (Multi-Advisee)
+  const teardownActiveRoomTransport = useCallback(() => {
+    sessionIdRef.current += 1;
+    if (isMountedRef.current) {
+      setActiveSessionId(sessionIdRef.current);
+    }
+    if (pollingTimerRef.current) {
+      clearInterval(pollingTimerRef.current);
+      pollingTimerRef.current = null;
+    }
+    if (messageSyncFallbackTimerRef.current) {
+      clearInterval(messageSyncFallbackTimerRef.current);
+      messageSyncFallbackTimerRef.current = null;
+    }
+    if (subscriberRef.current) {
+      subscriberRef.current.unsubscribe();
+      subscriberRef.current = null;
+    }
+    if (workerClientRef.current) {
+      workerClientRef.current.terminate();
+      workerClientRef.current = null;
+    }
+  }, []);
+
+  // Handler Pemilihan Ruang Bimbingan (Proposal & Skripsi)
   const handleSelectAdvisee = (chosenRoomUuid: string) => {
+    const normalizedUuid = chosenRoomUuid.trim();
+    manualRoomSelectRef.current = false;
+    teardownActiveRoomTransport();
     setIsSelectingAdvisee(false);
-    setInitError(null);
-    setSelectedRoomUuid(chosenRoomUuid);
+    resetRoomPresentationState();
     setRoomSummary(null);
     setRoomDetail(null);
-    setMessages([]);
-    router.push(`?room=${encodeURIComponent(chosenRoomUuid)}`);
+    setSelectedRoomUuid(normalizedUuid);
+    router.push(`?room=${encodeURIComponent(normalizedUuid)}`);
   };
 
   const handleSwitchAdvisee = () => {
+    manualRoomSelectRef.current = true;
+    teardownActiveRoomTransport();
     setIsSelectingAdvisee(true);
+    resetRoomPresentationState();
     setSelectedRoomUuid(null);
     setRoomSummary(null);
     setRoomDetail(null);
-    setMessages([]);
     router.push('?');
   };
+
+  const handleHistoryTransferSuccess = useCallback(
+    async (
+      expectedRoomUuid: string,
+      expectedSessionId: number,
+      currentDevUuid: string,
+      includeSubscriberSync: boolean
+    ) => {
+      const normalizedExpectedRoom = expectedRoomUuid.toLowerCase();
+      const isSameActiveRoom = () =>
+        isMountedRef.current &&
+        sessionIdRef.current === expectedSessionId &&
+        activeRoomUuidRef.current === normalizedExpectedRoom;
+
+      try {
+        const freshHistory = await loadEncryptedHistory(currentDevUuid, expectedRoomUuid);
+        if (!isSameActiveRoom()) return;
+
+        setMessages(freshHistory);
+        if (includeSubscriberSync && subscriberRef.current) {
+          await subscriberRef.current.syncFromLocalHistory(freshHistory);
+          if (!isSameActiveRoom()) return;
+          setRecoveryState(subscriberRef.current.getRecoveryState());
+        }
+        setIsUnrecoverableActiveRoom(false);
+        if (!includeSubscriberSync) {
+          setUnrecoverableMode('NONE');
+        }
+        setConnectionStatus('CONNECTED');
+        setTimeout(() => {
+          if (isSameActiveRoom()) {
+            scrollToBottom(true);
+          }
+        }, 100);
+        if (isSameActiveRoom()) {
+          initializeChatSession();
+        }
+      } catch (_e) {
+        // Abaikan jika pemuatan riwayat pasca transfer tertunda
+      }
+    },
+    [initializeChatSession, scrollToBottom]
+  );
+
+  // Sinkronkan preloadedDeviceUuid saat Inbox induk menyelesaikan onboarding gate
+  useEffect(() => {
+    if (embeddedInInbox && preloadedDeviceUuid) {
+      setDeviceUuid(preloadedDeviceUuid);
+      setOnboardingGate('PASSED');
+    }
+  }, [embeddedInInbox, preloadedDeviceUuid]);
+
+  // Sinkronkan selectedRoomUuid jika initialRoomUuid berubah dari luar (URL query param / Inbox).
+  // Teardown & reset ditangani secara otomatis oleh cleanup/awal initializeChatSession saat
+  // selectedRoomUuid berubah, agar tidak membatalkan sesi yang baru dimulai oleh handleSelectAdvisee.
+  useEffect(() => {
+    const normalizedNext = initialRoomUuid?.trim() || null;
+    if (normalizedNext) {
+      manualRoomSelectRef.current = false;
+      setIsSelectingAdvisee(false);
+      setSelectedRoomUuid((prev) => ((prev?.trim() || null) === normalizedNext ? prev : normalizedNext));
+      return;
+    }
+
+    // Jika initialRoomUuid berubah menjadi null/undefined akibat aksi manual "Ganti Ruang"
+    // (handleSwitchAdvisee), pertahankan flag & selector sampai user memilih room baru.
+    if (manualRoomSelectRef.current) {
+      return;
+    }
+
+    if (embeddedInInboxRef.current) {
+      setIsSelectingAdvisee(false);
+    }
+    setSelectedRoomUuid((prev) => (prev === null ? prev : null));
+  }, [initialRoomUuid]);
 
   // Jalankan inisialisasi pada mount saat user.id siap (hanya 1x per mount, kebal terhadap SWR revalidation)
   useEffect(() => {
     if (!user?.id || onboardingGate !== 'PASSED') return;
     initializeChatSession();
 
-    // Cleanup saat unmount
+    // Cleanup saat unmount atau pergantian sesi
     return () => {
-      sessionIdRef.current += 1;
-      if (pollingTimerRef.current) {
-        clearInterval(pollingTimerRef.current);
-        pollingTimerRef.current = null;
-      }
-      if (messageSyncFallbackTimerRef.current) {
-        clearInterval(messageSyncFallbackTimerRef.current);
-        messageSyncFallbackTimerRef.current = null;
-      }
+      teardownActiveRoomTransport();
       handshakeInProgressRef.current = false;
-      if (subscriberRef.current) {
-        subscriberRef.current.unsubscribe();
-        subscriberRef.current = null;
-      }
-      if (workerClientRef.current) {
-        workerClientRef.current.terminate();
-        workerClientRef.current = null;
-      }
     };
-  }, [user?.id, onboardingGate, initializeChatSession]);
+  }, [user?.id, onboardingGate, initializeChatSession, teardownActiveRoomTransport]);
 
   // Polling penyelesaian transisi commit relay jika sedang PENDING_ACKS (Two-Phase Gate Opsi B)
   useEffect(() => {
@@ -1372,7 +1935,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         if (!hasPending) {
           if (!isMounted) return;
           setIsTransitioningEpoch(false);
-          const detailRes = await fetchRoomDetail(roomSummary.room_uuid);
+          const detailRes = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid);
           if (detailRes?.data && isMounted) {
             setRoomDetail(detailRes.data);
           }
@@ -1382,10 +1945,32 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               roomUuid: roomSummary.room_uuid,
               fencing: fencingRef.current,
             });
-            if (restoreRes.status === 'FOUND' && isMounted) {
+            if (!isMounted) return;
+            const serverEp = parseInt(String(detailRes?.data?.current_epoch ?? ''), 10);
+            const localEp = restoreRes.status === 'FOUND' ? parseInt(String(restoreRes.epoch), 10) : NaN;
+            const activeSess = detailRes?.data?.active_session?.session_uuid?.toLowerCase() ?? null;
+            const restoredSess = restoreRes.sessionUuid?.toLowerCase() ?? null;
+            const sessionMatches = !restoredSess || !activeSess || restoredSess === activeSess;
+
+            if (restoreRes.groupActiveStateKind === 'removedFromGroup') {
+              setIsRemovedFromGroup(true);
+              isRemovedFromGroupRef.current = true;
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setSessionDivergenceInfo(null);
+              setStatusDetail('Perangkat ini telah dicabut dari sesi B-CHAT aktif');
+            } else if (restoreRes.status === 'FOUND' && sessionMatches && !isNaN(serverEp) && localEp === serverEp) {
               setHasLocalGroupState(true);
               hasLocalGroupStateRef.current = true;
+              setSessionDivergenceInfo(null);
               setStatusDetail('Terhubung aman via E2EE');
+            } else {
+              setHasLocalGroupState(false);
+              hasLocalGroupStateRef.current = false;
+              setSessionDivergenceInfo({
+                reason: `Transisi commit selesai pada server (Epoch ${detailRes?.data?.current_epoch ?? '?'}), namun GroupState lokal berada pada Epoch ${restoreRes.status === 'FOUND' ? restoreRes.epoch : 'NONE'}.`,
+                canInitiateNewSession: detailRes?.data?.my_membership?.role === 'mahasiswa',
+              });
             }
           }
         }
@@ -1399,6 +1984,81 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       clearInterval(intervalId);
     };
   }, [isTransitioningEpoch, roomSummary, deviceUuid]);
+
+  // Watcher otomatis ketika room mengalami divergensi atau menunggu sesi baru/Commit Relay Welcome
+  useEffect(() => {
+    const activeFloor = roomDetail?.active_session
+      ? Math.max(0, (roomDetail.active_session.start_sequence ?? 1) - 1)
+      : 0;
+    const hasActiveSessionCryptoFailure = Boolean(
+      recoveryState?.isRecoveryRequired &&
+        recoveryState.unresolvedSequences?.some(
+          (u) => u.server_sequence > activeFloor
+        )
+    );
+    const shouldWatch =
+      !isRemovedFromGroup &&
+      (Boolean(sessionDivergenceInfo) ||
+        hasActiveSessionCryptoFailure ||
+        (!hasLocalGroupState && roomDetail?.status === 'ACTIVE'));
+
+    if (!shouldWatch || !roomSummary || !deviceUuid || waitingState || isInitiatingSession) {
+      return;
+    }
+
+    let cancelled = false;
+    const initialActiveUuid = roomDetail?.active_session?.session_uuid?.toLowerCase() ?? null;
+    const pollTimer = setInterval(async () => {
+      if (cancelled || handshakeInProgressRef.current) return;
+      try {
+        const detailRes = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid);
+        if (cancelled) return;
+        const latest = detailRes?.data;
+        if (!latest) return;
+
+        const nextPending = latest.pending_session;
+        const nextActiveUuid = latest.active_session?.session_uuid?.toLowerCase() ?? null;
+        if (nextPending?.status === 'PENDING' && nextPending.action_type === 'FETCH_SESSION_CHALLENGE_AND_ACK') {
+          initializeChatSession();
+          return;
+        }
+        if (nextActiveUuid && initialActiveUuid && nextActiveUuid !== initialActiveUuid) {
+          initializeChatSession();
+          return;
+        }
+
+        const commitsRes = await fetchPendingCommits(roomSummary.room_uuid, deviceUuid, undefined, true);
+        if (cancelled) return;
+        const hasRelayForMe = (commitsRes.data || []).some(
+          (c) =>
+            c.added_device_uuid?.toLowerCase() === deviceUuid.toLowerCase() &&
+            (c.status === 'PENDING_ACKS' || (c.status === 'ACTIVE' && !!(c as any).welcome_wire_base64))
+        );
+        if (hasRelayForMe && !hasLocalGroupStateRef.current) {
+          initializeChatSession();
+        }
+      } catch {
+        // Abaikan error polling jaringan sementara
+      }
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
+    };
+  }, [
+    sessionDivergenceInfo,
+    recoveryState,
+    hasLocalGroupState,
+    roomDetail?.status,
+    roomDetail?.active_session?.session_uuid,
+    roomDetail?.active_session?.start_sequence,
+    roomSummary,
+    deviceUuid,
+    waitingState,
+    isInitiatingSession,
+    initializeChatSession,
+  ]);
 
   // Perbarui deteksi perangkat sumber tepercaya setelah proses pairing atau perubahan perangkat
   const refreshTransferSourceDevices = useCallback(async () => {
@@ -1429,6 +2089,8 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       historyTransferPollingTimerRef.current = null;
     }
 
+    const capturedRoomUuid = roomSummary?.room_uuid ? roomSummary.room_uuid.toLowerCase() : null;
+
     const canPoll = shouldPollIncomingHistoryTransfers({
       deviceUuid,
       userId: user?.id ? Number(user.id) : null,
@@ -1442,24 +2104,42 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       hasIncomingTransferRequest: Boolean(incomingTransferRequest),
     });
 
-    if (!canPoll || !deviceUuid) {
+    if (!canPoll || !deviceUuid || !capturedRoomUuid || isSelectingAdvisee) {
       return;
     }
 
     let isMounted = true;
     const activePollDeviceUuid = deviceUuid;
+    const capturedSessionId = sessionIdRef.current;
 
     const checkIncomingTransfers = async () => {
-      if (!isMounted || historyTransferInFlightRef.current) return;
+      if (!isMounted || !isMountedRef.current || historyTransferInFlightRef.current) return;
+      if (
+        sessionIdRef.current !== capturedSessionId ||
+        activeRoomUuidRef.current !== capturedRoomUuid
+      ) {
+        return;
+      }
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
 
       historyTransferInFlightRef.current = true;
       try {
         const res = await fetchPendingHistoryTransfers(activePollDeviceUuid);
-        if (!isMounted) return;
+        if (
+          !isMounted ||
+          !isMountedRef.current ||
+          sessionIdRef.current !== capturedSessionId ||
+          activeRoomUuidRef.current !== capturedRoomUuid
+        ) {
+          return;
+        }
         const pending = res.data || [];
         if (pending.length > 0) {
-          const activePending = pending.find((t) => t.status === 'REQUESTED');
+          const activePending = pending.find(
+            (t) =>
+              t.status === 'REQUESTED' &&
+              (!t.room_uuid || t.room_uuid.toLowerCase() === capturedRoomUuid)
+          );
           if (activePending) {
             setIncomingTransferRequest(activePending);
           }
@@ -1483,6 +2163,8 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
     };
   }, [
     deviceUuid,
+    roomSummary?.room_uuid,
+    isSelectingAdvisee,
     user?.id,
     onboardingGate,
     connectionStatus,
@@ -1660,11 +2342,22 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
     if (!roomSummary) return;
     if (!att.cekBase64 && !workerClientRef.current) return;
 
+    const downloadSessionId = sessionIdRef.current;
+    const downloadRoomUuid = roomSummary.room_uuid.toLowerCase();
+    const isCurrentDownloadSession = () =>
+      isMountedRef.current &&
+      sessionIdRef.current === downloadSessionId &&
+      activeRoomUuidRef.current === downloadRoomUuid;
+
     const key = `${msg.message_uuid}_${att.attachmentUuid}`;
 
-    // Jika sudah ready dengan blobUrl, buka / simpan langsung
+    // Jika sudah ready dengan blobUrl yang masih dimiliki sesi ini, buka / simpan langsung
     const currentStatus = downloadStateMap[key];
-    if (currentStatus?.status === 'READY' && currentStatus.blobUrl) {
+    if (
+      currentStatus?.status === 'READY' &&
+      currentStatus.blobUrl &&
+      activeBlobUrlsRef.current.has(currentStatus.blobUrl)
+    ) {
       const link = document.createElement('a');
       link.href = currentStatus.blobUrl;
       link.download = att.fileName;
@@ -1692,9 +2385,11 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         totalChunks: att.totalChunks,
         expectedTotalSize: att.fileSizeBytes,
         expectedFileSha256: att.fileHashSha256,
+        deviceUuid: deviceUuid ?? undefined,
         workerClient: workerClientRef.current,
         preDerivedCekBytes,
         onProgress: (p) => {
+          if (!isCurrentDownloadSession()) return;
           setDownloadStateMap((prev) => ({
             ...prev,
             [key]: {
@@ -1705,6 +2400,8 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         },
       });
 
+      if (!isCurrentDownloadSession()) return;
+
       setDownloadStateMap((prev) => ({
         ...prev,
         [key]: { status: 'VERIFYING', percent: 100 },
@@ -1714,6 +2411,13 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         type: att.mimeType || 'application/octet-stream',
       });
       const blobUrl = URL.createObjectURL(blob);
+
+      if (!isCurrentDownloadSession()) {
+        URL.revokeObjectURL(blobUrl);
+        return;
+      }
+
+      activeBlobUrlsRef.current.add(blobUrl);
 
       setDownloadStateMap((prev) => ({
         ...prev,
@@ -1728,6 +2432,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       link.click();
       document.body.removeChild(link);
     } catch (err: any) {
+      if (!isCurrentDownloadSession()) return;
       setDownloadStateMap((prev) => ({
         ...prev,
         [key]: {
@@ -1772,6 +2477,20 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       return;
     }
 
+    if (isRemovedFromGroup) {
+      setSendError(
+        'Perangkat ini telah dikeluarkan dari grup enkripsi E2EE (Remove Commit). Pengiriman pesan dihentikan; riwayat pesan sebelumnya tetap dapat dibaca.'
+      );
+      return;
+    }
+
+    if (roomDetail?.eviction_gate?.has_blocking_eviction) {
+      setSendError(
+        'Pengiriman pesan ditahan karena masih ada pencabutan perangkat yang menunggu pengeluaran kriptografis (Remove Commit / rotasi sesi).'
+      );
+      return;
+    }
+
     if (!hasLocalGroupState) {
       setSendError(
         'Perangkat ini berada dalam status Read-Only History dan belum memiliki MLS GroupState aktif untuk mengirim pesan.'
@@ -1779,12 +2498,28 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       return;
     }
 
-    setIsSending(true);
+    const sendSessionId = sessionIdRef.current;
+    const sendRoomUuid = roomSummary.room_uuid;
+    const sendNormalizedRoomUuid = sendRoomUuid.toLowerCase();
+    const sendDeviceUuid = deviceUuid;
+    const sendWorkerClient = workerClientRef.current;
+    const sendFencing = fencingRef.current;
+    const sendRole = roomDetail?.my_membership?.role;
+    const filesToSend = [...pendingFiles];
+
+    const isCurrentSendSession = () =>
+      isMountedRef.current &&
+      sessionIdRef.current === sendSessionId &&
+      activeRoomUuidRef.current === sendNormalizedRoomUuid;
+
+    setSendingSessionMap((prev) => ({
+      ...prev,
+      [sendSessionId]: true,
+    }));
     setSendError(null);
     setAttachmentError(null);
 
     try {
-      const roomUuid = roomSummary.room_uuid;
       const clientMessageUuid =
         typeof crypto !== 'undefined' && crypto.randomUUID
           ? crypto.randomUUID()
@@ -1794,39 +2529,43 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       let finalPlaintext = text;
       let attachmentUuids: string[] = [];
 
-      if (hasPendingFiles) {
+      if (filesToSend.length > 0) {
         messageContentType = 2; // ATTACHMENT_MANIFEST
         const manifestAttachments: BchatAttachmentItemManifest[] = [];
 
-        for (let i = 0; i < pendingFiles.length; i++) {
-          const file = pendingFiles[i];
+        for (let i = 0; i < filesToSend.length; i++) {
+          const file = filesToSend[i];
           const attachmentUuid =
             typeof crypto !== 'undefined' && crypto.randomUUID
               ? crypto.randomUUID()
               : 'att_' + Date.now() + '_' + i;
 
-          setUploadProgress({
-            currentFileIndex: i + 1,
-            totalFiles: pendingFiles.length,
-            percent: 0,
-            status: `Mengunggah berkas ${i + 1} dari ${pendingFiles.length} (${file.name})...`,
-          });
+          if (isCurrentSendSession()) {
+            setUploadProgress({
+              currentFileIndex: i + 1,
+              totalFiles: filesToSend.length,
+              percent: 0,
+              status: `Mengunggah berkas ${i + 1} dari ${filesToSend.length} (${file.name})...`,
+            });
+          }
 
           const fileBytes = new Uint8Array(await file.arrayBuffer());
 
           const uploadRes = await BchatAttachmentCoordinator.uploadAttachment({
-            roomUuid,
+            roomUuid: sendRoomUuid,
             messageUuid: clientMessageUuid,
             attachmentUuid,
             fileBytes,
             fileName: file.name,
-            workerClient: workerClientRef.current,
+            deviceUuid: sendDeviceUuid,
+            workerClient: sendWorkerClient,
             onProgress: (p) => {
+              if (!isCurrentSendSession()) return;
               setUploadProgress({
                 currentFileIndex: i + 1,
-                totalFiles: pendingFiles.length,
+                totalFiles: filesToSend.length,
                 percent: p.percent,
-                status: `Mengunggah berkas ${i + 1} dari ${pendingFiles.length} (${p.percent}%)...`,
+                status: `Mengunggah berkas ${i + 1} dari ${filesToSend.length} (${p.percent}%)...`,
               });
             },
           });
@@ -1865,15 +2604,19 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       }
 
       const sendResult = await sendApplicationMessageFlow({
-        roomUuid,
+        roomUuid: sendRoomUuid,
         plaintext: finalPlaintext,
-        deviceUuid,
-        workerRpc: workerClientRef.current,
-        fencing: fencingRef.current,
+        deviceUuid: sendDeviceUuid,
+        workerRpc: sendWorkerClient,
+        fencing: sendFencing,
         clientMessageUuid,
         contentType: messageContentType,
         ...(messageContentType === 2 ? { attachmentUuids } : {}),
       });
+
+      if (!isCurrentSendSession()) {
+        return;
+      }
 
       const newMsgItem: DecryptedMessageItem = {
         server_sequence: sendResult.messageData.server_sequence,
@@ -1904,12 +2647,57 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       setInputText('');
       setPendingFiles([]);
       setUploadProgress(null);
-      setTimeout(() => scrollToBottom(true), 50);
+      setTimeout(() => {
+        if (isCurrentSendSession()) {
+          scrollToBottom(true);
+        }
+      }, 50);
     } catch (err: any) {
+      if (!isCurrentSendSession()) {
+        return;
+      }
+      if (
+        err?.errorCode === 'EPOCH_MISMATCH' ||
+        (err?.statusCode === 422 &&
+          typeof err?.message === 'string' &&
+          err.message.toLowerCase().includes('epoch'))
+      ) {
+        setHasLocalGroupState(false);
+        hasLocalGroupStateRef.current = false;
+        setSessionDivergenceInfo({
+          reason:
+            err?.message ||
+            'Epoch GroupState lokal tidak sinkron dengan server (422 EPOCH_MISMATCH). Pengiriman dinonaktifkan untuk melindungi konsistensi grup.',
+          canInitiateNewSession: sendRole === 'mahasiswa',
+        });
+      } else if (
+        err instanceof BchatApiError &&
+        (err.errorCode === 'ROOM_TRANSITIONING_EVICTION' ||
+          err.errorCode === 'ROOM_REQUIRES_SESSION_ROTATION' ||
+          err.errorCode === 'ROOM_REQUIRES_DEVICE_ONBOARDING' ||
+          err.errorCode === 'ROOM_TRANSITIONING_EPOCH')
+      ) {
+        fetchRoomDetail(sendRoomUuid, sendDeviceUuid)
+          .then((res) => {
+            if (res?.data && isCurrentSendSession()) {
+              setRoomDetail(res.data);
+            }
+          })
+          .catch(() => {});
+      }
       setSendError(err?.message || 'Pesan gagal dikirim. Periksa koneksi Anda.');
     } finally {
-      setIsSending(false);
-      setUploadProgress(null);
+      if (isMountedRef.current) {
+        setSendingSessionMap((prev) => {
+          if (!prev[sendSessionId]) return prev;
+          const next = { ...prev };
+          delete next[sendSessionId];
+          return next;
+        });
+        if (isCurrentSendSession()) {
+          setUploadProgress(null);
+        }
+      }
     }
   };
 
@@ -1935,12 +2723,13 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         workerClientRef.current,
         roomSummary.room_uuid,
         deviceUuid,
-        { fencing: fencingRef.current }
+        { fencing: fencingRef.current, allowSessionRotation: true }
       );
 
       setIsUnrecoverableActiveRoom(false);
       setUnrecoverableMode('NONE');
       setPendingWelcomeRecoveryInfo(null);
+      setSessionDivergenceInfo(null);
       setShowNewSessionConfirm(false);
       initializeChatSession();
     } catch (err: any) {
@@ -2025,7 +2814,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
     );
   }
 
-  // Layar Pemilih Mahasiswa Bimbingan (Multi-Advisee Selector)
+  // Layar Pemilih Ruang Bimbingan (Proposal & Skripsi)
   if (isSelectingAdvisee && !roomSummary) {
     return (
       <div className="p-6 sm:p-8 bg-white rounded-3xl border border-slate-200/80 shadow-sm max-w-2xl mx-auto my-8 font-sans space-y-6">
@@ -2035,9 +2824,9 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               <User className="w-6 h-6 text-emerald-600" />
             </div>
             <div>
-              <h2 className="font-bold text-base text-slate-900">Pilih Mahasiswa Bimbingan</h2>
+              <h2 className="font-bold text-base text-slate-900">Pilih Ruang Bimbingan</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Anda membimbing beberapa mahasiswa proposal. Pilih ruang bimbingan yang ingin dibuka:
+                Pilih ruang bimbingan Proposal atau Skripsi yang ingin dibuka:
               </p>
             </div>
           </div>
@@ -2053,9 +2842,21 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
 
         <div className="divide-y divide-slate-100 border border-slate-100 rounded-2xl overflow-hidden">
           {availableProposalRooms.map((room) => {
-            const studentName = room.partner?.name || 'Mahasiswa Bimbingan';
-            const judul = room.assignment?.judul_skripsi || 'Bimbingan Proposal Skripsi';
+            const partnerName = room.partner?.name || 'Mitra Bimbingan';
+            const judul = room.assignment?.judul_skripsi || 'Bimbingan Tugas Akhir';
             const isActive = room.status === 'ACTIVE';
+            const normalizedStage = (room.tahap || '').trim().toLowerCase();
+            const stageLabel =
+              normalizedStage === 'skripsi'
+                ? 'Skripsi'
+                : normalizedStage === 'proposal'
+                ? 'Proposal'
+                : room.tahap || 'Bimbingan';
+            const advisorOrderLabel =
+              typeof room.pembimbing_ke === 'number' && room.pembimbing_ke > 0
+                ? ` • Pembimbing ${room.pembimbing_ke}`
+                : '';
+            const stageBadgeText = `${stageLabel}${advisorOrderLabel}`;
 
             return (
               <button
@@ -2065,13 +2866,22 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               >
                 <div className="min-w-0 flex items-center gap-3.5">
                   <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-500 text-white font-bold text-xs flex items-center justify-center shrink-0 shadow-2xs">
-                    {studentName.charAt(0).toUpperCase()}
+                    {partnerName.charAt(0).toUpperCase()}
                   </div>
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <p className="font-bold text-xs text-slate-900 group-hover:text-emerald-700 transition truncate">
-                        {studentName}
+                        {partnerName}
                       </p>
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                          normalizedStage === 'skripsi'
+                            ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                            : 'bg-sky-50 text-sky-700 border border-sky-200'
+                        }`}
+                      >
+                        {stageBadgeText}
+                      </span>
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold ${
                           isActive
@@ -2419,33 +3229,29 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         )}
 
         {/* Modal Transfer Riwayat saat di layar Sesi Kriptografi Tidak Ditemukan */}
-        {roomSummary && deviceUuid && user && (
-          <BchatHistoryTransferModal
-            isOpen={isHistoryTransferModalOpen || Boolean(incomingTransferRequest)}
-            onClose={() => {
-              setIsHistoryTransferModalOpen(false);
-              setIncomingTransferRequest(null);
-            }}
-            roomUuid={roomSummary.room_uuid}
-            currentDeviceUuid={deviceUuid}
-            userId={Number(user.id)}
-            incomingTransfer={incomingTransferRequest}
-            onIncomingHandled={() => setIncomingTransferRequest(null)}
-            onTransferSuccess={async () => {
-              try {
-                const freshHistory = await loadEncryptedHistory(deviceUuid, roomSummary.room_uuid);
-                setMessages(freshHistory);
-                setIsUnrecoverableActiveRoom(false);
-                setUnrecoverableMode('NONE');
-                setConnectionStatus('CONNECTED');
-                setTimeout(() => scrollToBottom(true), 100);
-                initializeChatSession();
-              } catch (_e) {
-                // Abaikan jika pemuatan riwayat pasca transfer tertunda
+        {roomSummary && deviceUuid && user && (() => {
+          const modalRoomUuid = roomSummary.room_uuid;
+          const modalDeviceUuid = deviceUuid;
+          const modalSessionId = activeSessionId;
+          return (
+            <BchatHistoryTransferModal
+              key={modalRoomUuid}
+              isOpen={isHistoryTransferModalOpen || Boolean(incomingTransferRequest)}
+              onClose={() => {
+                setIsHistoryTransferModalOpen(false);
+                setIncomingTransferRequest(null);
+              }}
+              roomUuid={modalRoomUuid}
+              currentDeviceUuid={modalDeviceUuid}
+              userId={Number(user.id)}
+              incomingTransfer={incomingTransferRequest}
+              onIncomingHandled={() => setIncomingTransferRequest(null)}
+              onTransferSuccess={() =>
+                handleHistoryTransferSuccess(modalRoomUuid, modalSessionId, modalDeviceUuid, false)
               }
-            }}
-          />
-        )}
+            />
+          );
+        })()}
       </div>
     );
   }
@@ -2499,10 +3305,39 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
     );
   }
 
-  // Identitas Partner
-  const partnerName = roomDetail?.partner?.name || roomSummary?.partner?.name || 'Dosen Pembimbing Proposal';
-  const partnerRole = 'Dosen Pembimbing Proposal';
-  const judulSkripsi = roomSummary?.assignment?.judul_skripsi || 'Bimbingan Proposal Skripsi';
+  // Identitas Partner & Konteks Tahap Dinamis (Proposal / Skripsi, Dosen / Mahasiswa)
+  const effectiveMyRole =
+    roomDetail?.my_membership?.role ||
+    roomSummary?.my_role ||
+    (user?.role === 'dosen' ? 'dosen_pembimbing' : 'mahasiswa');
+  const isLecturerViewer = effectiveMyRole === 'dosen_pembimbing';
+  const effectiveStageRaw = (roomDetail?.tahap || roomSummary?.tahap || '').trim().toLowerCase();
+  const effectiveStageLabel =
+    effectiveStageRaw === 'skripsi'
+      ? 'Skripsi'
+      : effectiveStageRaw === 'proposal'
+      ? 'Proposal'
+      : 'Bimbingan';
+  const effectivePembimbingKe = roomDetail?.pembimbing_ke ?? roomSummary?.pembimbing_ke;
+  const effectiveAdvisorOrderLabel =
+    typeof effectivePembimbingKe === 'number' && effectivePembimbingKe > 0
+      ? ` • Pembimbing ${effectivePembimbingKe}`
+      : '';
+  const partnerNim = roomSummary?.partner?.nim?.trim() || '';
+  const partnerProdi = roomSummary?.partner?.prodi?.trim() || '';
+  const partnerName =
+    roomDetail?.partner?.name ||
+    roomSummary?.partner?.name ||
+    (isLecturerViewer ? 'Mahasiswa Bimbingan' : `Dosen Pembimbing ${effectiveStageLabel}`);
+  const partnerRole = isLecturerViewer
+    ? `Mahasiswa${partnerNim ? ` (${partnerNim})` : ''}${partnerProdi ? ` • ${partnerProdi}` : ''} • ${effectiveStageLabel}${effectiveAdvisorOrderLabel}`
+    : `Dosen Pembimbing ${effectiveStageLabel}${effectiveAdvisorOrderLabel}`;
+  const judulSkripsi =
+    roomDetail?.assignment?.judul_skripsi ||
+    roomSummary?.assignment?.judul_skripsi ||
+    `Bimbingan ${effectiveStageLabel}`;
+  const isArchivedRoomDetail =
+    roomDetail?.status === 'ARCHIVED_READONLY' || roomSummary?.status === 'ARCHIVED_READONLY';
 
   return (
     <div className="flex flex-col h-[calc(90vh-4rem)] max-h-[850px] bg-slate-50/50 rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden font-sans">
@@ -2566,15 +3401,15 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             <span className="hidden sm:inline">Perangkat</span>
           </button>
 
-          {/* Tombol Ganti Mahasiswa (jika dosen membimbing > 1 mahasiswa) */}
-          {availableProposalRooms.length > 1 && (
+          {/* Tombol Ganti Ruang (jika pengguna memiliki > 1 ruang bimbingan Proposal/Skripsi dan bukan mode Inbox sidebar) */}
+          {!hideSwitchRoomButton && availableProposalRooms.length > 1 && (
             <button
               onClick={handleSwitchAdvisee}
               className="inline-flex items-center gap-1.5 px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold rounded-full transition cursor-pointer"
-              title="Pilih Mahasiswa Bimbingan Lain"
+              title="Pilih Ruang Bimbingan Lain"
             >
               <User className="w-3.5 h-3.5 text-slate-500" />
-              <span className="hidden sm:inline">Ganti Mahasiswa</span>
+              <span className="hidden sm:inline">Ganti Ruang</span>
             </button>
           )}
 
@@ -2641,9 +3476,160 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         <div className="text-center py-2">
           <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-white/90 border border-slate-200/80 rounded-full text-[11px] text-slate-500 shadow-2xs">
             <Lock className="w-3 h-3 text-emerald-600" />
-            <span>Pesan dalam obrolan ini terenkripsi end-to-end (RFC 9420 MLS). Hanya Anda dan Dosen Pembimbing yang dapat membacanya.</span>
+            <span>
+              {isLecturerViewer
+                ? `Pesan dalam obrolan ${effectiveStageLabel} ini terenkripsi end-to-end (RFC 9420 MLS). Hanya Anda dan Mahasiswa Bimbingan yang dapat membacanya.`
+                : `Pesan dalam obrolan ${effectiveStageLabel} ini terenkripsi end-to-end (RFC 9420 MLS). Hanya Anda dan Dosen Pembimbing ${effectiveStageLabel} yang dapat membacanya.`}
+            </span>
           </div>
         </div>
+
+        {/* Banner Perangkat Dicabut dari Grup via MLS Remove Commit */}
+        {isRemovedFromGroup && (
+          <div
+            data-bchat-removed-from-group-banner="true"
+            className="mx-auto max-w-2xl rounded-2xl border border-rose-300 bg-rose-50/95 px-4 py-3 text-xs text-rose-900 shadow-2xs"
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold text-rose-950">
+                  Perangkat Ini Telah Dicabut dari Grup E2EE (Remove Commit)
+                </p>
+                <p className="text-[11px] text-rose-800 leading-relaxed">
+                  Akses kriptografis perangkat ini telah dikeluarkan dari sesi MLS aktif sehingga tidak dapat mengirim pesan baru, mengunggah lampiran, atau menyetujui handshake lanjutan. Riwayat lokal terenkripsi tetap dipertahankan.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Banner Gate Eviksi Perangkat / Fallback Rotasi Session */}
+        {!isRemovedFromGroup && roomDetail?.eviction_gate?.has_blocking_eviction && (
+          <div
+            data-bchat-eviction-gate-banner="true"
+            className="mx-auto max-w-2xl rounded-2xl border border-amber-300 bg-amber-50/95 px-4 py-3 text-xs text-amber-950 shadow-2xs"
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div className="flex-1 space-y-2">
+                <p className="font-semibold">
+                  {roomDetail.eviction_gate.requires_device_onboarding
+                    ? 'Diperlukan Penautan Perangkat Baru Sebelum Melanjutkan'
+                    : roomDetail.eviction_gate.fallback_required
+                      ? 'Diperlukan Rotasi Sesi Aman Baru (Fallback Eviksi)'
+                      : 'Menyelesaikan Pengeluaran Perangkat yang Dicabut (MLS Remove Commit)'}
+                </p>
+                <p className="text-[11px] text-amber-900 leading-relaxed">
+                  {roomDetail.eviction_gate.requires_device_onboarding
+                    ? 'Perangkat tepercaya terakhir salah satu anggota telah dicabut. Pengiriman pesan ditahan hingga anggota tersebut menautkan perangkat baru dan sesi aman generasi baru dimulai.'
+                    : roomDetail.eviction_gate.fallback_required
+                      ? 'Pemetaan kriptografis leaf untuk Remove Commit tidak tersedia pada sesi lama. Mulai rotasi sesi generasi baru untuk mengarsipkan sesi lama dan memutus akses perangkat yang dicabut.'
+                      : 'Terdapat perangkat dicabut yang sedang diproses pengeluarannya dari grup enkripsi E2EE.'}
+                </p>
+                {(roomDetail.eviction_gate.fallback_required ||
+                  roomDetail.eviction_gate.requires_device_onboarding) &&
+                  roomDetail.my_membership?.role === 'mahasiswa' && (
+                    <button
+                      type="button"
+                      disabled={isInitiatingSession}
+                      onClick={handleInitiateNewSession}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold rounded-lg transition disabled:opacity-50 cursor-pointer"
+                    >
+                      {isInitiatingSession ? 'Memulai Sesi Baru...' : 'Mulai Sesi Aman Generasi Baru'}
+                    </button>
+                  )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Banner Divergensi Sesi / Fail-Closed Sync + Aksi Rotasi Generasi Baru */}
+        {!isRemovedFromGroup && (sessionDivergenceInfo ||
+          (recoveryState?.isRecoveryRequired &&
+            recoveryState.unresolvedSequences.some(
+              (u) =>
+                u.server_sequence >
+                (roomDetail?.active_session
+                  ? Math.max(0, (roomDetail.active_session.start_sequence ?? 1) - 1)
+                  : 0)
+            ))) && (
+          <div
+            data-bchat-divergence-banner="true"
+            className="mx-auto max-w-2xl rounded-2xl border border-rose-300 bg-rose-50/95 px-4 py-3 text-xs text-rose-900 shadow-2xs"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="flex-1 space-y-2">
+                <p className="font-semibold text-rose-950">
+                  {sessionDivergenceInfo
+                    ? 'Sinkronisasi Kunci E2EE Terputus (Mode Baca-Saja)'
+                    : 'Ketidakselarasan Kunci MLS pada Sesi Aktif'}
+                </p>
+                <p className="text-[11px] text-rose-800 leading-relaxed">
+                  {sessionDivergenceInfo?.reason ||
+                    'Sebagian pesan pada sesi aktif gagal didekripsi akibat perbedaan state MLS antar-perangkat. Pesan baru diblokir atau menunggu sinkronisasi ke generasi sesi aman baru.'}
+                </p>
+                {sessionDivergenceInfo?.canInitiateNewSession ||
+                roomDetail?.my_membership?.role === 'mahasiswa' ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {!showNewSessionConfirm ? (
+                      <button
+                        type="button"
+                        disabled={isInitiatingSession}
+                        onClick={() => setShowNewSessionConfirm(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold rounded-lg transition disabled:opacity-50 cursor-pointer"
+                      >
+                        <span>Mulai Sesi Aman Generasi Baru</span>
+                      </button>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-medium text-rose-950">
+                          Arsipkan sesi lama &amp; buat kunci generasi baru?
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isInitiatingSession}
+                          onClick={handleInitiateNewSession}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-semibold rounded-lg transition disabled:opacity-50 cursor-pointer"
+                        >
+                          {isInitiatingSession ? 'Menginisiasi...' : 'Ya, Mulai Sesi Baru'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isInitiatingSession}
+                          onClick={() => setShowNewSessionConfirm(false)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-rose-100 border border-rose-300 text-rose-900 text-[11px] font-medium rounded-lg transition cursor-pointer"
+                        >
+                          Batal
+                        </button>
+                      </div>
+                    )}
+                    {sessionInitError && (
+                      <p className="w-full text-[11px] font-medium text-rose-800">
+                        {sessionInitError}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <span className="text-[11px] text-rose-800">
+                      Menunggu mahasiswa memulai sesi aman generasi baru atau proses sinkronisasi Commit Relay.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => initializeChatSession()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white hover:bg-rose-100 border border-rose-300 text-rose-900 text-[11px] font-semibold rounded-lg transition cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Periksa Sinkronisasi</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Banner Status Recovery Sequence (Eksplisit & Actionable — Tidak Terkunci Diam-Diam) */}
         {recoveryState?.isRecoveryRequired && recoveryState.unresolvedSequences.length > 0 && (
@@ -2728,9 +3714,13 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             ((!!msg.error && /state grup belum aktif|read-only|read_only/i.test(msg.error)) ||
               (!hasLocalGroupState && (msg.plaintext === '[Dekripsi Gagal]' || !!msg.error)));
 
+          const currentSessionFloor = Math.max(0, (roomDetail?.active_session?.start_sequence ?? 1) - 1);
+          const isFromPastSession = msg.server_sequence <= currentSessionFloor;
+
           const isPastRatchetUnavailable =
             !isIntegrityError &&
             !isReadOnlyHistoryUnavailable &&
+            isFromPastSession &&
             (msg.plaintext === '[Dekripsi Gagal]' ||
               (!!msg.error &&
                 /past|generation|ratchet|expired|kunci|dekripsi mls gagal/i.test(msg.error)));
@@ -3128,7 +4118,7 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
         )}
 
         {/* Banner Khusus Perangkat Read-Only History */}
-        {!hasLocalGroupState && !isTransitioningEpoch && connectionStatus === 'CONNECTED' && roomDetail?.status === 'ACTIVE' && (
+        {!isRemovedFromGroup && !hasLocalGroupState && !isTransitioningEpoch && connectionStatus === 'CONNECTED' && roomDetail?.status === 'ACTIVE' && (
           <div
             data-bchat-readonly-banner="true"
             className="mb-2.5 p-3 bg-amber-50/90 border border-amber-200 rounded-2xl text-xs space-y-1 text-amber-900"
@@ -3160,6 +4150,8 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             disabled={
               isSending ||
               isTransitioningEpoch ||
+              isRemovedFromGroup ||
+              Boolean(roomDetail?.eviction_gate?.has_blocking_eviction) ||
               connectionStatus !== 'CONNECTED' ||
               roomDetail?.status !== 'ACTIVE' ||
               !hasLocalGroupState ||
@@ -3167,7 +4159,11 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
             }
             className="p-3 text-slate-500 hover:text-emerald-600 hover:bg-slate-100 rounded-2xl transition disabled:opacity-40 disabled:cursor-not-allowed shrink-0 flex items-center justify-center cursor-pointer"
             title={
-              isTransitioningEpoch
+              isRemovedFromGroup
+                ? 'Perangkat ini telah dicabut dari grup enkripsi E2EE'
+                : roomDetail?.eviction_gate?.has_blocking_eviction
+                ? 'Pengiriman lampiran ditahan selama proses eviksi perangkat'
+                : isTransitioningEpoch
                 ? 'Pengiriman lampiran ditahan selama transisi multi-device'
                 : !hasLocalGroupState
                 ? 'Pengiriman lampiran dinonaktifkan pada perangkat Read-Only History'
@@ -3185,22 +4181,30 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               disabled={
                 isSending ||
                 isTransitioningEpoch ||
+                isRemovedFromGroup ||
+                Boolean(roomDetail?.eviction_gate?.has_blocking_eviction) ||
                 connectionStatus !== 'CONNECTED' ||
                 roomDetail?.status !== 'ACTIVE' ||
                 !hasLocalGroupState
               }
               placeholder={
-                isTransitioningEpoch
+                isRemovedFromGroup
+                  ? 'Perangkat ini telah dicabut dari sesi E2EE (hanya dapat melihat riwayat lokal)...'
+                  : roomDetail?.eviction_gate?.has_blocking_eviction
+                  ? 'Menyelesaikan pengeluaran perangkat dicabut / rotasi sesi aman...'
+                  : isTransitioningEpoch
                   ? 'Menyinkronkan transisi kunci perangkat baru (pengiriman ditahan sementara)...'
                   : connectionStatus === 'OFFLINE'
                   ? 'Koneksi terputus. Menunggu jaringan...'
+                  : isArchivedRoomDetail
+                  ? 'Ruang obrolan berstatus arsip (hanya-baca)...'
                   : roomDetail?.status !== 'ACTIVE'
                   ? 'Ruang obrolan belum aktif...'
                   : !hasLocalGroupState
                   ? 'Perangkat dalam mode baca riwayat (belum memiliki sesi MLS aktif)...'
                   : pendingFiles.length > 0
                   ? 'Tambahkan pesan pendamping lampiran (opsional)...'
-                  : 'Ketik pesan konsultasi proposal... (Enter untuk kirim, Shift+Enter untuk baris baru)'
+                  : `Ketik pesan konsultasi ${effectiveStageLabel.toLowerCase()}... (Enter untuk kirim, Shift+Enter untuk baris baru)`
               }
               rows={1}
               className="w-full px-4 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-2xl resize-none focus:outline-hidden focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-600 transition disabled:opacity-60 disabled:cursor-not-allowed max-h-24 overflow-y-auto"
@@ -3213,6 +4217,8 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
               (!inputText.trim() && pendingFiles.length === 0) ||
               isSending ||
               isTransitioningEpoch ||
+              isRemovedFromGroup ||
+              Boolean(roomDetail?.eviction_gate?.has_blocking_eviction) ||
               connectionStatus !== 'CONNECTED' ||
               roomDetail?.status !== 'ACTIVE' ||
               !hasLocalGroupState
@@ -3244,6 +4250,51 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
           setIsDeviceModalOpen(false);
           refreshTransferSourceDevices();
         }}
+        onDeviceRevoked={async (_revokedUuid, evictions) => {
+          refreshTransferSourceDevices();
+          if (!roomSummary || !deviceUuid) return;
+          const refreshed = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid).catch(() => null);
+          const nextDetail = refreshed?.data;
+          if (nextDetail) {
+            setRoomDetail(nextDetail);
+          }
+          const pendingRemove = (nextDetail?.pending_evictions ?? evictions ?? []).find(
+            (ev) => ev.resolution_mode === 'PENDING_REMOVE_COMMIT'
+          );
+          if (
+            pendingRemove &&
+            workerClientRef.current &&
+            fencingRef.current &&
+            !isRemovedFromGroupRef.current &&
+            !commitRelayInProgressRef.current
+          ) {
+            commitRelayInProgressRef.current = true;
+            try {
+              const res = await initiateRemoveDeviceCommitRelayFlow(
+                workerClientRef.current,
+                roomSummary.room_uuid,
+                deviceUuid,
+                {
+                  eviction_uuid: pendingRemove.eviction_uuid,
+                  target_device_uuid: pendingRemove.target_device_uuid,
+                  resolution_mode: pendingRemove.resolution_mode,
+                },
+                { fencing: fencingRef.current }
+              );
+              if (res.initiated) {
+                setIsTransitioningEpoch(true);
+                setStatusDetail('Mengeluarkan perangkat yang dicabut (MLS Remove Commit)...');
+              } else if (res.requiresFallback) {
+                const updated = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid).catch(() => null);
+                if (updated?.data) setRoomDetail(updated.data);
+              }
+            } catch {
+              // Abaikan bila ditangani di siklus inisialisasi berikutnya
+            } finally {
+              commitRelayInProgressRef.current = false;
+            }
+          }
+        }}
         onDevicesChanged={refreshTransferSourceDevices}
         currentDeviceUuid={deviceUuid}
         onRequestHistoryTransfer={() => {
@@ -3253,37 +4304,29 @@ export function BchatProposalChat({ initialRoomUuid, onBack }: BchatProposalChat
       />
 
       {/* MODAL TRANSFER RIWAYAT CHAT E2EE (TAHAP 2B) */}
-      {roomSummary && deviceUuid && user && (
-        <BchatHistoryTransferModal
-          isOpen={isHistoryTransferModalOpen || Boolean(incomingTransferRequest)}
-          onClose={() => {
-            setIsHistoryTransferModalOpen(false);
-            setIncomingTransferRequest(null);
-          }}
-          roomUuid={roomSummary.room_uuid}
-          currentDeviceUuid={deviceUuid}
-          userId={Number(user.id)}
-          incomingTransfer={incomingTransferRequest}
-          onIncomingHandled={() => setIncomingTransferRequest(null)}
-          onTransferSuccess={async () => {
-            // Muat ulang riwayat dari IndexedDB lokal, sinkronkan cursor kontigu subscriber, dan perbarui tampilan chat
-            try {
-              const freshHistory = await loadEncryptedHistory(deviceUuid, roomSummary.room_uuid);
-              setMessages(freshHistory);
-              if (subscriberRef.current) {
-                await subscriberRef.current.syncFromLocalHistory(freshHistory);
-                setRecoveryState(subscriberRef.current.getRecoveryState());
-              }
-              setIsUnrecoverableActiveRoom(false);
-              setConnectionStatus('CONNECTED');
-              setTimeout(() => scrollToBottom(true), 100);
-              initializeChatSession();
-            } catch (_e) {
-              // Abaikan jika pemuatan riwayat pasca transfer tertunda
+      {roomSummary && deviceUuid && user && (() => {
+        const modalRoomUuid = roomSummary.room_uuid;
+        const modalDeviceUuid = deviceUuid;
+        const modalSessionId = activeSessionId;
+        return (
+          <BchatHistoryTransferModal
+            key={modalRoomUuid}
+            isOpen={isHistoryTransferModalOpen || Boolean(incomingTransferRequest)}
+            onClose={() => {
+              setIsHistoryTransferModalOpen(false);
+              setIncomingTransferRequest(null);
+            }}
+            roomUuid={modalRoomUuid}
+            currentDeviceUuid={modalDeviceUuid}
+            userId={Number(user.id)}
+            incomingTransfer={incomingTransferRequest}
+            onIncomingHandled={() => setIncomingTransferRequest(null)}
+            onTransferSuccess={() =>
+              handleHistoryTransferSuccess(modalRoomUuid, modalSessionId, modalDeviceUuid, true)
             }
-          }}
-        />
-      )}
+          />
+        );
+      })()}
     </div>
   );
 }

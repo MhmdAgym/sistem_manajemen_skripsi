@@ -21,7 +21,18 @@ class BchatWsAuthController extends Controller
      */
     public function issueChallenge(Request $request): JsonResponse
     {
-        $deviceUuid = $request->input('device_uuid') ?: $request->header('X-Bchat-Device-Uuid');
+        $bodyDeviceUuid = $request->input('device_uuid');
+        $headerDeviceUuid = $request->header('X-Bchat-Device-Uuid');
+
+        if ($bodyDeviceUuid && $headerDeviceUuid && strtolower(trim((string) $bodyDeviceUuid)) !== strtolower(trim((string) $headerDeviceUuid))) {
+            return response()->json([
+                'status'     => 'error',
+                'error_code' => 'DEVICE_UUID_MISMATCH',
+                'message'    => 'Device UUID pada payload dan header tidak cocok.',
+            ], 403);
+        }
+
+        $deviceUuid = $bodyDeviceUuid ?: $headerDeviceUuid;
         $socketId = $request->input('socket_id');
         $channelName = $request->input('channel_name');
 

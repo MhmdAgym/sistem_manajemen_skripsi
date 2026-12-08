@@ -41,6 +41,25 @@ jobs:
       - name: Type check (TypeScript)
         run: npx tsc --noEmit
 
+      - name: Run B-CHAT Inbox utility unit tests
+        run: |
+          TEST_OUT="$(mktemp -d "${RUNNER_TEMP}/bchat-inbox-unit.XXXXXX")"
+          trap 'rm -rf "$TEST_OUT"' EXIT
+
+          npx tsc \
+            --target ES2022 \
+            --module commonjs \
+            --moduleResolution node \
+            --esModuleInterop \
+            --skipLibCheck \
+            --types node \
+            --rootDir . \
+            --outDir "$TEST_OUT" \
+            src/lib/bchat/inbox/bchat-student-inbox.ts \
+            src/lib/bchat/inbox/bchat-student-inbox.test.ts
+
+          node --test "$TEST_OUT/src/lib/bchat/inbox/bchat-student-inbox.test.js"
+
       - name: Lint (ESLint)
         run: npm run lint
 
@@ -174,7 +193,9 @@ jobs:
         run: php artisan key:generate --env=testing
 
       - name: Run Database Migrations
-        run: php artisan migrate --force
+        run: |
+          php artisan migrate --force
+          php artisan migrate --path=database/migrations/testing --force
 
       - name: Seed Test Environment Baseline
         run: php artisan db:seed --class=TestEnvironmentSeeder --force
