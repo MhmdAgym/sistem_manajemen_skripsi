@@ -4,9 +4,9 @@ import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { ClipboardList, MessageSquare, ArrowRight, ShieldCheck } from "lucide-react";
 import axios from "@/lib/axios";
-import { fetchRooms } from "@/lib/bchat/api/bchat-api-client";
+import { fetchRooms, getDeviceStatus } from "@/lib/bchat/api/bchat-api-client";
 import { resolveActiveLocalDeviceForUser } from "@/lib/bchat/device/bchat-device-registration";
-import type { BchatRoomSummary } from "@/lib/bchat/api/bchat-api-types";
+import type { BchatActiveDeviceInfo, BchatRoomSummary } from "@/lib/bchat/api/bchat-api-types";
 
 type PartnerWithStudentIdentity = BchatRoomSummary["partner"] & {
   user_id?: number | null;
@@ -102,9 +102,31 @@ export default function PembimbingSkripsiPage() {
     (async () => {
       try {
         const userRes = await axios.get("/api/user").catch(() => null);
+        if (!isMounted) return;
         const userId = userRes?.data?.id ?? null;
         const localDevice = await resolveActiveLocalDeviceForUser({ userId });
         if (!isMounted || !localDevice?.deviceUuid) return;
+
+        const statusRes = await getDeviceStatus();
+        if (!isMounted) return;
+
+        const activeDevices: BchatActiveDeviceInfo[] = Array.isArray(statusRes?.data?.active_devices)
+          ? statusRes.data.active_devices
+          : statusRes?.data?.active_device
+            ? [statusRes.data.active_device]
+            : [];
+        const normalizedLocalUuid = localDevice.deviceUuid.trim().toLowerCase();
+        const matchedDevice = activeDevices.find(
+          (device) => (device.device_uuid || "").trim().toLowerCase() === normalizedLocalUuid
+        );
+        if (
+          !matchedDevice ||
+          matchedDevice.status !== "ACTIVE" ||
+          matchedDevice.is_trusted !== true
+        ) {
+          return;
+        }
+
         const res = await fetchRooms(localDevice.deviceUuid);
         if (!isMounted) return;
         const all = (res.data || []) as ProposalRoomSummary[];
