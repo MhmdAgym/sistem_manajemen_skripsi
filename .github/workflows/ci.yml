@@ -253,32 +253,32 @@ jobs:
         run: php artisan db:seed --class=TestEnvironmentSeeder --force
 
       - name: Run Unit Tests
-        run: php artisan test --configuration=phpunit.ci.xml tests/Unit/
+        run: php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Unit/
 
       - name: Run Core & Auth Feature Tests
         run: |
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/ExampleTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/DatabaseIsolationTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/Auth/
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/UserManagementFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/ExampleTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/DatabaseIsolationTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/Auth/
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/UserManagementFeatureTest.php
 
       - name: Run Security & Master Feature Tests
         run: |
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/MasterDanSkripsiSecurityFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/MahasiswaFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/DosenFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/DospemDanBimbinganSecurityFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/PengajuanDospemSecurityFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/UjianDanNilaiSecurityFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/MasterDanSkripsiSecurityFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/MahasiswaFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/DosenFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/DospemDanBimbinganSecurityFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/PengajuanDospemSecurityFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/UjianDanNilaiSecurityFeatureTest.php
 
       - name: Run Workflow & Notification Feature Tests
         run: |
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/NotificationSecurityFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/AcademicNotificationTriggerFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/NotificationBroadcastingFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/KaprodiWorkflowFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/PengajuanJudulFeatureTest.php
-          php artisan test --configuration=phpunit.ci.xml tests/Feature/AdminPenugasanKaprodiFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/NotificationSecurityFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/AcademicNotificationTriggerFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/NotificationBroadcastingFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/KaprodiWorkflowFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/PengajuanJudulFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/AdminPenugasanKaprodiFeatureTest.php
 
       - name: Run B-CHAT End-to-End & Security Tests
-        run: php artisan test --configuration=phpunit.ci.xml tests/Feature/Bchat tests/Unit/Services tests/Unit/BchatPhase5b1SchemaAndRelationsTest.php
+        run: php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/Bchat tests/Unit/Services tests/Unit/BchatPhase5b1SchemaAndRelationsTest.php
