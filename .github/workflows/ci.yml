@@ -117,7 +117,34 @@ jobs:
           done
           echo "MySQL service is healthy and listening on 127.0.0.1:3307 after ${ELAPSED}s."
 
-          ACTUAL_DAEMON_PORT=$(sudo mysql -N -s -e "SELECT @@port;")
+          # Deteksi metode autentikasi awal root pada runner (password 'root', blank, atau unix socket sudo)
+          MYSQL_ROOT_MODE=""
+          if MYSQL_PWD=root mysql -u root -e "SELECT 1;" &> /dev/null; then
+            MYSQL_ROOT_MODE="pwd_root"
+          elif mysql -u root -e "SELECT 1;" &> /dev/null; then
+            MYSQL_ROOT_MODE="blank"
+          elif sudo mysql -e "SELECT 1;" &> /dev/null; then
+            MYSQL_ROOT_MODE="sudo_socket"
+          else
+            echo "::error::Gagal mengautentikasi ke MySQL server runner sebagai root menggunakan kredensial standar."
+            exit 1
+          fi
+
+          run_root_mysql() {
+            case "$MYSQL_ROOT_MODE" in
+              pwd_root)
+                MYSQL_PWD=root mysql -u root "$@"
+                ;;
+              blank)
+                mysql -u root "$@"
+                ;;
+              sudo_socket)
+                sudo mysql "$@"
+                ;;
+            esac
+          }
+
+          ACTUAL_DAEMON_PORT=$(run_root_mysql -N -s -e "SELECT @@port;")
           if [ "$ACTUAL_DAEMON_PORT" != "3307" ]; then
             echo "::error::MySQL daemon is running on port [$ACTUAL_DAEMON_PORT] instead of disposable port 3307."
             exit 1
@@ -135,16 +162,7 @@ jobs:
           fi
 
           # Configure root password and test user on loopback interfaces
-          # Deteksi autentikasi awal root pada runner (default runner image: 'root', fallback: blank)
-          INIT_ROOT_PASS=""
-          if MYSQL_PWD=root mysql -u root -e "SELECT 1;" &> /dev/null; then
-            INIT_ROOT_PASS="root"
-          elif ! mysql -u root -e "SELECT 1;" &> /dev/null; then
-            echo "::error::Gagal mengautentikasi ke MySQL server runner sebagai root menggunakan kredensial standar."
-            exit 1
-          fi
-
-          MYSQL_PWD="$INIT_ROOT_PASS" mysql -u root -e "
+          run_root_mysql -e "
             ALTER USER 'root'@'localhost' IDENTIFIED BY '${MYSQL_ROOT_PASSWORD}';
             CREATE DATABASE IF NOT EXISTS \`manajemen_skripsi_test\`;
             CREATE USER IF NOT EXISTS 'unuha_tester'@'localhost' IDENTIFIED BY '${DB_PASSWORD}';
