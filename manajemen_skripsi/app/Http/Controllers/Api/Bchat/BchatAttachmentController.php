@@ -15,6 +15,7 @@ use App\Models\BchatCommit;
 use App\Models\BchatDeviceEviction;
 use App\Models\BchatRoom;
 use App\Models\BchatRoomSession;
+use App\Models\BchatStorageBlob;
 use App\Models\BchatUploadSession;
 use App\Policies\BchatAttachmentPolicy;
 use App\Services\BchatAttachmentService;
@@ -156,20 +157,20 @@ class BchatAttachmentController extends Controller
                 ];
             });
 
-            return response()->json([
-                'status'  => 'success',
-                'message' => 'Sesi unggah lampiran berhasil dibuat.',
-                'data'    => [
-                    'session_uuid'     => $result['session']->session_uuid,
-                    'attachment_uuid'  => $result['attachment']->attachment_uuid,
-                    'room_uuid'        => $room->room_uuid,
-                    'total_chunks'     => $result['session']->total_chunks,
-                    'ciphertext_bytes' => $result['session']->total_bytes,
-                    'plaintext_bytes'  => $result['attachment']->plaintext_bytes,
-                    'status'           => $result['session']->status,
-                    'expires_at'       => $result['session']->expires_at->toIso8601String(),
-                ],
-            ], 201);
+        return response()->json([
+            'status'  => 'success',
+            'message' => 'Sesi unggah lampiran berhasil dibuat.',
+            'data'    => [
+                'session_uuid'     => $result['session']->session_uuid,
+                'attachment_uuid'  => $result['attachment']->attachment_uuid,
+                'room_uuid'        => $room->room_uuid,
+                'total_chunks'     => $result['session']->total_chunks,
+                'ciphertext_bytes' => $result['session']->total_bytes,
+                'plaintext_bytes'  => $result['attachment']->plaintext_bytes,
+                'status'           => $result['session']->status,
+                'expires_at'       => $result['session']->expires_at->toIso8601String(),
+            ],
+        ], 201);
         } catch (BchatAttachmentException $e) {
             return $this->errorResponse($e->getMessage(), $e->getErrorCode(), $e->getHttpStatus());
         } catch (Throwable $e) {
@@ -179,6 +180,71 @@ class BchatAttachmentController extends Controller
                 500
             );
         }
+    }
+
+    /**
+     * [GET /api/bchat/rooms/{roomUuid}/attachments/upload-session/{sessionUuid}]
+     *
+     * Mengambil status sesi unggah & daftar chunk yang sudah diterima agar klien dapat melanjutkan unggahan (resume).
+     */
+    public function showUploadSession(Request $request, string $roomUuid, string $sessionUuid): JsonResponse
+    {
+        $user = $request->user();
+        if (!$user) {
+            return $this->errorResponse('Pengguna belum terautentikasi.', 'UNAUTHENTICATED', 401);
+        }
+
+        $room = $this->findAndAuthorizeRoom($roomUuid, $user, 'upload');
+        if ($room instanceof JsonResponse) {
+            return $room;
+        }
+
+        $cleanSessionUuid = strtolower(trim($sessionUuid));
+        if (!Str::isUuid($cleanSessionUuid)) {
+            return $this->errorResponse('Format UUID sesi unggah tidak valid.', 'INVALID_SESSION_UUID', 422);
+        }
+
+        $session = BchatUploadSession::with('attachment')
+            ->where('room_id', $room->id)
+            ->where('session_uuid', $cleanSessionUuid)
+            ->first();
+
+        if (!$session) {
+            return $this->errorResponse('Sesi unggah tidak ditemukan pada ruang obrolan ini.', 'SESSION_NOT_FOUND', 404);
+        }
+
+        if ((int) $session->user_id !== (int) $user->id) {
+            return $this->errorResponse(
+                'Anda tidak memiliki izin melihat status sesi milik pengguna lain.',
+                'FORBIDDEN_NOT_SESSION_OWNER',
+                403
+            );
+        }
+
+        $uploadedChunks = [];
+        if ($session->attachment) {
+            $uploadedChunks = BchatAttachmentChunk::where('attachment_id', $session->attachment->id)
+                ->orderBy('chunk_index', 'asc')
+                ->pluck('chunk_index')
+                ->map(fn ($idx) => (int) $idx)
+                ->values()
+                ->all();
+        }
+
+        return response()->json([
+            'status'  => 'success',
+            'message' => 'Status sesi unggah berhasil diambil.',
+            'data'    => [
+                'session_uuid'           => (string) $session->session_uuid,
+                'attachment_uuid'        => $session->attachment?->attachment_uuid,
+                'room_uuid'              => (string) $room->room_uuid,
+                'status'                 => (string) $session->status,
+                'total_chunks'           => (int) $session->total_chunks,
+                'uploaded_chunk_indices' => $uploadedChunks,
+                'is_expired'             => $session->isExpired() || $session->status === 'EXPIRED',
+                'expires_at'             => $session->expires_at?->toIso8601String(),
+            ],
+        ], 200);
     }
 
     /**
@@ -207,42 +273,11 @@ class BchatAttachmentController extends Controller
             return $this->errorResponse('Format UUID sesi unggah tidak valid.', 'INVALID_SESSION_UUID', 422);
         }
 
-        // Cari sesi dalam lingkup room (Mencegah probe sesi lintas room)
-        $session = BchatUploadSession::where('room_id', $room->id)
-            ->where('session_uuid', $cleanSessionUuid)
-            ->first();
-
-        if (!$session) {
-            return $this->errorResponse('Sesi unggah tidak ditemukan pada ruang obrolan ini.', 'SESSION_NOT_FOUND', 404);
-        }
-
-        // Validasi kepemilikan sesi (Hanya pengguna pembuat sesi yang berhak mengunggah chunk)
-        if ((int) $session->user_id !== (int) $user->id) {
-            return $this->errorResponse(
-                'Anda tidak memiliki izin mengunggah potongan chunk pada sesi milik pengguna lain.',
-                'FORBIDDEN_NOT_SESSION_OWNER',
-                403
-            );
-        }
-
-        // Validasi status sesi dan batas kedaluwarsa
-        if ($session->isExpired() || $session->status === 'EXPIRED') {
-            return $this->errorResponse('Sesi unggah telah kedaluwarsa.', 'SESSION_EXPIRED', 410);
-        }
-
-        if ($session->status !== 'UPLOADING') {
-            return $this->errorResponse(
-                "Sesi unggah tidak dalam status penerimaan berkas (status: {$session->status}).",
-                'INVALID_SESSION_STATUS',
-                409
-            );
-        }
-
-        // Validasi indeks chunk numerik integer (zero-based: 0 <= chunkIndex < total_chunks)
+        // Validasi indeks chunk numerik integer awal (harus >= 0; batas atas diverifikasi di bawah lock)
         $chunkIndexInt = filter_var($chunkIndex, FILTER_VALIDATE_INT);
-        if ($chunkIndexInt === false || $chunkIndexInt < 0 || $chunkIndexInt >= (int) $session->total_chunks) {
+        if ($chunkIndexInt === false || $chunkIndexInt < 0) {
             return $this->errorResponse(
-                "Indeks chunk ({$chunkIndex}) di luar rentang sah [0.." . ($session->total_chunks - 1) . '].',
+                "Indeks chunk ({$chunkIndex}) tidak valid (harus bilangan bulat non-negatif).",
                 'CHUNK_INDEX_OUT_OF_RANGE',
                 422
             );
@@ -280,66 +315,164 @@ class BchatAttachmentController extends Controller
             }
         }
 
-        $attachment = $session->attachment;
-        if (!$attachment) {
-            return $this->errorResponse('Relasi berkas lampiran tidak ditemukan pada sesi ini.', 'ATTACHMENT_NOT_FOUND', 500);
-        }
-
         try {
-            // Evaluasi Idempotensi dan Pencegahan Konflik Duplikasi Hash
-            $existingChunk = BchatAttachmentChunk::where('attachment_id', $attachment->id)
-                ->where('chunk_index', $chunkIndexInt)
-                ->first();
+            // Urutan lock wajib (DAG): US -> A -> AC -> SB
+            $txResult = DB::transaction(function () use (
+                $room,
+                $user,
+                $cleanSessionUuid,
+                $chunkIndexInt,
+                $rawBytes,
+                $payloadLength,
+                $calculatedHash
+            ) {
+                $session = BchatUploadSession::where('room_id', $room->id)
+                    ->where('session_uuid', $cleanSessionUuid)
+                    ->lockForUpdate()
+                    ->first();
 
-            if ($existingChunk) {
-                if (hash_equals(strtolower($existingChunk->storage_hash_sha256), $calculatedHash)) {
-                    // Idempotent hit: chunk identik sudah pernah berhasil disimpan
-                    return response()->json([
-                        'status'  => 'success',
-                        'message' => 'Potongan chunk sudah pernah diterima sebelumnya (idempoten).',
-                        'data'    => [
-                            'session_uuid'        => $session->session_uuid,
-                            'attachment_uuid'     => $attachment->attachment_uuid,
-                            'chunk_index'         => $existingChunk->chunk_index,
-                            'payload_length'      => $existingChunk->payload_length,
-                            'storage_hash_sha256' => $existingChunk->storage_hash_sha256,
-                            'is_replayed'         => true,
-                        ],
-                    ], 200);
+                if (!$session) {
+                    throw new BchatAttachmentException('Sesi unggah tidak ditemukan pada ruang obrolan ini.', 'SESSION_NOT_FOUND', 404);
                 }
 
-                // Konflik: chunk dengan indeks yang sama memiliki hash berbeda
-                return $this->errorResponse(
-                    'Benturan data: chunk dengan indeks ini sudah tersimpan dengan isi/hash yang berbeda.',
-                    'CHUNK_HASH_CONFLICT',
-                    409
-                );
-            }
+                if ((int) $session->user_id !== (int) $user->id) {
+                    throw new BchatAttachmentException(
+                        'Anda tidak memiliki izin mengunggah potongan chunk pada sesi milik pengguna lain.',
+                        'FORBIDDEN_NOT_SESSION_OWNER',
+                        403
+                    );
+                }
 
-            // Simpan biner ciphertext ke disk privat Laravel
-            $storeResult = $this->attachmentService->storeCiphertextChunk($rawBytes, $calculatedHash);
+                if ($session->isExpired() || $session->status === 'EXPIRED') {
+                    throw new BchatAttachmentException('Sesi unggah telah kedaluwarsa.', 'SESSION_EXPIRED', 410);
+                }
 
-            // Simpan rekaman chunk ke basis data
-            $chunk = BchatAttachmentChunk::create([
-                'attachment_id'       => $attachment->id,
-                'chunk_index'         => $chunkIndexInt,
-                'payload_length'      => $storeResult['payload_length'],
-                'storage_path'        => $storeResult['storage_path'],
-                'storage_hash_sha256' => $storeResult['storage_hash_sha256'],
-            ]);
+                if ($session->status !== 'UPLOADING') {
+                    throw new BchatAttachmentException(
+                        "Sesi unggah tidak dalam status penerimaan berkas (status: {$session->status}).",
+                        'INVALID_SESSION_STATUS',
+                        409
+                    );
+                }
+
+                if ($chunkIndexInt >= (int) $session->total_chunks) {
+                    throw new BchatAttachmentException(
+                        "Indeks chunk ({$chunkIndexInt}) di luar rentang sah [0.." . ($session->total_chunks - 1) . '].',
+                        'CHUNK_INDEX_OUT_OF_RANGE',
+                        422
+                    );
+                }
+
+                $attachment = $session->attachment()->lockForUpdate()->first();
+                if (!$attachment) {
+                    throw new BchatAttachmentException('Relasi berkas lampiran tidak ditemukan pada sesi ini.', 'ATTACHMENT_NOT_FOUND', 500);
+                }
+
+                if ($attachment->message_id !== null || $attachment->status !== 'PENDING_MESSAGE') {
+                    throw new BchatAttachmentException(
+                        "Lampiran tidak berada dalam status PENDING_MESSAGE yang sah untuk unggahan (status: {$attachment->status}).",
+                        'INVALID_ATTACHMENT_STATUS',
+                        409
+                    );
+                }
+
+                $existingChunk = BchatAttachmentChunk::where('attachment_id', $attachment->id)
+                    ->where('chunk_index', $chunkIndexInt)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($existingChunk && !hash_equals(strtolower($existingChunk->storage_hash_sha256), $calculatedHash)) {
+                    throw new BchatAttachmentException(
+                        'Benturan data: chunk dengan indeks ini sudah tersimpan dengan isi/hash yang berbeda.',
+                        'CHUNK_HASH_CONFLICT',
+                        409
+                    );
+                }
+
+                $canonicalPath = $this->attachmentService->generateStoragePath($calculatedHash);
+                $cleanPath = $existingChunk
+                    ? $this->attachmentService->sanitizeStoragePath($existingChunk->storage_path)
+                    : $canonicalPath;
+
+                if ($cleanPath !== $canonicalPath) {
+                    throw new BchatAttachmentException(
+                        'Path chunk tersimpan tidak selaras dengan path kanonikal SHA-256.',
+                        'STORAGE_PATH_HASH_MISMATCH',
+                        500
+                    );
+                }
+
+                // Kunci baris registry blob sebelum pemeriksaan/penulisan file fisik
+                $lockedBlob = $this->attachmentService->lockCanonicalBlob($cleanPath, $calculatedHash);
+
+                // Jika file fisik sudah ada di disk namun korup, cek apakah masih direferensikan DB
+                if (
+                    $this->attachmentService->hasChunk($cleanPath)
+                    && !$this->attachmentService->isValidBlobOnDisk($cleanPath, $payloadLength, $calculatedHash)
+                ) {
+                    $hasRefs = BchatAttachmentChunk::where('storage_path', $cleanPath)->exists();
+                    if ($hasRefs) {
+                        throw new BchatAttachmentException(
+                            'Berkas blob yang masih direferensikan database ditemukan dalam keadaan korup.',
+                            'STORAGE_EXISTING_BLOB_CORRUPTED',
+                            500
+                        );
+                    }
+
+                    $this->attachmentService->deleteCorruptUnreferencedTarget($cleanPath);
+                }
+
+                // Baik unggahan baru maupun replay memverifikasi/memulihkan file fisik via R2-B2A
+                $storeResult = $this->attachmentService->storeCiphertextChunk($rawBytes, $calculatedHash);
+
+                $lockedBlob->storage_hash_sha256 = $calculatedHash;
+                $lockedBlob->payload_length = $storeResult['payload_length'];
+                $lockedBlob->status = BchatStorageBlob::STATUS_ACTIVE;
+                $lockedBlob->last_verified_at = now();
+                $lockedBlob->save();
+
+                if ($existingChunk) {
+                    return [
+                        'session'     => $session,
+                        'attachment'  => $attachment,
+                        'chunk'       => $existingChunk,
+                        'is_replayed' => true,
+                    ];
+                }
+
+                $chunk = BchatAttachmentChunk::create([
+                    'attachment_id'       => $attachment->id,
+                    'chunk_index'         => $chunkIndexInt,
+                    'payload_length'      => $storeResult['payload_length'],
+                    'storage_path'        => $cleanPath,
+                    'storage_hash_sha256' => $storeResult['storage_hash_sha256'],
+                ]);
+
+                return [
+                    'session'     => $session,
+                    'attachment'  => $attachment,
+                    'chunk'       => $chunk,
+                    'is_replayed' => false,
+                ];
+            }, 3);
+
+            $isReplayed = (bool) $txResult['is_replayed'];
+            $chunk = $txResult['chunk'];
 
             return response()->json([
                 'status'  => 'success',
-                'message' => 'Potongan chunk ciphertext berhasil disimpan.',
+                'message' => $isReplayed
+                    ? 'Potongan chunk sudah pernah diterima dan terverifikasi sebelumnya (idempoten).'
+                    : 'Potongan chunk ciphertext berhasil disimpan.',
                 'data'    => [
-                    'session_uuid'        => $session->session_uuid,
-                    'attachment_uuid'     => $attachment->attachment_uuid,
+                    'session_uuid'        => $txResult['session']->session_uuid,
+                    'attachment_uuid'     => $txResult['attachment']->attachment_uuid,
                     'chunk_index'         => $chunk->chunk_index,
                     'payload_length'      => $chunk->payload_length,
                     'storage_hash_sha256' => $chunk->storage_hash_sha256,
-                    'is_replayed'         => false,
+                    'is_replayed'         => $isReplayed,
                 ],
-            ], 201);
+            ], $isReplayed ? 200 : 201);
         } catch (BchatAttachmentException $e) {
             return $this->errorResponse($e->getMessage(), $e->getErrorCode(), $e->getHttpStatus());
         } catch (Throwable $e) {
@@ -374,8 +507,15 @@ class BchatAttachmentController extends Controller
         }
 
         try {
+            // Urutan lock wajib (DAG): RS -> US -> A -> AC
             $result = DB::transaction(function () use ($room, $user, $cleanSessionUuid, $request) {
-                // Kunci baris sesi unggah
+                // 1. Kunci sesi kriptografi MLS aktif terlebih dahulu (sebelum US & A)
+                $currentActiveSession = BchatRoomSession::where('room_id', $room->id)
+                    ->where('status', 'ACTIVE')
+                    ->lockForUpdate()
+                    ->first();
+
+                // 2. Kunci baris sesi unggah
                 $session = BchatUploadSession::where('room_id', $room->id)
                     ->where('session_uuid', $cleanSessionUuid)
                     ->lockForUpdate()
@@ -418,16 +558,19 @@ class BchatAttachmentController extends Controller
                     );
                 }
 
+                // 3. Kunci baris attachment
                 $attachment = $session->attachment()->lockForUpdate()->first();
                 if (!$attachment) {
                     throw new BchatAttachmentException('Record lampiran tidak ditemukan.', 'ATTACHMENT_NOT_FOUND', 500);
                 }
 
-                // Validasi bahwa sesi kriptografi tempat upload dimulai masih ACTIVE dan tidak berganti generasi
-                $currentActiveSession = BchatRoomSession::where('room_id', $room->id)
-                    ->where('status', 'ACTIVE')
-                    ->lockForUpdate()
-                    ->first();
+                if ($attachment->message_id !== null || $attachment->status !== 'PENDING_MESSAGE') {
+                    throw new BchatAttachmentException(
+                        "Status lampiran tidak sah untuk difinalisasi (status: {$attachment->status}).",
+                        'INVALID_ATTACHMENT_STATUS',
+                        409
+                    );
+                }
 
                 if (!$currentActiveSession) {
                     throw new BchatAttachmentException(
@@ -449,7 +592,7 @@ class BchatAttachmentController extends Controller
                     $attachment->session_id = $currentActiveSession->id;
                 }
 
-                // Ambil seluruh chunk yang tersimpan
+                // 4. Ambil & kunci seluruh chunk dalam urutan deterministik
                 $chunks = BchatAttachmentChunk::where('attachment_id', $attachment->id)
                     ->orderBy('chunk_index', 'asc')
                     ->lockForUpdate()
@@ -572,13 +715,42 @@ class BchatAttachmentController extends Controller
             return $this->errorResponse('Format UUID lampiran tidak valid.', 'INVALID_ATTACHMENT_UUID', 422);
         }
 
-        // Cari lampiran dalam lingkup room yang sama (Isolasi room ketat)
-        $attachment = BchatAttachment::where('room_id', $room->id)
+        // Cari lampiran dalam lingkup room yang sama beserta parent message (Isolasi room ketat)
+        $attachment = BchatAttachment::with('message')
+            ->where('room_id', $room->id)
             ->where('attachment_uuid', $cleanAttUuid)
             ->first();
 
         if (!$attachment) {
             return $this->errorResponse('Lampiran tidak ditemukan pada ruang obrolan ini.', 'ATTACHMENT_NOT_FOUND', 404);
+        }
+
+        // Tolak lampiran yang sudah dicabut/yatim (ORPHANED) atau parent message-nya telah dihapus
+        $parentMessage = $attachment->message;
+        $isParentDeleted = $parentMessage !== null
+            && Schema::hasColumn('bchat_messages', 'deleted_at')
+            && $parentMessage->getAttribute('deleted_at') !== null;
+
+        if ($attachment->status === 'ORPHANED' || $isParentDeleted) {
+            return $this->errorResponse(
+                'Lampiran tidak lagi dapat diakses karena pesan terkait telah dihapus atau dicabut.',
+                'ATTACHMENT_REVOKED',
+                410
+            );
+        }
+
+        // Lampiran wajib berstatus ATTACHED dan terikat pada pesan aktif di room yang sama
+        if (
+            $attachment->status !== 'ATTACHED'
+            || $attachment->message_id === null
+            || $parentMessage === null
+            || (int) $parentMessage->room_id !== (int) $room->id
+        ) {
+            return $this->errorResponse(
+                'Lampiran belum terikat pada pesan aktif yang sah untuk diunduh.',
+                'ATTACHMENT_NOT_ATTACHED',
+                409
+            );
         }
 
         $chunkIndexInt = filter_var($chunkIndex, FILTER_VALIDATE_INT);

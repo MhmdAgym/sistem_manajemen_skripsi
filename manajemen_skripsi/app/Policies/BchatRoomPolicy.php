@@ -170,5 +170,32 @@ class BchatRoomPolicy
     {
         return false;
     }
+
+    /**
+     * Menentukan apakah dosen pembimbing sah dapat membuka kembali room ARCHIVED_READONLY.
+     * Ditolak jika:
+     * - Bukan dosen
+     * - Status room bukan ARCHIVED_READONLY
+     * - Penugasan bukan AKTIF (misal DIGANTI/DIBATALKAN)
+     * - Bukan anggota aktif dosen_pembimbing di room tersebut
+     */
+    public function reopen(User $user, BchatRoom $room): bool
+    {
+        if ($user->role !== 'dosen' || $room->status !== 'ARCHIVED_READONLY') {
+            return false;
+        }
+
+        $penugasan = $room->penugasanPembimbing;
+        if (!$penugasan || $penugasan->status_penugasan !== 'AKTIF') {
+            return false;
+        }
+
+        $member = $room->members()->where('user_id', $user->id)->first();
+        if (!$member || $member->role !== 'dosen_pembimbing' || !(bool) $member->is_active) {
+            return false;
+        }
+
+        return true;
+    }
 }
 

@@ -1012,5 +1012,323 @@ class BchatKeyPackageFeatureTest extends TestCase
         // Harus mengambil paket 2 (tertua yang belum dikonsumsi)
         $this->assertEquals($pkg2Available['key_package_hash'], $response->json('data.key_package_hash'));
     }
+
+    // =========================================================================
+    // BAGIAN 4: PENGUJIAN ENDPOINT STATUS KEYPACKAGE (17 SKENARIO + READ-ONLY)
+    // =========================================================================
+
+    private function buildStatusUrl(array $query): string
+    {
+        return '/api/bchat/key-packages/status?' . http_build_query($query);
+    }
+
+    /**
+     * 30. Request status KeyPackage tanpa autentikasi ditolak HTTP 401.
+     */
+    public function test_status_guest_is_rejected_with_401(): void
+    {
+        $response = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => (string) Str::uuid(),
+        ]));
+
+        $response->assertStatus(401);
+    }
+
+    /**
+     * 31. Parameter device_uuid hilang atau tidak valid menghasilkan HTTP 422.
+     */
+    public function test_status_missing_or_invalid_device_uuid_returns_422(): void
+    {
+        $user = $this->createTestUser();
+        Sanctum::actingAs($user);
+
+        $missingResponse = $this->getJson('/api/bchat/key-packages/status');
+        $missingResponse->assertStatus(422)
+            ->assertJsonValidationErrors(['device_uuid']);
+
+        $invalidResponse = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => 'not-a-valid-uuid',
+        ]));
+        $invalidResponse->assertStatus(422)
+            ->assertJsonValidationErrors(['device_uuid']);
+    }
+
+    /**
+     * 32. Format hash invalid (bukan 64 lowercase hex) menghasilkan HTTP 422.
+     */
+    public function test_status_invalid_hash_format_returns_422(): void
+    {
+        $user = $this->createTestUser();
+        $device = $this->createTestDevice($user);
+        Sanctum::actingAs($user);
+
+        $shortHashResponse = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => $device->device_uuid,
+            'hashes'      => ['abcd1234'],
+        ]));
+        $shortHashResponse->assertStatus(422)
+            ->assertJsonValidationErrors(['hashes.0']);
+
+        $uppercaseHashResponse = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => $device->device_uuid,
+            'hashes'      => [str_repeat('A', 64)],
+        ]));
+        $uppercaseHashResponse->assertStatus(422)
+            ->assertJsonValidationErrors(['hashes.0']);
+    }
+
+    /**
+     * 33. Jumlah hash lebih dari 25 item menghasilkan HTTP 422.
+     */
+    public function test_status_more_than_25_hashes_returns_422(): void
+    {
+        $user = $this->createTestUser();
+        $device = $this->createTestDevice($user);
+        Sanctum::actingAs($user);
+
+        $hashes = [];
+        for ($i = 0; $i < 26; $i++) {
+            $hashes[] = hash('sha256', 'excess-hash-' . $i);
+        }
+
+        $response = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => $device->device_uuid,
+            'hashes'      => $hashes,
+        ]));
+
+        $response->assertStatus(422)
+            ->assertJsonValidationErrors(['hashes']);
+    }
+
+    /**
+     * 34. Header X-Bchat-Device-Uuid yang tidak cocok dengan query menghasilkan HTTP 403 DEVICE_UUID_MISMATCH.
+     */
+    public function test_status_header_device_uuid_mismatch_returns_403(): void
+    {
+        $user = $this->createTestUser();
+        $device = $this->createTestDevice($user);
+        Sanctum::actingAs($user);
+
+        $response = $this->withHeader('X-Bchat-Device-Uuid', (string) Str::uuid())
+            ->getJson($this->buildStatusUrl([
+                'device_uuid' => $device->device_uuid,
+            ]));
+
+        $response->assertStatus(403)
+            ->assertExactJson([
+                'status'     => 'error',
+                'message'    => 'Header X-Bchat-Device-Uuid tidak cocok dengan device_uuid permintaan.',
+                'error_code' => 'DEVICE_UUID_MISMATCH',
+            ]);
+    }
+
+    /**
+     * 35 & 36. UUID tidak dikenal dan device milik user lain menghasilkan 404 DEVICE_NOT_FOUND identik (anti-enumeration).
+     */
+    public function test_status_unknown_and_cross_user_device_return_identical_404(): void
+    {
+        $userA = $this->createTestUser();
+        $userB = $this->createTestUser();
+        $deviceB = $this->createTestDevice($userB);
+
+        Sanctum::actingAs($userA);
+
+        $unknownResponse = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => (string) Str::uuid(),
+        ]));
+        $crossUserResponse = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => $deviceB->device_uuid,
+        ]));
+
+        $unknownResponse->assertStatus(404)
+            ->assertJson([
+                'status'     => 'error',
+                'error_code' => 'DEVICE_NOT_FOUND',
+            ]);
+        $crossUserResponse->assertStatus(404);
+
+        $this->assertSame($unknownResponse->json(), $crossUserResponse->json());
+    }
+
+    /**
+     * 37. Device berstatus REVOKED / non-ACTIVE ditolak HTTP 403 DEVICE_NOT_ACTIVE.
+     */
+    public function test_status_revoked_or_non_active_device_returns_403_device_not_active(): void
+    {
+        $user = $this->createTestUser();
+        $revokedDevice = $this->createTestDevice($user, 'REVOKED');
+        Sanctum::actingAs($user);
+
+        $response = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => $revokedDevice->device_uuid,
+        ]));
+
+        $response->assertStatus(403)
+            ->assertJson([
+                'status'     => 'error',
+                'error_code' => 'DEVICE_NOT_ACTIVE',
+            ]);
+    }
+
+    /**
+     * 38. Device ACTIVE tetapi is_trusted=false ditolak HTTP 403 DEVICE_NOT_TRUSTED.
+     */
+    public function test_status_untrusted_active_device_returns_403_device_not_trusted(): void
+    {
+        $user = $this->createTestUser();
+        $untrustedDevice = $this->createTestDevice($user, 'ACTIVE');
+        $untrustedDevice->update([
+            'is_trusted' => false,
+            'trusted_at' => null,
+        ]);
+        Sanctum::actingAs($user);
+
+        $response = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => $untrustedDevice->device_uuid,
+        ]));
+
+        $response->assertStatus(403)
+            ->assertJson([
+                'status'     => 'error',
+                'error_code' => 'DEVICE_NOT_TRUSTED',
+            ]);
+    }
+
+    /**
+     * 39. Device trusted tanpa KeyPackage mengembalikan ketiga count bernilai 0 dan matched_hashes kosong.
+     */
+    public function test_status_trusted_device_without_key_packages_returns_zero_counts(): void
+    {
+        $user = $this->createTestUser();
+        $device = $this->createTestDevice($user, 'ACTIVE');
+        Sanctum::actingAs($user);
+
+        $response = $this->withHeader('X-Bchat-Device-Uuid', strtoupper($device->device_uuid))
+            ->getJson($this->buildStatusUrl([
+                'device_uuid' => $device->device_uuid,
+            ]));
+
+        $response->assertStatus(200)
+            ->assertExactJson([
+                'status' => 'success',
+                'data'   => [
+                    'device_uuid'    => $device->device_uuid,
+                    'device_status'  => 'ACTIVE',
+                    'is_trusted'     => true,
+                    'total_count'    => 0,
+                    'active_count'   => 0,
+                    'consumed_count' => 0,
+                    'matched_hashes' => [],
+                ],
+            ]);
+    }
+
+    /**
+     * 40, 41 & 46. Hitungan active_count, consumed_count, total_count akurat, data DB tidak bermutasi,
+     * dan response tidak mengekspos key_package_data, user_id, atau database id.
+     */
+    public function test_status_counts_active_and_consumed_accurately_without_leaking_sensitive_fields_or_mutating_db(): void
+    {
+        $user = $this->createTestUser();
+        $device = $this->createTestDevice($user, 'ACTIVE');
+
+        $kpActive1 = $this->createActiveKeyPackage($user, $device, false);
+        $kpActive2 = $this->createActiveKeyPackage($user, $device, false);
+        $kpConsumed1 = $this->createActiveKeyPackage($user, $device, true);
+
+        $beforeSnapshots = BchatKeyPackage::where('device_id', $device->id)
+            ->orderBy('id', 'asc')
+            ->get(['id', 'user_id', 'device_id', 'key_package_hash', 'is_consumed', 'consumed_at', 'updated_at'])
+            ->toArray();
+
+        Sanctum::actingAs($user);
+
+        $response = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => $device->device_uuid,
+            'hashes'      => [
+                $kpActive1->key_package_hash,
+                $kpConsumed1->key_package_hash,
+            ],
+        ]));
+
+        $response->assertStatus(200);
+        $data = $response->json('data');
+
+        $this->assertSame($device->device_uuid, $data['device_uuid']);
+        $this->assertSame('ACTIVE', $data['device_status']);
+        $this->assertTrue($data['is_trusted']);
+        $this->assertSame(3, $data['total_count']);
+        $this->assertSame(2, $data['active_count']);
+        $this->assertSame(1, $data['consumed_count']);
+        $this->assertSame($data['active_count'] + $data['consumed_count'], $data['total_count']);
+
+        $this->assertArrayNotHasKey('id', $data);
+        $this->assertArrayNotHasKey('user_id', $data);
+        $this->assertArrayNotHasKey('device_id', $data);
+        $this->assertArrayNotHasKey('key_package_data', $data);
+
+        $this->assertCount(2, $data['matched_hashes']);
+        foreach ($data['matched_hashes'] as $item) {
+            $this->assertSame(['key_package_hash', 'is_consumed', 'created_at'], array_keys($item));
+            $this->assertArrayNotHasKey('key_package_data', $item);
+            $this->assertArrayNotHasKey('user_id', $item);
+            $this->assertArrayNotHasKey('id', $item);
+            $this->assertArrayNotHasKey('device_id', $item);
+        }
+
+        $rawContent = (string) $response->getContent();
+        $this->assertStringNotContainsString('key_package_data', $rawContent);
+        $this->assertStringNotContainsString('"user_id"', $rawContent);
+
+        // Pastikan read-only mutlak: tidak ada baris atau kolom KeyPackage yang berubah
+        $afterSnapshots = BchatKeyPackage::where('device_id', $device->id)
+            ->orderBy('id', 'asc')
+            ->get(['id', 'user_id', 'device_id', 'key_package_hash', 'is_consumed', 'consumed_at', 'updated_at'])
+            ->toArray();
+        $this->assertSame($beforeSnapshots, $afterSnapshots);
+    }
+
+    /**
+     * 42, 43, 44 & 45. Pencocokan hashes hanya mengembalikan milik device target; hash device lain milik user sama,
+     * hash user lain tidak bocor; dan hash duplikat dalam query tidak menggandakan hasil.
+     */
+    public function test_status_hashes_strictly_scoped_to_target_device_and_user_and_deduplicated(): void
+    {
+        $user = $this->createTestUser();
+        $otherUser = $this->createTestUser();
+
+        $targetDevice = $this->createTestDevice($user, 'ACTIVE');
+        $sameUserOtherDevice = $this->createTestDevice($user, 'ACTIVE');
+        $otherUserDevice = $this->createTestDevice($otherUser, 'ACTIVE');
+
+        $kpTarget = $this->createActiveKeyPackage($user, $targetDevice, false);
+        $kpSameUserOtherDevice = $this->createActiveKeyPackage($user, $sameUserOtherDevice, false);
+        $kpOtherUser = $this->createActiveKeyPackage($otherUser, $otherUserDevice, false);
+        $unknownHash = hash('sha256', 'non-existent-hash');
+
+        Sanctum::actingAs($user);
+
+        $response = $this->getJson($this->buildStatusUrl([
+            'device_uuid' => $targetDevice->device_uuid,
+            'hashes'      => [
+                $kpTarget->key_package_hash,
+                $kpTarget->key_package_hash, // Duplikat harus dideduplikasi
+                $kpSameUserOtherDevice->key_package_hash,
+                $kpOtherUser->key_package_hash,
+                $unknownHash,
+            ],
+        ]));
+
+        $response->assertStatus(200);
+        $data = $response->json('data');
+
+        $this->assertSame(1, $data['total_count']);
+        $this->assertSame(1, $data['active_count']);
+        $this->assertSame(0, $data['consumed_count']);
+        $this->assertCount(1, $data['matched_hashes']);
+        $this->assertSame($kpTarget->key_package_hash, $data['matched_hashes'][0]['key_package_hash']);
+        $this->assertFalse($data['matched_hashes'][0]['is_consumed']);
+        $this->assertNotEmpty($data['matched_hashes'][0]['created_at']);
+    }
 }
 

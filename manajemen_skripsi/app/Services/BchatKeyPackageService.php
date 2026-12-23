@@ -620,6 +620,133 @@ class BchatKeyPackageService
     }
 
     /**
+     * Membaca status metadata KeyPackage milik perangkat spesifik pengguna secara murni read-only.
+     * Tidak melakukan SELECT key_package_data dan tidak mengungkapkan keberadaan hash milik perangkat lain.
+     *
+     * @param User $user Pengguna terautentikasi via Sanctum
+     * @param string $deviceUuid UUID perangkat target
+     * @param array<int, string> $hashes Daftar opsional hash SHA-256 (maks 25 item)
+     * @param string|null $headerDeviceUuid Nilai opsional header X-Bchat-Device-Uuid
+     * @return array<string, mixed>
+     *
+     * @throws BchatKeyPackageException
+     */
+    public function getDeviceKeyPackageStatus(
+        User $user,
+        string $deviceUuid,
+        array $hashes = [],
+        ?string $headerDeviceUuid = null
+    ): array {
+        $cleanDeviceUuid = strtolower(trim($deviceUuid));
+        if (!Str::isUuid($cleanDeviceUuid)) {
+            throw new BchatKeyPackageException(
+                'Format Device UUID harus berupa UUID v4 yang valid.',
+                'INVALID_DEVICE_UUID',
+                422
+            );
+        }
+
+        $effectiveHeaderUuid = $headerDeviceUuid ?? request()->header('X-Bchat-Device-Uuid');
+        if ($effectiveHeaderUuid !== null && trim($effectiveHeaderUuid) !== '' && strtolower(trim($effectiveHeaderUuid)) !== $cleanDeviceUuid) {
+            throw new BchatKeyPackageException(
+                'Header X-Bchat-Device-Uuid tidak cocok dengan device_uuid permintaan.',
+                'DEVICE_UUID_MISMATCH',
+                403
+            );
+        }
+
+        if (count($hashes) > 25) {
+            throw new BchatKeyPackageException(
+                'Maksimal hanya dapat memeriksa 25 hash KeyPackage per permintaan.',
+                'HASH_COUNT_EXCEEDED',
+                422
+            );
+        }
+
+        $validatedHashes = [];
+        foreach ($hashes as $hash) {
+            if (!is_string($hash) || preg_match('/^[0-9a-f]{64}$/', $hash) !== 1) {
+                throw new BchatKeyPackageException(
+                    'Setiap hash KeyPackage harus berupa 64 karakter lowercase hexadecimal.',
+                    'INVALID_HASH_FORMAT',
+                    422
+                );
+            }
+            $validatedHashes[] = $hash;
+        }
+        $normalizedHashes = array_values(array_unique($validatedHashes));
+
+        $device = BchatUserDevice::query()
+            ->where('user_id', $user->id)
+            ->where('device_uuid', $cleanDeviceUuid)
+            ->first(['id', 'user_id', 'device_uuid', 'status', 'is_trusted']);
+
+        if (!$device) {
+            throw new BchatKeyPackageException(
+                'Perangkat tidak ditemukan.',
+                'DEVICE_NOT_FOUND',
+                404
+            );
+        }
+
+        if ($device->status !== 'ACTIVE') {
+            throw new BchatKeyPackageException(
+                'Perangkat tidak berstatus aktif.',
+                'DEVICE_NOT_ACTIVE',
+                403
+            );
+        }
+
+        if (!$device->is_trusted) {
+            throw new BchatKeyPackageException(
+                'Perangkat belum berstatus tepercaya.',
+                'DEVICE_NOT_TRUSTED',
+                403
+            );
+        }
+
+        $counts = BchatKeyPackage::query()
+            ->where('user_id', $user->id)
+            ->where('device_id', $device->id)
+            ->selectRaw('COUNT(*) as total_count')
+            ->selectRaw('COALESCE(SUM(CASE WHEN is_consumed = 0 THEN 1 ELSE 0 END), 0) as active_count')
+            ->selectRaw('COALESCE(SUM(CASE WHEN is_consumed = 1 THEN 1 ELSE 0 END), 0) as consumed_count')
+            ->first();
+
+        $totalCount = (int) ($counts->total_count ?? 0);
+        $activeCount = (int) ($counts->active_count ?? 0);
+        $consumedCount = (int) ($counts->consumed_count ?? 0);
+
+        $matchedHashes = [];
+        if ($normalizedHashes !== []) {
+            $matchedRows = BchatKeyPackage::query()
+                ->where('user_id', $user->id)
+                ->where('device_id', $device->id)
+                ->whereIn('key_package_hash', $normalizedHashes)
+                ->orderBy('id', 'asc')
+                ->get(['key_package_hash', 'is_consumed', 'created_at']);
+
+            $matchedHashes = $matchedRows->map(static function (BchatKeyPackage $row): array {
+                return [
+                    'key_package_hash' => (string) $row->key_package_hash,
+                    'is_consumed'      => (bool) $row->is_consumed,
+                    'created_at'       => $row->created_at?->toIso8601String(),
+                ];
+            })->values()->all();
+        }
+
+        return [
+            'device_uuid'    => (string) $device->device_uuid,
+            'device_status'  => (string) $device->status,
+            'is_trusted'     => (bool) $device->is_trusted,
+            'total_count'    => $totalCount,
+            'active_count'   => $activeCount,
+            'consumed_count' => $consumedCount,
+            'matched_hashes' => $matchedHashes,
+        ];
+    }
+
+    /**
      * Memastikan pemanggil menyertakan perangkat ACTIVE & is_trusted secara fail-closed.
      *
      * @throws BchatKeyPackageException

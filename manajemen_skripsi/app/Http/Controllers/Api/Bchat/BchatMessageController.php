@@ -104,6 +104,7 @@ class BchatMessageController extends Controller
         }
 
         $afterSequence = $request->has('after_sequence') ? (int) $request->query('after_sequence') : null;
+        $beforeSequence = $request->has('before_sequence') ? (int) $request->query('before_sequence') : null;
         $limit = $request->has('limit') ? (int) $request->query('limit') : 50;
         $sessionUuid = $request->has('session_uuid') ? (string) $request->query('session_uuid') : null;
         $generationNumber = $request->has('generation_number') ? (int) $request->query('generation_number') : null;
@@ -115,7 +116,8 @@ class BchatMessageController extends Controller
                 afterSequence: $afterSequence,
                 limit: $limit,
                 sessionUuid: $sessionUuid,
-                generationNumber: $generationNumber
+                generationNumber: $generationNumber,
+                beforeSequence: $beforeSequence
             );
 
             return response()->json([

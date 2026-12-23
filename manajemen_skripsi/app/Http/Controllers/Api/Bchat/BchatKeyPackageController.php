@@ -158,5 +158,59 @@ class BchatKeyPackageController extends Controller
             ], 500);
         }
     }
+
+    /**
+     * [GET /api/bchat/key-packages/status]
+     *
+     * Membaca status ketersediaan dan kecocokan hash KeyPackage milik perangkat B-CHAT terautentikasi.
+     * Operasi bersifat murni read-only dan tidak mengembalikan blob/data biner KeyPackage.
+     */
+    public function status(Request $request): JsonResponse
+    {
+        $user = $request->user();
+
+        if (!$user) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Pengguna belum terautentikasi.',
+                'error_code' => 'UNAUTHENTICATED',
+            ], 401);
+        }
+
+        $validated = $request->validate([
+            'device_uuid' => ['required', 'string', 'uuid'],
+            'hashes'      => ['sometimes', 'nullable', 'array', 'max:25'],
+            'hashes.*'    => ['required', 'string', 'regex:/^[0-9a-f]{64}$/'],
+        ]);
+
+        try {
+            /** @var array<int, string> $hashes */
+            $hashes = is_array($validated['hashes'] ?? null) ? $validated['hashes'] : [];
+
+            $result = $this->keyPackageService->getDeviceKeyPackageStatus(
+                user: $user,
+                deviceUuid: (string) $validated['device_uuid'],
+                hashes: $hashes,
+                headerDeviceUuid: $request->header('X-Bchat-Device-Uuid')
+            );
+
+            return response()->json([
+                'status' => 'success',
+                'data'   => $result,
+            ], 200);
+        } catch (BchatKeyPackageException $e) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => $e->getMessage(),
+                'error_code' => $e->getErrorCode(),
+            ], $e->getHttpStatus());
+        } catch (Throwable $e) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Terjadi kesalahan sistem internal.',
+                'error_code' => 'INTERNAL_SERVER_ERROR',
+            ], 500);
+        }
+    }
 }
 

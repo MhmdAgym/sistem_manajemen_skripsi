@@ -498,7 +498,33 @@ class BchatAttachmentFeatureTest extends TestCase
             ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/upload-session/{$sessUuid}/complete")
             ->assertStatus(200);
 
-        // Dosen (penerima bimbingan yang sah) mengunduh chunk 0
+        // Lampiran berstatus PENDING_MESSAGE (belum terikat pesan) wajib ditolak dengan HTTP 409
+        Sanctum::actingAs($dos);
+        $this->withHeader('X-Bchat-Device-Uuid', $dosDev->device_uuid)
+            ->get("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/{$attUuid}/chunks/0")
+            ->assertStatus(409)
+            ->assertJson([
+                'status'     => 'error',
+                'error_code' => 'ATTACHMENT_NOT_ATTACHED',
+            ]);
+
+        // Mahasiswa mengirim pesan yang mengikat lampiran sehingga status berubah menjadi ATTACHED
+        Sanctum::actingAs($mhs);
+        $manifestCipher = random_bytes(48);
+        $this->withHeader('X-Bchat-Device-Uuid', $mhsDev->device_uuid)
+            ->postJson("/api/bchat/rooms/{$fixture['room']->room_uuid}/messages", [
+                'message_uuid'        => (string) Str::uuid(),
+                'epoch'               => 1,
+                'generation'          => 0,
+                'content_type'        => 2,
+                'ciphertext_payload'  => base64_encode($manifestCipher),
+                'payload_hash_sha256' => hash('sha256', $manifestCipher),
+                'client_sent_at'      => now()->toIso8601String(),
+                'attachment_uuids'    => [$attUuid],
+            ])
+            ->assertStatus(201);
+
+        // Dosen (penerima bimbingan yang sah) mengunduh chunk 0 setelah lampiran terikat pesan
         Sanctum::actingAs($dos);
         $resDownload = $this->withHeader('X-Bchat-Device-Uuid', $dosDev->device_uuid)
             ->get("/api/bchat/rooms/{$fixture['room']->room_uuid}/attachments/{$attUuid}/chunks/0");

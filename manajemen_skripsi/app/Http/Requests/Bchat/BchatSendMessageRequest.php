@@ -63,6 +63,7 @@ class BchatSendMessageRequest extends FormRequest
             'attachment_uuids' => [
                 'nullable',
                 'array',
+                'max:5',
             ],
             'attachment_uuids.*' => [
                 'string',
@@ -70,6 +71,23 @@ class BchatSendMessageRequest extends FormRequest
                 'regex:/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i',
             ],
             'attachment_uuid' => [
+                'nullable',
+                'string',
+                'size:36',
+                'regex:/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i',
+            ],
+            'control_action' => [
+                'nullable',
+                'string',
+                'in:EDIT,DELETE',
+            ],
+            'target_message_uuid' => [
+                'nullable',
+                'string',
+                'size:36',
+                'regex:/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i',
+            ],
+            'reply_to_message_uuid' => [
                 'nullable',
                 'string',
                 'size:36',
@@ -132,6 +150,7 @@ class BchatSendMessageRequest extends FormRequest
             'payload_hash_sha256.regex' => 'Format hash SHA-256 wajib berupa 64 karakter heksadesimal lowercase.',
             'client_sent_at.required' => 'Waktu pengiriman klien wajib diisi.',
             'client_sent_at.date'   => 'Format waktu pengiriman klien tidak valid.',
+            'attachment_uuids.max'  => 'Maksimal 5 lampiran yang dapat dikirim dalam satu pesan.',
         ];
     }
 }

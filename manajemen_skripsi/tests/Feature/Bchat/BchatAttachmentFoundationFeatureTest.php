@@ -39,6 +39,8 @@ class BchatAttachmentFoundationFeatureTest extends TestCase
             $activeDb,
             'CRITICAL SECURITY: Test suite B-CHAT HANYA boleh berjalan pada database manajemen_skripsi_test.'
         );
+
+        Storage::fake('local');
     }
 
     private function createTestUser(string $role = 'mahasiswa'): User
@@ -330,7 +332,6 @@ class BchatAttachmentFoundationFeatureTest extends TestCase
      */
     public function test_05_attachment_service_stores_and_retrieves_identical_bytes(): void
     {
-        Storage::fake('local');
         $service = new BchatAttachmentService('local');
 
         $randomBytes = random_bytes(1024 * 64); // 64 KiB ciphertext payload
@@ -359,7 +360,6 @@ class BchatAttachmentFoundationFeatureTest extends TestCase
      */
     public function test_06_attachment_service_rejects_empty_payload_and_hash_mismatch(): void
     {
-        Storage::fake('local');
         $service = new BchatAttachmentService('local');
 
         // Uji payload kosong
@@ -389,7 +389,6 @@ class BchatAttachmentFoundationFeatureTest extends TestCase
      */
     public function test_07_attachment_service_mitigates_path_traversal(): void
     {
-        Storage::fake('local');
         $service = new BchatAttachmentService('local');
 
         $maliciousPaths = [

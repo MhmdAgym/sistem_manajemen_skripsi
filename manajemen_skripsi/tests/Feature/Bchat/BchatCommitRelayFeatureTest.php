@@ -1467,4 +1467,114 @@ class BchatCommitRelayFeatureTest extends TestCase
         $wrongRoomAck->assertStatus(404);
         $wrongRoomAck->assertJson(['success' => false, 'error_code' => 'COMMIT_NOT_FOUND']);
     }
+
+    /**
+     * Skenario Abort Commit Tertunda (Opsi B):
+     * Membatalkan transisi PENDING_ACKS yang macet agar pencabutan perangkat hilang dan rotasi sesi dapat berjalan,
+     * membersihkan Welcome Challenge aktif, idempoten saat diulang, serta tetap menolak pembatalan commit ACTIVE.
+     */
+    public function test_abort_pending_commit_unblocks_device_revocation_and_cleans_up_welcome_challenge(): void
+    {
+        Event::fake([BchatCommitPublished::class]);
+        $ctx = $this->setupActiveRoomWithMembers();
+        $devNew = $this->createDevice($ctx['userDsn'], null, 'Chrome Baru');
+        $kpNew = $this->createKeyPackage($ctx['userDsn'], $devNew['device']);
+
+        // 1. Terbitkan Commit ADD oleh Edge (devEdge) untuk Chrome Baru (devNew) -> PENDING_ACKS
+        Sanctum::actingAs($ctx['userDsn']);
+        $pubRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits", [
+            'device_uuid'         => $ctx['devEdge']['device']->device_uuid,
+            'from_epoch'          => 1,
+            'to_epoch'            => 2,
+            'commit_wire_base64'  => base64_encode(random_bytes(64)),
+            'added_device_uuid'   => $devNew['device']->device_uuid,
+            'key_package_hash'    => $kpNew->key_package_hash,
+            'welcome_wire_base64' => base64_encode(random_bytes(64)),
+        ]);
+        $pubRes->assertStatus(201);
+        $commitUuid = (string) $pubRes->json('data.commit_uuid');
+        $welcomeOpUuid = (string) $pubRes->json('data.welcome_operation_uuid');
+
+        // 2. Selama PENDING_ACKS, pencabutan devChrome diblokir 409 REVOKE_BLOCKED_PENDING_COMMIT
+        $blockedRevoke = $this->postJson("/api/bchat/devices/{$ctx['devChrome']['device']->device_uuid}/revoke", [
+            'password' => 'password',
+            'reason'   => 'Perangkat lama hilang',
+        ]);
+        $blockedRevoke->assertStatus(409)
+            ->assertJson(['error_code' => 'REVOKE_BLOCKED_PENDING_COMMIT']);
+
+        // 3. Non-member dilarang membatalkan commit
+        $intruder = User::factory()->create([
+            'role'        => 'dosen',
+            'nomor_induk' => (string) rand(1000000000, 9999999999),
+        ]);
+        $intruderDev = $this->createDevice($intruder, null, 'Intruder Dev');
+        Sanctum::actingAs($intruder);
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitUuid}/abort", [
+            'device_uuid' => $intruderDev['device']->device_uuid,
+            'reason'      => 'Unauthorized attempt',
+        ])->assertStatus(403)
+            ->assertJson(['error_code' => 'NOT_ROOM_MEMBER']);
+
+        // 4. Dosen membatalkan commit PENDING_ACKS yang macet
+        Sanctum::actingAs($ctx['userDsn']);
+        $abortRes = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitUuid}/abort", [
+            'device_uuid' => $ctx['devEdge']['device']->device_uuid,
+            'reason'      => 'Perangkat primer hilang sebelum memberi ACK',
+        ]);
+        $abortRes->assertStatus(200)
+            ->assertJson([
+                'success'     => true,
+                'is_replayed' => false,
+                'data'        => [
+                    'commit_uuid' => $commitUuid,
+                    'status'      => 'ABORTED',
+                ],
+            ]);
+
+        $this->assertSame('ABORTED', BchatCommit::where('commit_uuid', $commitUuid)->firstOrFail()->status);
+        $this->assertTrue((bool) $kpNew->fresh()->is_consumed);
+
+        $challenge = \App\Models\BchatWelcomeChallenge::where('welcome_operation_uuid', $welcomeOpUuid)->firstOrFail();
+        $this->assertSame('REVOKED_SUPERSEDED', $challenge->operation_status);
+        $this->assertSame('EXPIRED', $challenge->challenge_status);
+
+        // 5. Idempotensi saat abort dipanggil ulang
+        $replayAbort = $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$commitUuid}/abort", [
+            'device_uuid' => $ctx['devEdge']['device']->device_uuid,
+        ]);
+        $replayAbort->assertStatus(200)
+            ->assertJson([
+                'success'     => true,
+                'is_replayed' => true,
+                'data'        => ['status' => 'ABORTED'],
+            ]);
+
+        // 6. Setelah PENDING_ACKS dibatalkan, pencabutan devChrome berhasil 200
+        $ctx['userDsn']->update(['password' => bcrypt('SecretPass123!')]);
+        $unblockedRevoke = $this->postJson("/api/bchat/devices/{$ctx['devChrome']['device']->device_uuid}/revoke", [
+            'password' => 'SecretPass123!',
+            'reason'   => 'Perangkat lama hilang',
+        ]);
+        $unblockedRevoke->assertStatus(200);
+        $this->assertSame('REVOKED', $ctx['devChrome']['device']->fresh()->status);
+
+        // 7. Commit yang sudah ACTIVE tidak dapat dibatalkan
+        $activeCommit = BchatCommit::create([
+            'commit_uuid'      => (string) Str::uuid(),
+            'room_id'          => $ctx['room']->id,
+            'session_id'       => $ctx['session']->id,
+            'sender_user_id'   => $ctx['userMhs']->id,
+            'sender_device_id' => $ctx['devMhs']['device']->id,
+            'from_epoch'       => 2,
+            'to_epoch'         => 3,
+            'commit_message'   => random_bytes(32),
+            'commit_hash'      => hash('sha256', random_bytes(32)),
+            'status'           => 'ACTIVE',
+        ]);
+        $this->postJson("/api/bchat/rooms/{$ctx['room']->room_uuid}/commits/{$activeCommit->commit_uuid}/abort", [
+            'device_uuid' => $ctx['devEdge']['device']->device_uuid,
+        ])->assertStatus(409)
+            ->assertJson(['error_code' => 'COMMIT_NOT_PENDING_FOR_ABORT']);
+    }
 }

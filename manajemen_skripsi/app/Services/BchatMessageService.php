@@ -124,6 +124,27 @@ class BchatMessageService
             );
         }
 
+        // Batas maksimal 5 lampiran per pesan (B-CHAT-01 §8.3)
+        if (count($attachmentUuids) > 5) {
+            throw new BchatMessageException(
+                'Maksimal 5 berkas lampiran per pesan.',
+                'TOO_MANY_ATTACHMENTS',
+                422
+            );
+        }
+
+        $controlAction = isset($payload['control_action']) ? strtoupper(trim((string) $payload['control_action'])) : null;
+        $targetMessageUuid = isset($payload['target_message_uuid']) ? strtolower(trim((string) $payload['target_message_uuid'])) : null;
+        $replyToMessageUuid = isset($payload['reply_to_message_uuid']) ? strtolower(trim((string) $payload['reply_to_message_uuid'])) : null;
+
+        if ($controlAction !== null && (!is_string($targetMessageUuid) || !Str::isUuid($targetMessageUuid))) {
+            throw new BchatMessageException(
+                'Aksi kontrol EDIT/DELETE wajib menyertakan target_message_uuid yang valid.',
+                'MISSING_TARGET_MESSAGE_UUID',
+                422
+            );
+        }
+
         try {
             $result = DB::transaction(function () use (
                 $sender,
@@ -135,7 +156,10 @@ class BchatMessageService
                 $contentType,
                 $rawCiphertext,
                 $clientSentAt,
-                $attachmentUuids
+                $attachmentUuids,
+                $controlAction,
+                $targetMessageUuid,
+                $replyToMessageUuid
             ) {
                 // A. Kunci baris room secara eksklusif untuk serialisasi alokasi sequence
                 $lockedRoom = BchatRoom::where('id', $room->id)->lockForUpdate()->first();
@@ -269,9 +293,11 @@ class BchatMessageService
 
                 // D.1 Validasi Ketat Lampiran yang Direferensikan (jika ada)
                 $attachmentsToBind = [];
+                $totalPlaintextBytes = 0;
                 if (!empty($attachmentUuids)) {
                     foreach ($attachmentUuids as $attUuid) {
-                        $attachment = BchatAttachment::where('attachment_uuid', $attUuid)
+                        $attachment = BchatAttachment::with('uploadSession')
+                            ->where('attachment_uuid', $attUuid)
                             ->lockForUpdate()
                             ->first();
 
@@ -288,6 +314,15 @@ class BchatMessageService
                             throw new BchatMessageException(
                                 "Lampiran [{$attUuid}] bukan milik ruang obrolan ini.",
                                 'ATTACHMENT_ROOM_MISMATCH',
+                                403
+                            );
+                        }
+
+                        // Validasi kepemilikan sesi unggah oleh pengirim
+                        if ($attachment->uploadSession && (int) $attachment->uploadSession->user_id !== (int) $sender->id) {
+                            throw new BchatMessageException(
+                                "Lampiran [{$attUuid}] bukan diunggah oleh pengguna pengirim.",
+                                'ATTACHMENT_OWNER_MISMATCH',
                                 403
                             );
                         }
@@ -319,12 +354,60 @@ class BchatMessageService
                             );
                         }
 
+                        $totalPlaintextBytes += (int) $attachment->plaintext_bytes;
                         $attachmentsToBind[] = $attachment;
+                    }
+
+                    // Batas total kumulatif 25 MB desimal (B-CHAT-01 §8.3 / Attachment Lib)
+                    if ($totalPlaintextBytes > 25000000) {
+                        throw new BchatMessageException(
+                            'Total ukuran lampiran melebihi batas kumulatif 25 MB per pesan.',
+                            'ATTACHMENT_BATCH_SIZE_EXCEEDED',
+                            422
+                        );
                     }
                 }
 
-                // E. Simpan Ciphertext secara Atomik
-                $message = BchatMessage::create([
+                // D.2 Validasi aksi kontrol EDIT (maksimal 10 menit) atau DELETE terhadap pesan target
+                $targetMessage = null;
+                if ($controlAction !== null && $targetMessageUuid !== null) {
+                    $targetMessage = BchatMessage::where('room_id', $lockedRoom->id)
+                        ->where('message_uuid', $targetMessageUuid)
+                        ->lockForUpdate()
+                        ->first();
+
+                    if (!$targetMessage) {
+                        throw new BchatMessageException(
+                            'Pesan target untuk operasi sunting/hapus tidak ditemukan pada ruang ini.',
+                            'TARGET_MESSAGE_NOT_FOUND',
+                            404
+                        );
+                    }
+
+                    if ((int) $targetMessage->sender_id !== (int) $sender->id) {
+                        throw new BchatMessageException(
+                            'Hanya pengirim asli yang berhak menyunting atau menghapus pesan.',
+                            'FORBIDDEN_NOT_MESSAGE_OWNER',
+                            403
+                        );
+                    }
+
+                    if ($controlAction === 'EDIT') {
+                        $ageSeconds = $targetMessage->created_at
+                            ? (int) abs(now()->diffInSeconds($targetMessage->created_at, false))
+                            : PHP_INT_MAX;
+                        if ($ageSeconds > 600) {
+                            throw new BchatMessageException(
+                                'Batas waktu menyunting pesan (10 menit) telah berakhir.',
+                                'EDIT_WINDOW_EXPIRED',
+                                422
+                            );
+                        }
+                    }
+                }
+
+                // E. Simpan Ciphertext secara Atomik (catatan: ciphertext asli tidak pernah ditimpa)
+                $createPayload = [
                     'room_id'              => $lockedRoom->id,
                     'session_id'           => $activeSession->id,
                     'server_sequence'      => $nextSequence,
@@ -336,7 +419,31 @@ class BchatMessageService
                     'ciphertext_payload'   => $rawCiphertext,
                     'payload_hash_sha256'  => $cleanHash,
                     'client_sent_at'       => $clientSentAt,
-                ]);
+                ];
+                if ($replyToMessageUuid !== null && Schema::hasColumn('bchat_messages', 'reply_to_message_uuid')) {
+                    $createPayload['reply_to_message_uuid'] = $replyToMessageUuid;
+                }
+
+                $message = BchatMessage::create($createPayload);
+
+                // Tandai penanda non-konten (edited_at / deleted_at) pada pesan target jika kolom migrasi tersedia
+                if ($targetMessage !== null) {
+                    if ($controlAction === 'EDIT' && Schema::hasColumn('bchat_messages', 'edited_at')) {
+                        $targetMessage->setAttribute('edited_at', now());
+                        $targetMessage->save();
+                    } elseif ($controlAction === 'DELETE') {
+                        if (Schema::hasColumn('bchat_messages', 'deleted_at')) {
+                            $targetMessage->setAttribute('deleted_at', now());
+                            $targetMessage->save();
+                        }
+
+                        // Cabut akses unduhan seluruh lampiran terikat tanpa menghapus baris/file fisik
+                        BchatAttachment::where('room_id', $lockedRoom->id)
+                            ->where('message_id', $targetMessage->id)
+                            ->where('status', 'ATTACHED')
+                            ->update(['status' => 'ORPHANED']);
+                    }
+                }
 
                 // E.1 Ikat message_id ke seluruh lampiran tervalidasi secara konsisten & atomik
                 foreach ($attachmentsToBind as $att) {
@@ -413,7 +520,8 @@ class BchatMessageService
         ?int $afterSequence = null,
         int $limit = 50,
         ?string $sessionUuid = null,
-        ?int $generationNumber = null
+        ?int $generationNumber = null,
+        ?int $beforeSequence = null
     ): Collection {
         $cleanRoomUuid = strtolower(trim($roomUuid));
         if (!Str::isUuid($cleanRoomUuid)) {
@@ -443,13 +551,8 @@ class BchatMessageService
 
         $boundedLimit = max(1, min(100, $limit));
 
-        $query = BchatMessage::where('room_id', $room->id)
-            ->orderBy('server_sequence', 'asc')
-            ->limit($boundedLimit);
-
-        if ($afterSequence !== null && $afterSequence >= 0) {
-            $query->where('server_sequence', '>', $afterSequence);
-        }
+        $query = BchatMessage::with(['session:id,session_uuid,generation_number', 'receipts'])
+            ->where('room_id', $room->id);
 
         if ($sessionUuid !== null && trim($sessionUuid) !== '') {
             $cleanSessionUuid = strtolower(trim($sessionUuid));
@@ -462,6 +565,21 @@ class BchatMessageService
             });
         }
 
-        return $query->get();
+        if ($beforeSequence !== null && $beforeSequence > 1) {
+            return $query->where('server_sequence', '<', $beforeSequence)
+                ->orderBy('server_sequence', 'desc')
+                ->limit($boundedLimit)
+                ->get()
+                ->reverse()
+                ->values();
+        }
+
+        if ($afterSequence !== null && $afterSequence >= 0) {
+            $query->where('server_sequence', '>', $afterSequence);
+        }
+
+        return $query->orderBy('server_sequence', 'asc')
+            ->limit($boundedLimit)
+            ->get();
     }
 }

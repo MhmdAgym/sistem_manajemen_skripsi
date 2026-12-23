@@ -12,6 +12,7 @@ use App\Models\BchatRoomSession;
 use App\Models\BchatUploadSession;
 use App\Models\BchatWelcomeChallenge;
 use App\Models\PenugasanPembimbing;
+use App\Models\User;
 use Carbon\Carbon;
 use InvalidArgumentException;
 use LogicException;
@@ -68,6 +69,100 @@ class BchatRoomLifecycleService
         $this->haltPendingRoomOperations($room, $targetAssignmentStatus, $connectionName);
 
         return $room;
+    }
+
+    /**
+     * Mengarsipkan seluruh ruang obrolan B-CHAT untuk tahap akademik tertentu
+     * ketika mahasiswa menyelesaikan milestone akademik (misal: Sempro lulus -> arsip proposal;
+     * Ujian Skripsi lulus -> arsip skripsi), tanpa mengubah status_penugasan AKTIF.
+     *
+     * @return int Jumlah ruang yang berhasil diarsipkan
+     */
+    public function archiveRoomsForAcademicMilestone(
+        int $skripsiId,
+        string $tahap,
+        string $reason
+    ): int {
+        $cleanTahap = strtolower(trim($tahap));
+        if (!in_array($cleanTahap, ['proposal', 'skripsi'], true)) {
+            throw new InvalidArgumentException("Tahap akademik tidak valid untuk pengarsipan B-CHAT: [{$tahap}].");
+        }
+
+        $penugasanList = PenugasanPembimbing::where('skripsi_id', $skripsiId)
+            ->where('tahap', $cleanTahap)
+            ->lockForUpdate()
+            ->get();
+
+        if ($penugasanList->isEmpty()) {
+            return 0;
+        }
+
+        $penugasanIds = $penugasanList->pluck('id')->all();
+        $rooms = BchatRoom::whereIn('penugasan_pembimbing_id', $penugasanIds)
+            ->lockForUpdate()
+            ->get();
+
+        $archivedCount = 0;
+        foreach ($rooms as $room) {
+            if (in_array($room->status, ['PENDING_WELCOME_ACK', 'PENDING_REKEYING', 'ACTIVE'], true)) {
+                $room->status = 'ARCHIVED_READONLY';
+                $room->save();
+                $archivedCount++;
+            }
+
+            $this->haltPendingRoomOperations($room, $reason, $room->getConnectionName());
+        }
+
+        foreach ($penugasanList as $penugasan) {
+            $this->cancelPendingOutboxEvents($penugasan, $reason, $penugasan->getConnectionName());
+        }
+
+        return $archivedCount;
+    }
+
+    /**
+     * Membuka kembali ruang obrolan berstatus ARCHIVED_READONLY menjadi ACTIVE (atau PENDING_WELCOME_ACK
+     * jika belum pernah menyelesaikan handshake awal) secara eksklusif oleh dosen pembimbing sah.
+     * Ditolak jika penugasan pembimbing tidak AKTIF (misal DIGANTI/DIBATALKAN).
+     */
+    public function reopenArchivedRoom(BchatRoom $room, User $actor): BchatRoom
+    {
+        if ($actor->role !== 'dosen') {
+            throw new InvalidArgumentException('Hanya dosen pembimbing yang berwenang membuka kembali ruang arsip.');
+        }
+
+        $connection = $room->getConnection();
+        if ($connection->transactionLevel() === 0) {
+            throw new LogicException('Pembukaan kembali arsip B-CHAT wajib dijalankan dalam transaksi database aktif.');
+        }
+
+        /** @var BchatRoom|null $lockedRoom */
+        $lockedRoom = BchatRoom::on($connection->getName())
+            ->with(['penugasanPembimbing', 'members', 'activeSession'])
+            ->where('id', $room->id)
+            ->lockForUpdate()
+            ->first();
+
+        if (!$lockedRoom || $lockedRoom->status !== 'ARCHIVED_READONLY') {
+            throw new InvalidArgumentException('Ruang obrolan tidak berada pada status ARCHIVED_READONLY.');
+        }
+
+        $penugasan = $lockedRoom->penugasanPembimbing;
+        if (!$penugasan || $penugasan->status_penugasan !== 'AKTIF') {
+            throw new InvalidArgumentException('Ruang arsip dari penugasan non-aktif/diganti tidak dapat dibuka kembali.');
+        }
+
+        $member = $lockedRoom->members
+            ->first(fn ($m) => (int) $m->user_id === (int) $actor->id);
+        if (!$member || $member->role !== 'dosen_pembimbing' || !(bool) $member->is_active) {
+            throw new InvalidArgumentException('Pengguna bukan dosen pembimbing aktif pada ruang ini.');
+        }
+
+        $hasInitializedMls = $lockedRoom->activeSession !== null || ((int) $lockedRoom->current_epoch >= 1 && $lockedRoom->group_id_hash !== null);
+        $lockedRoom->status = $hasInitializedMls ? 'ACTIVE' : 'PENDING_WELCOME_ACK';
+        $lockedRoom->save();
+
+        return $lockedRoom;
     }
 
     /**

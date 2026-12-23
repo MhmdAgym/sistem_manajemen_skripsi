@@ -99,6 +99,14 @@ class BchatCommitRelayService
                     422
                 );
             }
+
+            if ($removedLeafIndex > 4294967295) {
+                throw new BchatCommitRelayException(
+                    'removed_leaf_index melebihi batas maksimum INT UNSIGNED (0–4294967295).',
+                    'REMOVED_LEAF_INDEX_OUT_OF_RANGE',
+                    422
+                );
+            }
         }
 
         if (empty($commitWireBase64)) {
@@ -1064,6 +1072,122 @@ class BchatCommitRelayService
     }
 
     /**
+     * Membatalkan transisi Commit berstatus PENDING_ACKS secara aman (misalnya saat salah satu
+     * perangkat lama yang dibutuhkan untuk kuorum ACK sudah hilang/tidak dapat diakses).
+     *
+     * Invarian keamanan:
+     * - Commit yang sudah ACTIVE tidak dapat dibatalkan (fail-closed HTTP 409).
+     * - KeyPackage yang sudah ditandai is_consumed tetap dipertahankan agar tidak pernah dipakai ulang.
+     * - Welcome Challenge terkait yang masih ACTIVE ditandai REVOKED_SUPERSEDED / EXPIRED.
+     * - Menyiarkan event Reverb agar seluruh perangkat terhubung segera melakukan rekonsiliasi.
+     *
+     * @return array{commit: BchatCommit, is_replayed: bool}
+     */
+    public function abortPendingCommit(
+        User $user,
+        BchatUserDevice $callingDevice,
+        string $roomUuid,
+        string $commitUuid,
+        ?string $reason = null
+    ): array {
+        $cleanRoomUuid = strtolower(trim($roomUuid));
+        $cleanCommitUuid = strtolower(trim($commitUuid));
+
+        $result = DB::transaction(function () use ($user, $callingDevice, $cleanRoomUuid, $cleanCommitUuid) {
+            ['commit' => $commit, 'room' => $room, 'session' => $session] = $this->validateBaseAckPreconditions(
+                $user,
+                $callingDevice,
+                $cleanCommitUuid,
+                $cleanRoomUuid,
+                true
+            );
+
+            $lockedCommit = BchatCommit::where('id', $commit->id)->lockForUpdate()->first();
+            if (!$lockedCommit) {
+                throw new BchatCommitRelayException('Commit tidak ditemukan.', 'COMMIT_NOT_FOUND', 404);
+            }
+
+            if ($lockedCommit->status === 'ABORTED') {
+                return [
+                    'commit'      => $lockedCommit->fresh(['addedDevice:id,device_uuid', 'removedDevice:id,device_uuid']),
+                    'room'        => $room,
+                    'is_replayed' => true,
+                ];
+            }
+
+            if ($lockedCommit->status !== 'PENDING_ACKS') {
+                throw new BchatCommitRelayException(
+                    "Commit tidak dapat dibatalkan karena status saat ini adalah [{$lockedCommit->status}].",
+                    'COMMIT_NOT_PENDING_FOR_ABORT',
+                    409
+                );
+            }
+
+            $lockedCommit->status = 'ABORTED';
+            $lockedCommit->save();
+
+            if ($lockedCommit->welcome_operation_uuid) {
+                BchatWelcomeChallenge::where('welcome_operation_uuid', $lockedCommit->welcome_operation_uuid)
+                    ->where('operation_status', 'ACTIVE')
+                    ->lockForUpdate()
+                    ->get()
+                    ->each(function (BchatWelcomeChallenge $challenge): void {
+                        $challenge->update([
+                            'operation_status' => 'REVOKED_SUPERSEDED',
+                            'challenge_status' => 'EXPIRED',
+                        ]);
+                    });
+            }
+
+            if (strtoupper((string) ($lockedCommit->commit_type ?? 'ADD')) === 'REMOVE' && Schema::hasTable('bchat_device_evictions')) {
+                BchatDeviceEviction::where('room_id', $room->id)
+                    ->where('session_id', $session->id)
+                    ->where('remove_commit_id', $lockedCommit->id)
+                    ->where('resolution_mode', BchatDeviceEviction::MODE_COMMIT_PENDING_ACKS)
+                    ->lockForUpdate()
+                    ->get()
+                    ->each(function (BchatDeviceEviction $eviction): void {
+                        $eviction->update([
+                            'resolution_mode'    => BchatDeviceEviction::MODE_PENDING_REMOVE_COMMIT,
+                            'remove_commit_id'   => null,
+                            'removed_leaf_index' => null,
+                        ]);
+                    });
+            }
+
+            return [
+                'commit'      => $lockedCommit->fresh(['addedDevice:id,device_uuid', 'removedDevice:id,device_uuid']),
+                'room'        => $room,
+                'is_replayed' => false,
+            ];
+        }, 3);
+
+        if (!$result['is_replayed']) {
+            try {
+                $aborted = $result['commit'];
+                event(new BchatCommitPublished(
+                    roomUuid: $result['room']->room_uuid,
+                    commitUuid: $aborted->commit_uuid,
+                    fromEpoch: (int) $aborted->from_epoch,
+                    toEpoch: (int) $aborted->to_epoch,
+                    commitHash: $aborted->commit_hash,
+                    addedDeviceUuid: $aborted->addedDevice?->device_uuid,
+                    createdAt: $aborted->updated_at?->toIso8601String() ?? now()->toIso8601String(),
+                    commitType: strtoupper((string) ($aborted->commit_type ?? 'ADD')),
+                    removedDeviceUuid: $aborted->removedDevice?->device_uuid
+                ));
+            } catch (Throwable $e) {
+                Log::warning('Sinyal Reverb pembatalan Commit BchatCommitPublished gagal disiarkan: ' . $e->getMessage());
+            }
+        }
+
+        return [
+            'commit'      => $result['commit'],
+            'is_replayed' => $result['is_replayed'],
+        ];
+    }
+
+    /**
      * Memeriksa kesesuaian identitas transisi (room, session, epoch, commit_type, target device, commit_uuid)
      * untuk jalur idempoten publishCommit.
      */
@@ -1109,7 +1233,8 @@ class BchatCommitRelayService
         User $user,
         BchatUserDevice $device,
         string $commitUuid,
-        ?string $expectedRoomUuid
+        ?string $expectedRoomUuid,
+        bool $allowAbortedStatus = false
     ): array {
         // Discovery unlocked metadata commit agar penguncian tetap mengikuti hierarki global:
         // bchat_rooms -> bchat_room_sessions -> bchat_commits -> bchat_device_evictions -> bchat_user_devices
@@ -1160,7 +1285,10 @@ class BchatCommitRelayService
             throw new BchatCommitRelayException('Sesi kriptografi untuk commit ini sudah tidak aktif.', 'SESSION_NOT_ACTIVE', 409);
         }
 
-        if (in_array($commit->status, ['ABORTED', 'SUPERSEDED'], true)) {
+        if (
+            in_array($commit->status, ['ABORTED', 'SUPERSEDED'], true) &&
+            !($allowAbortedStatus && $commit->status === 'ABORTED')
+        ) {
             throw new BchatCommitRelayException(
                 "Commit tidak lagi aktif untuk ACK (status: {$commit->status}).",
                 'COMMIT_NOT_ACTIVE_FOR_ACK',

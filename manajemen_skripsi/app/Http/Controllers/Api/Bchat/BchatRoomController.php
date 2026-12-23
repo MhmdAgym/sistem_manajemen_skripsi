@@ -4,15 +4,22 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Api\Bchat;
 
+use App\Events\BchatRoomStatusUpdated;
 use App\Http\Controllers\Api\Bchat\Concerns\ResolvesBchatCallingDevice;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Bchat\BchatRoomDetailResource;
 use App\Http\Resources\Bchat\BchatRoomSummaryResource;
 use App\Models\BchatRoom;
 use App\Models\BchatUserDevice;
+use App\Services\BchatRoomLifecycleService;
+use App\Services\BchatSecurityAuditService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Throwable;
 
 /**
@@ -66,7 +73,6 @@ class BchatRoomController extends Controller
                     $query->where('operation_status', 'ACTIVE')->orderBy('id', 'asc');
                 },
             ])
-            ->withMax('messages', 'created_at')
             ->whereHas('members', fn ($q) => $q->where('user_id', $user->id))
             ->whereNotIn('status', ['PENDING_OFFICIAL_SK', 'SUSPENDED', 'TERMINATED'])
             ->whereHas('penugasanPembimbing', fn ($q) => $q->where('status_penugasan', '!=', 'DIBATALKAN'))
@@ -111,8 +117,65 @@ class BchatRoomController extends Controller
                     ->all();
             }
 
-            $resourceCollection = $filteredRooms->map(function ($room) use ($user, $activeDeviceUserIds) {
-                return (new BchatRoomSummaryResource($room, $user, $activeDeviceUserIds))->resolve();
+            // Satu batch query ke bchat_messages untuk last_message_at dan unread_count per room (mencegah N+1)
+            $lastMessageAtByRoomId = [];
+            $unreadCountsByRoomId = [];
+            $roomIds = $filteredRooms->pluck('id')->all();
+            if (!empty($roomIds)) {
+                $messageStatsRows = DB::table('bchat_messages as m')
+                    ->selectRaw(
+                        "m.room_id, MAX(m.created_at) as last_message_at, " .
+                        "COALESCE(SUM(CASE WHEN m.sender_id != ? AND m.deleted_at IS NULL AND NOT EXISTS (" .
+                        "SELECT 1 FROM bchat_message_receipts as r " .
+                        "WHERE r.message_id = m.id AND r.user_id = ? AND r.status = 'READ'" .
+                        ") THEN 1 ELSE 0 END), 0) as unread_count",
+                        [$user->id, $user->id]
+                    )
+                    ->whereIn('m.room_id', $roomIds)
+                    ->groupBy('m.room_id')
+                    ->get();
+
+                foreach ($messageStatsRows as $row) {
+                    $rid = (int) $row->room_id;
+                    $lastMessageAtByRoomId[$rid] = $row->last_message_at;
+                    $unreadCountsByRoomId[$rid] = (int) $row->unread_count;
+                }
+            }
+
+            // Batch query mute preference per room (aman sebelum/sesudah migrasi)
+            $mutesByRoomId = [];
+            if (!empty($roomIds) && Schema::hasTable('bchat_room_mutes')) {
+                $muteRows = DB::table('bchat_room_mutes')
+                    ->where('user_id', $user->id)
+                    ->whereIn('room_id', $roomIds)
+                    ->get();
+                foreach ($muteRows as $muteRow) {
+                    $mutesByRoomId[(int) $muteRow->room_id] = [
+                        'is_permanent' => (bool) $muteRow->is_permanent,
+                        'muted_until'  => $muteRow->muted_until
+                            ? \Illuminate\Support\Carbon::parse($muteRow->muted_until)->toIso8601String()
+                            : null,
+                    ];
+                }
+            }
+
+            $resourceCollection = $filteredRooms->map(function ($room) use (
+                $user,
+                $activeDeviceUserIds,
+                $lastMessageAtByRoomId,
+                $unreadCountsByRoomId,
+                $mutesByRoomId
+            ) {
+                $rid = (int) $room->id;
+                $room->setAttribute('messages_max_created_at', $lastMessageAtByRoomId[$rid] ?? null);
+
+                return (new BchatRoomSummaryResource(
+                    $room,
+                    $user,
+                    $activeDeviceUserIds,
+                    $unreadCountsByRoomId[$rid] ?? 0,
+                    $mutesByRoomId[$rid] ?? null
+                ))->resolve();
             });
 
             return response()->json([
@@ -243,6 +306,112 @@ class BchatRoomController extends Controller
             return response()->json([
                 'status'     => 'error',
                 'message'    => 'Terjadi kesalahan sistem internal saat memproses detail ruang obrolan.',
+                'error_code' => 'INTERNAL_SERVER_ERROR',
+            ], 500);
+        }
+    }
+
+    /**
+     * [POST /api/bchat/rooms/{roomUuid}/reopen]
+     *
+     * Membuka kembali ruang obrolan berstatus ARCHIVED_READONLY secara eksklusif
+     * oleh dosen pembimbing yang masih memiliki penugasan AKTIF (B-CHAT-01 §12.1).
+     */
+    public function reopen(
+        Request $request,
+        string $roomUuid,
+        BchatRoomLifecycleService $lifecycleService,
+        BchatSecurityAuditService $auditService
+    ): JsonResponse {
+        $user = $request->user();
+        if (!$user) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Pengguna belum terautentikasi.',
+                'error_code' => 'UNAUTHENTICATED',
+            ], 401);
+        }
+
+        $callingDevice = $this->resolveCallingDeviceOrResponse($request, $user, 'Pembukaan kembali arsip ditolak.');
+        if ($callingDevice instanceof JsonResponse) {
+            return $callingDevice;
+        }
+
+        $cleanUuid = strtolower(trim($roomUuid));
+        if (!Str::isUuid($cleanUuid)) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Ruang obrolan tidak ditemukan.',
+                'error_code' => 'ROOM_NOT_FOUND',
+            ], 404);
+        }
+
+        $room = BchatRoom::with(['penugasanPembimbing', 'members', 'activeSession'])
+            ->where('room_uuid', $cleanUuid)
+            ->first();
+
+        if (!$room) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Ruang obrolan tidak ditemukan.',
+                'error_code' => 'ROOM_NOT_FOUND',
+            ], 404);
+        }
+
+        if (!$user->can('reopen', $room)) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Hanya dosen pembimbing dengan penugasan aktif yang dapat membuka kembali ruang arsip ini.',
+                'error_code' => 'FORBIDDEN_CANNOT_REOPEN_ROOM',
+            ], 403);
+        }
+
+        try {
+            $updatedRoom = DB::transaction(function () use ($lifecycleService, $room, $user): BchatRoom {
+                return $lifecycleService->reopenArchivedRoom($room, $user);
+            });
+
+            $auditService->record(
+                userId: (int) $user->id,
+                eventType: 'ROOM_REOPENED',
+                deviceUuid: $callingDevice->device_uuid,
+                actorUserId: (int) $user->id,
+                metadata: [
+                    'room_uuid' => (string) $updatedRoom->room_uuid,
+                    'status'    => (string) $updatedRoom->status,
+                ]
+            );
+
+            try {
+                event(new BchatRoomStatusUpdated(
+                    roomUuid: (string) $updatedRoom->room_uuid,
+                    status: (string) $updatedRoom->status,
+                    actorUserId: (int) $user->id,
+                    reason: 'REOPENED_BY_LECTURER',
+                    updatedAt: now()->toIso8601String()
+                ));
+            } catch (Throwable $broadcastErr) {
+                Log::warning('Sinyal Reverb BchatRoomStatusUpdated tidak dapat disiarkan: ' . $broadcastErr->getMessage());
+            }
+
+            return response()->json([
+                'status'  => 'success',
+                'message' => 'Ruang bimbingan berhasil dibuka kembali.',
+                'data'    => [
+                    'room_uuid' => (string) $updatedRoom->room_uuid,
+                    'status'    => (string) $updatedRoom->status,
+                ],
+            ], 200);
+        } catch (InvalidArgumentException $e) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => $e->getMessage(),
+                'error_code' => 'REOPEN_NOT_ALLOWED',
+            ], 422);
+        } catch (Throwable $e) {
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Terjadi kesalahan internal saat membuka kembali ruang arsip.',
                 'error_code' => 'INTERNAL_SERVER_ERROR',
             ], 500);
         }

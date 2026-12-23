@@ -35,6 +35,9 @@ class BchatMessage extends Model
         'content_type',
         'ciphertext_payload',
         'payload_hash_sha256',
+        'reply_to_message_uuid',
+        'edited_at',
+        'deleted_at',
         'client_sent_at',
     ];
 

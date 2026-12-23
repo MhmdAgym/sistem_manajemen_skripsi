@@ -26,11 +26,25 @@ class BchatRoomSummaryResource extends JsonResource
      */
     protected array $activeDeviceUserIds;
 
-    public function __construct(BchatRoom $resource, User $user, array $activeDeviceUserIds = [])
-    {
+    protected int $unreadCount;
+
+    /**
+     * @var array{is_permanent: bool, muted_until: ?string}|null
+     */
+    protected ?array $muteState;
+
+    public function __construct(
+        BchatRoom $resource,
+        User $user,
+        array $activeDeviceUserIds = [],
+        int $unreadCount = 0,
+        ?array $muteState = null
+    ) {
         parent::__construct($resource);
         $this->user = $user;
         $this->activeDeviceUserIds = $activeDeviceUserIds;
+        $this->unreadCount = $unreadCount;
+        $this->muteState = $muteState;
     }
 
     public function toArray(Request $request): array
@@ -118,6 +132,8 @@ class BchatRoomSummaryResource extends JsonResource
                 'judul_skripsi'           => (string) ($penugasan?->skripsi?->judul ?? ''),
             ],
             'action_hint'      => $actionHint,
+            'unread_count'     => max(0, $this->unreadCount),
+            'mute'             => $this->muteState,
             'last_message_at'  => $lastMessageAt,
             'created_at'       => $room->created_at?->toIso8601String(),
             'updated_at'       => $room->updated_at?->toIso8601String(),

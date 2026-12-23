@@ -35,7 +35,7 @@ class BchatCommitRelayController extends Controller
             'commit_uuid'            => ['nullable', 'string', 'size:36'],
             'added_device_uuid'      => ['nullable', 'string', 'size:36'],
             'removed_device_uuid'    => ['nullable', 'string', 'size:36'],
-            'removed_leaf_index'     => ['nullable', 'integer', 'min:0'],
+            'removed_leaf_index'     => ['nullable', 'integer', 'min:0', 'max:4294967295'],
             'key_package_hash'       => ['nullable', 'string', 'size:64'],
             'welcome_wire_base64'    => ['nullable', 'string'],
             'sender_ack_signature'   => ['nullable', 'string'],
@@ -342,6 +342,78 @@ class BchatCommitRelayController extends Controller
                 'welcomeAck',
                 'Gagal memproses Welcome ACK.',
                 'WELCOME_ACK_ERROR',
+                $e
+            );
+        }
+    }
+
+    /**
+     * POST /api/bchat/rooms/{roomUuid}/commits/{commitUuid}/abort
+     * Membatalkan transisi Commit berstatus PENDING_ACKS yang macet agar pencabutan perangkat / rotasi sesi dapat berjalan.
+     */
+    public function abort(Request $request, string $roomUuid, string $commitUuid): JsonResponse
+    {
+        $validated = $request->validate([
+            'device_uuid' => ['required', 'string', 'size:36'],
+            'reason'      => ['nullable', 'string', 'max:255'],
+        ]);
+
+        $headerDeviceUuid = $request->header('X-Bchat-Device-Uuid') ?: $request->header('X-Device-UUID');
+        if (
+            $headerDeviceUuid !== null &&
+            trim((string) $headerDeviceUuid) !== '' &&
+            strtolower(trim((string) $headerDeviceUuid)) !== strtolower(trim((string) $validated['device_uuid']))
+        ) {
+            return response()->json([
+                'success'    => false,
+                'message'    => 'Header perangkat tidak cocok dengan device_uuid pada payload.',
+                'error_code' => 'DEVICE_UUID_MISMATCH',
+            ], 403);
+        }
+
+        $device = BchatUserDevice::where('device_uuid', strtolower(trim($validated['device_uuid'])))
+            ->where('user_id', $request->user()->id)
+            ->first();
+
+        if (!$device || $device->status !== 'ACTIVE' || !$device->is_trusted) {
+            return response()->json([
+                'success'    => false,
+                'message'    => 'Perangkat tidak valid atau belum terverifikasi tepercaya.',
+                'error_code' => 'DEVICE_NOT_TRUSTED',
+            ], 403);
+        }
+
+        try {
+            $result = $this->commitRelayService->abortPendingCommit(
+                $request->user(),
+                $device,
+                $roomUuid,
+                $commitUuid,
+                $validated['reason'] ?? null
+            );
+
+            $commit = $result['commit'];
+
+            return response()->json([
+                'success'     => true,
+                'is_replayed' => $result['is_replayed'],
+                'data'        => [
+                    'commit_uuid' => $commit->commit_uuid,
+                    'room_uuid'   => $roomUuid,
+                    'status'      => $commit->status,
+                    'updated_at'  => $commit->updated_at?->toIso8601String(),
+                ],
+                'message' => $result['is_replayed']
+                    ? 'Transisi Commit sudah dibatalkan sebelumnya.'
+                    : 'Transisi Commit PENDING_ACKS berhasil dibatalkan (ABORTED).',
+            ], 200);
+        } catch (BchatCommitRelayException $e) {
+            return $e->render();
+        } catch (Throwable $e) {
+            return $this->internalErrorResponse(
+                'abort',
+                'Gagal membatalkan transisi Commit tertunda.',
+                'COMMIT_ABORT_ERROR',
                 $e
             );
         }

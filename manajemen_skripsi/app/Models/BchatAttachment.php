@@ -28,20 +28,27 @@ class BchatAttachment extends Model
         'total_chunks',
         'file_hash_sha256',
         'status',
+        'cleanup_attempts',
+        'cleanup_next_attempt_at',
+        'cleanup_last_error',
+        'cleanup_exhausted_at',
     ];
 
     protected function casts(): array
     {
         return [
-            'upload_session_id' => 'integer',
-            'room_id'           => 'integer',
-            'session_id'        => 'integer',
-            'message_id'        => 'integer',
-            'plaintext_bytes'   => 'integer',
-            'ciphertext_bytes'  => 'integer',
-            'total_chunks'      => 'integer',
-            'created_at'        => 'datetime',
-            'updated_at'        => 'datetime',
+            'upload_session_id'       => 'integer',
+            'room_id'                 => 'integer',
+            'session_id'              => 'integer',
+            'message_id'              => 'integer',
+            'plaintext_bytes'         => 'integer',
+            'ciphertext_bytes'        => 'integer',
+            'total_chunks'            => 'integer',
+            'cleanup_attempts'        => 'integer',
+            'cleanup_next_attempt_at' => 'datetime',
+            'cleanup_exhausted_at'    => 'datetime',
+            'created_at'              => 'datetime',
+            'updated_at'              => 'datetime',
         ];
     }
 

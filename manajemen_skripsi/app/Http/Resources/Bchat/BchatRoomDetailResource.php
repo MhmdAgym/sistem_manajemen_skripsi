@@ -135,6 +135,7 @@ class BchatRoomDetailResource extends JsonResource
                 'can_send_messages' => (bool) $this->user->can('sendMessage', $room),
                 'can_read_messages' => (bool) $this->user->can('readMessages', $room),
                 'can_handshake'     => (bool) $this->user->can('handshake', $room),
+                'can_reopen'        => (bool) $this->user->can('reopen', $room),
             ],
             'active_session' => $room->activeSession ? [
                 'session_uuid'      => (string) $room->activeSession->session_uuid,

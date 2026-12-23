@@ -64,6 +64,8 @@ class BchatSessionGenerationFeatureTest extends TestCase
             $activeDb,
             'CRITICAL SECURITY: Test suite B-CHAT HANYA boleh berjalan pada database manajemen_skripsi_test.'
         );
+
+        Storage::fake('local');
     }
 
     protected function tearDown(): void
@@ -1116,7 +1118,6 @@ class BchatSessionGenerationFeatureTest extends TestCase
      */
     public function test_scenario_03_upload_started_on_old_session_rejected_when_completed_after_generation_changed(): void
     {
-        Storage::fake('local');
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
         $initDev = $this->createTestDevice($initiator);
@@ -1545,7 +1546,6 @@ class BchatSessionGenerationFeatureTest extends TestCase
      */
     public function test_scenario_08_full_upload_chunk_complete_and_download_flow_works_with_session_binding(): void
     {
-        Storage::fake('local');
         $initiator = $this->createTestUser('mahasiswa');
         $recipient = $this->createTestUser('dosen');
         $initDev = $this->createTestDevice($initiator);

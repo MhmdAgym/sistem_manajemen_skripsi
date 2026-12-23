@@ -35,6 +35,8 @@ use App\Http\Controllers\Api\Bchat\BchatRoomController;
 use App\Http\Controllers\Api\Bchat\BchatWelcomeAckController;
 use App\Http\Controllers\Api\Bchat\BchatWelcomeController;
 use App\Http\Controllers\Api\Bchat\BchatMessageController;
+use App\Http\Controllers\Api\Bchat\BchatMessageReceiptController;
+use App\Http\Controllers\Api\Bchat\BchatPreferencesController;
 use App\Http\Controllers\Api\Bchat\BchatRoomSessionController;
 use App\Http\Controllers\Api\Bchat\BchatAttachmentController;
 use App\Http\Controllers\Api\Bchat\BchatHistoryTransferController;
@@ -95,6 +97,7 @@ Route::middleware(['auth:sanctum'])->prefix('bchat/broadcasting')->group(functio
 // ---------------------------------------------------------------------------
 Route::middleware(['auth:sanctum'])->prefix('bchat/key-packages')->group(function () {
     Route::post('/', [BchatKeyPackageController::class, 'upload'])->middleware('throttle:30,1,bchat_key_package_upload');
+    Route::get('/status', [BchatKeyPackageController::class, 'status'])->middleware('throttle:30,1,bchat_key_package_status');
 });
 
 // ---------------------------------------------------------------------------
@@ -105,6 +108,12 @@ Route::middleware(['auth:sanctum'])->prefix('bchat/rooms')->group(function () {
         ->middleware('throttle:60,1,bchat_room_read');
     Route::get('/{roomUuid}', [BchatRoomController::class, 'show'])
         ->middleware('throttle:60,1,bchat_room_read');
+    Route::post('/{roomUuid}/reopen', [BchatRoomController::class, 'reopen'])
+        ->middleware('throttle:10,1,bchat_room_lifecycle');
+    Route::post('/{roomUuid}/mute', [BchatPreferencesController::class, 'updateMute'])
+        ->middleware('throttle:30,1,bchat_room_meta');
+    Route::post('/{roomUuid}/export-logs', [BchatPreferencesController::class, 'recordExportLog'])
+        ->middleware('throttle:20,1,bchat_room_meta');
     Route::get('/{roomUuid}/partner-key-package', [BchatKeyPackageController::class, 'fetchPartnerKeyPackage'])
         ->middleware('throttle:60,1,bchat_partner_kp');
     Route::get('/{roomUuid}/devices/{deviceUuid}/key-package', [BchatKeyPackageController::class, 'fetchDeviceKeyPackage'])
@@ -119,6 +128,8 @@ Route::middleware(['auth:sanctum'])->prefix('bchat/rooms')->group(function () {
         ->middleware('throttle:60,1,bchat_message_send');
     Route::get('/{roomUuid}/messages', [BchatMessageController::class, 'index'])
         ->middleware('throttle:60,1,bchat_message_read');
+    Route::post('/{roomUuid}/receipts', [BchatMessageReceiptController::class, 'store'])
+        ->middleware('throttle:120,1,bchat_receipt_write');
 
     // B-CHAT E2EE Multi-Generation Session Plane
     Route::post('/{roomUuid}/sessions/next', [BchatRoomSessionController::class, 'createNext'])
@@ -139,6 +150,8 @@ Route::middleware(['auth:sanctum'])->prefix('bchat/rooms')->group(function () {
     // B-CHAT E2EE Attachment Transport Plane (Tahap 2)
     Route::post('/{roomUuid}/attachments/upload-session', [BchatAttachmentController::class, 'createUploadSession'])
         ->middleware('throttle:30,1,bchat_attachment_meta');
+    Route::get('/{roomUuid}/attachments/upload-session/{sessionUuid}', [BchatAttachmentController::class, 'showUploadSession'])
+        ->middleware('throttle:60,1,bchat_attachment_meta');
     Route::put('/{roomUuid}/attachments/upload-session/{sessionUuid}/chunks/{chunkIndex}', [BchatAttachmentController::class, 'uploadChunk'])
         ->middleware('throttle:120,1,bchat_attachment_chunk');
     Route::post('/{roomUuid}/attachments/upload-session/{sessionUuid}/complete', [BchatAttachmentController::class, 'completeUploadSession'])
@@ -159,6 +172,8 @@ Route::middleware(['auth:sanctum'])->prefix('bchat/rooms')->group(function () {
         ->middleware('throttle:30,1,bchat_commit_ack');
     Route::post('/{roomUuid}/commits/{commitUuid}/welcome-ack', [BchatCommitRelayController::class, 'welcomeAck'])
         ->middleware('throttle:30,1,bchat_commit_ack');
+    Route::post('/{roomUuid}/commits/{commitUuid}/abort', [BchatCommitRelayController::class, 'abort'])
+        ->middleware('throttle:30,1,bchat_commit_ack');
     Route::post('/{roomUuid}/evictions/{evictionUuid}/fallback-session', [BchatCommitRelayController::class, 'markEvictionFallback'])
         ->middleware('throttle:30,1,bchat_commit_publish');
 });
@@ -177,6 +192,14 @@ Route::middleware(['auth:sanctum'])->prefix('bchat/history-transfers')->group(fu
         ->middleware('throttle:20,1,bchat_history_transfer_write');
     Route::post('/{transferUuid}/cancel', [BchatHistoryTransferController::class, 'cancel'])
         ->middleware('throttle:20,1,bchat_history_transfer_write');
+});
+
+// B-CHAT E2EE Security Activity & Service Status Plane
+Route::middleware(['auth:sanctum'])->prefix('bchat')->group(function () {
+    Route::get('/service-status', [BchatPreferencesController::class, 'serviceStatus'])
+        ->middleware('throttle:60,1,bchat_service_status');
+    Route::get('/security-logs', [BchatPreferencesController::class, 'securityLogs'])
+        ->middleware('throttle:30,1,bchat_security_logs');
 });
 
 // ---------------------------------------------------------------------------
