@@ -27,9 +27,10 @@
         <!-- Target Koneksi MySQL Testing Khusus -->
         <env name="DB_CONNECTION" value="mysql" force="true"/>
         <env name="DB_HOST" value="127.0.0.1" force="true"/>
-        <env name="DB_PORT" value="3306" force="true"/>
+        <env name="DB_PORT" value="3307"/>
         <env name="DB_DATABASE" value="manajemen_skripsi_test" force="true"/>
         <env name="DB_USERNAME" value="unuha_tester" force="true"/>
+        <env name="BCHAT_ALLOW_DISPOSABLE_TEST_DB" value="1"/>
         <!-- DB_PASSWORD dimuat aman dari .env.testing lokal tanpa ditulis di file ini -->
 
         <env name="MAIL_MAILER" value="array"/>

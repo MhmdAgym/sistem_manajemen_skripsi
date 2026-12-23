@@ -95,23 +95,44 @@ jobs:
             sudo apt-get install -y -q mysql-server
           fi
 
-          # Start MySQL service
-          echo "Starting MySQL service..."
-          sudo systemctl start mysql.service
+          # Configure MySQL server to listen on disposable CI port 3307 (aligned with local guard)
+          sudo mkdir -p /etc/mysql/mysql.conf.d
+          printf '[mysqld]\nport = 3307\nbind-address = 127.0.0.1\n' | sudo tee /etc/mysql/mysql.conf.d/99-bchat-disposable-port.cnf >/dev/null
 
-          # Wait for MySQL service to accept connections with 30s timeout
-          echo "Waiting for MySQL service to become ready (max 30s)..."
+          # Start/restart MySQL service with port 3307 configuration
+          echo "Starting MySQL service on port 3307..."
+          sudo systemctl restart mysql.service
+
+          # Wait for MySQL service to become ready and confirm TCP listener on 127.0.0.1:3307
+          echo "Waiting for MySQL service on 127.0.0.1:3307 (max 30s)..."
           TIMEOUT=30
           ELAPSED=0
-          until sudo mysqladmin ping --silent; do
+          until sudo mysqladmin ping --silent && (echo >/dev/tcp/127.0.0.1/3307) 2>/dev/null; do
             if [ $ELAPSED -ge $TIMEOUT ]; then
-              echo "::error::MySQL service failed to become ready within ${TIMEOUT} seconds."
+              echo "::error::MySQL service failed to become ready on 127.0.0.1:3307 within ${TIMEOUT} seconds."
               exit 1
             fi
             sleep 1
             ELAPSED=$((ELAPSED + 1))
           done
-          echo "MySQL service is healthy and ready after ${ELAPSED}s."
+          echo "MySQL service is healthy and listening on 127.0.0.1:3307 after ${ELAPSED}s."
+
+          ACTUAL_DAEMON_PORT=$(sudo mysql -N -s -e "SELECT @@port;")
+          if [ "$ACTUAL_DAEMON_PORT" != "3307" ]; then
+            echo "::error::MySQL daemon is running on port [$ACTUAL_DAEMON_PORT] instead of disposable port 3307."
+            exit 1
+          fi
+
+          if command -v ss &> /dev/null; then
+            if ! ss -ltn | grep -Eq '127\.0\.0\.1:3307\b'; then
+              echo "::error::Expected TCP listener 127.0.0.1:3307 was not found."
+              exit 1
+            fi
+            if ss -ltn | grep -Eq '(127\.0\.0\.1|\*|::):3306\b'; then
+              echo "::error::Unexpected MySQL listener detected on port 3306."
+              exit 1
+            fi
+          fi
 
           # Configure root password and test user on loopback interfaces
           # Deteksi autentikasi awal root pada runner (default runner image: 'root', fallback: blank)
@@ -137,13 +158,20 @@ jobs:
 
       - name: Verify MySQL Session Identity (Fail-Fast Guard Check)
         run: |
-          SESSION_PROBE=$(mysql -h 127.0.0.1 -P 3306 -u unuha_tester -p"$DB_PASSWORD" -D manajemen_skripsi_test -N -s -e "SELECT DATABASE(), CURRENT_USER();")
+          if ! MYSQL_PWD="$DB_PASSWORD" mysqladmin --protocol=TCP -h 127.0.0.1 -P 3307 -u unuha_tester ping --silent; then
+            echo "::error::MySQL TCP health check failed on 127.0.0.1:3307."
+            exit 1
+          fi
+
+          SESSION_PROBE=$(MYSQL_PWD="$DB_PASSWORD" mysql --protocol=TCP -h 127.0.0.1 -P 3307 -u unuha_tester -D manajemen_skripsi_test -N -s -e "SELECT DATABASE(), CURRENT_USER(), @@port;")
           ACTIVE_DB=$(echo "$SESSION_PROBE" | awk '{print $1}')
           AUTH_USER=$(echo "$SESSION_PROBE" | awk '{print $2}')
+          ACTIVE_PORT=$(echo "$SESSION_PROBE" | awk '{print $3}')
 
           echo "Verifying MySQL session identity against Laravel guard requirements:"
           echo "- Active Database: $ACTIVE_DB"
           echo "- Authenticated User: $AUTH_USER"
+          echo "- Active Port: $ACTIVE_PORT"
 
           if [ "$ACTIVE_DB" != "manajemen_skripsi_test" ]; then
             echo "::error::Guard violation: Active database [$ACTIVE_DB] does not match 'manajemen_skripsi_test'."
@@ -152,6 +180,11 @@ jobs:
 
           if [ "$AUTH_USER" != "unuha_tester@127.0.0.1" ] && [ "$AUTH_USER" != "unuha_tester@localhost" ]; then
             echo "::error::Guard violation: Authenticated user [$AUTH_USER] is rejected by AppServiceProvider guard (expected 'unuha_tester@127.0.0.1' or 'unuha_tester@localhost')."
+            exit 1
+          fi
+
+          if [ "$ACTIVE_PORT" != "3307" ]; then
+            echo "::error::Guard violation: Active MySQL port [$ACTIVE_PORT] does not match disposable port '3307'."
             exit 1
           fi
 
@@ -176,10 +209,11 @@ jobs:
             'LOG_LEVEL=debug' \
             'DB_CONNECTION=mysql' \
             'DB_HOST=127.0.0.1' \
-            'DB_PORT=3306' \
+            'DB_PORT=3307' \
             'DB_DATABASE=manajemen_skripsi_test' \
             'DB_USERNAME=unuha_tester' \
             "DB_PASSWORD=${DB_PASSWORD}" \
+            'BCHAT_ALLOW_DISPOSABLE_TEST_DB=1' \
             'SESSION_DRIVER=array' \
             'QUEUE_CONNECTION=sync' \
             'CACHE_STORE=array' \
@@ -200,37 +234,33 @@ jobs:
       - name: Seed Test Environment Baseline
         run: php artisan db:seed --class=TestEnvironmentSeeder --force
 
-      - name: Switch to MySQL PHPUnit Configuration
-        working-directory: manajemen_skripsi
-        run: cp phpunit.mysql.xml phpunit.xml
-
       - name: Run Unit Tests
-        run: php artisan test tests/Unit/
+        run: php artisan test --configuration=phpunit.ci.xml tests/Unit/
 
       - name: Run Core & Auth Feature Tests
         run: |
-          php artisan test tests/Feature/ExampleTest.php
-          php artisan test tests/Feature/DatabaseIsolationTest.php
-          php artisan test tests/Feature/Auth/
-          php artisan test tests/Feature/UserManagementFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/ExampleTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/DatabaseIsolationTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/Auth/
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/UserManagementFeatureTest.php
 
       - name: Run Security & Master Feature Tests
         run: |
-          php artisan test tests/Feature/MasterDanSkripsiSecurityFeatureTest.php
-          php artisan test tests/Feature/MahasiswaFeatureTest.php
-          php artisan test tests/Feature/DosenFeatureTest.php
-          php artisan test tests/Feature/DospemDanBimbinganSecurityFeatureTest.php
-          php artisan test tests/Feature/PengajuanDospemSecurityFeatureTest.php
-          php artisan test tests/Feature/UjianDanNilaiSecurityFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/MasterDanSkripsiSecurityFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/MahasiswaFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/DosenFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/DospemDanBimbinganSecurityFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/PengajuanDospemSecurityFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/UjianDanNilaiSecurityFeatureTest.php
 
       - name: Run Workflow & Notification Feature Tests
         run: |
-          php artisan test tests/Feature/NotificationSecurityFeatureTest.php
-          php artisan test tests/Feature/AcademicNotificationTriggerFeatureTest.php
-          php artisan test tests/Feature/NotificationBroadcastingFeatureTest.php
-          php artisan test tests/Feature/KaprodiWorkflowFeatureTest.php
-          php artisan test tests/Feature/PengajuanJudulFeatureTest.php
-          php artisan test tests/Feature/AdminPenugasanKaprodiFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/NotificationSecurityFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/AcademicNotificationTriggerFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/NotificationBroadcastingFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/KaprodiWorkflowFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/PengajuanJudulFeatureTest.php
+          php artisan test --configuration=phpunit.ci.xml tests/Feature/AdminPenugasanKaprodiFeatureTest.php
 
       - name: Run B-CHAT End-to-End & Security Tests
-        run: php artisan test tests/Feature/Bchat tests/Unit/Services tests/Unit/BchatPhase5b1SchemaAndRelationsTest.php
+        run: php artisan test --configuration=phpunit.ci.xml tests/Feature/Bchat tests/Unit/Services tests/Unit/BchatPhase5b1SchemaAndRelationsTest.php

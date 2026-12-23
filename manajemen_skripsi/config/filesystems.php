@@ -32,7 +32,11 @@ return [
 
         'local' => [
             'driver' => 'local',
-            'root' => storage_path('app/private'),
+            'root' => (($localRoot = env('FILESYSTEM_LOCAL_ROOT')) !== null && trim((string) $localRoot) !== '')
+                ? (string) $localRoot
+                : (env('APP_ENV') === 'testing'
+                    ? storage_path('framework/testing/disks/private')
+                    : storage_path('app/private')),
             'serve' => true,
             'throw' => false,
             'report' => false,
@@ -40,8 +44,16 @@ return [
 
         'public' => [
             'driver' => 'local',
-            'root' => env('FILESYSTEM_PUBLIC_ROOT') ? base_path(env('FILESYSTEM_PUBLIC_ROOT')) : storage_path('app/public'),
-            'url' => rtrim(env('APP_URL'), '/').'/storage',
+            'root' => (($publicRoot = env('FILESYSTEM_PUBLIC_ROOT')) !== null && trim((string) $publicRoot) !== '')
+                ? (str_starts_with((string) $publicRoot, '/')
+                    || str_starts_with((string) $publicRoot, '\\')
+                    || preg_match('/^[A-Za-z]:/', (string) $publicRoot) === 1
+                    ? (string) $publicRoot
+                    : base_path((string) $publicRoot))
+                : (env('APP_ENV') === 'testing'
+                    ? storage_path('framework/testing/disks/public')
+                    : storage_path('app/public')),
+            'url' => rtrim((string) env('APP_URL'), '/').'/storage',
             'visibility' => 'public',
             'throw' => false,
             'report' => false,

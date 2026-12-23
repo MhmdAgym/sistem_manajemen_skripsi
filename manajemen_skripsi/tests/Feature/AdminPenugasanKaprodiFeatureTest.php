@@ -543,18 +543,37 @@ class AdminPenugasanKaprodiFeatureTest extends TestCase
         $prodi = 'Sains Pertanian';
         $lockKey = 'penugasan_kaprodi_lock_' . md5($prodi);
 
-        // Buka koneksi PDO kedua yang sah ke database test
-        $pdoOther = new \PDO(
-            'mysql:host=127.0.0.1;port=3306;dbname=manajemen_skripsi_test',
-            'unuha_tester',
-            config('database.connections.mysql.password')
-        );
+        $this->assertSame('mysql', config('database.default'), 'Default database connection harus mysql untuk pengujian named lock.');
+        $lockConfig = config('database.connections.mysql');
+        $this->assertIsArray($lockConfig);
+        $this->assertSame('mysql', (string) ($lockConfig['driver'] ?? ''), 'Driver koneksi penguji kedua harus mysql.');
+        unset($lockConfig['name']);
 
-        // Koneksi kedua menahan lock
-        $acquired = $pdoOther->query("SELECT GET_LOCK('{$lockKey}', 5)")->fetchColumn();
-        $this->assertEquals(1, (int)$acquired, "Koneksi penguji kedua harus berhasil memegang named lock");
+        $defaultConnRow = DB::selectOne('SELECT CONNECTION_ID() AS conn_id');
+        $defaultConnId = $defaultConnRow !== null ? (int) ($defaultConnRow->conn_id ?? 0) : 0;
+        $this->assertGreaterThan(0, $defaultConnId);
+
+        // Buka koneksi kedua melalui DB::connectUsing agar tetap melewati connector guard AppServiceProvider
+        $lockHolderName = 'kaprodi_lock_holder';
+        $lockConn = DB::connectUsing($lockHolderName, $lockConfig, true);
+        $lockAcquired = false;
 
         try {
+            $holderConnRow = $lockConn->selectOne('SELECT CONNECTION_ID() AS conn_id');
+            $holderConnId = $holderConnRow !== null ? (int) ($holderConnRow->conn_id ?? 0) : 0;
+            $this->assertGreaterThan(0, $holderConnId);
+            $this->assertNotSame(
+                $defaultConnId,
+                $holderConnId,
+                'Koneksi penguji kedua harus menggunakan sesi MySQL independen dari koneksi default.'
+            );
+
+            // Koneksi kedua menahan lock dengan parameter binding
+            $lockRow = $lockConn->selectOne('SELECT GET_LOCK(?, 5) AS acquired', [$lockKey]);
+            $acquired = $lockRow !== null ? (int) ($lockRow->acquired ?? 0) : 0;
+            $this->assertSame(1, $acquired, 'Koneksi penguji kedua harus berhasil memegang named lock');
+            $lockAcquired = true;
+
             // Request admin mencoba membuat penugasan pada prodi Sains Pertanian
             // Controller mencoba GET_LOCK dengan timeout 3 detik, dan harus gagal (HTTP 503)
             $response = $this->actingAs($admin)
@@ -573,9 +592,14 @@ class AdminPenugasanKaprodiFeatureTest extends TestCase
                 'prodi' => $prodi,
             ]);
         } finally {
-            // Lepas lock pada koneksi kedua
-            $pdoOther->query("SELECT RELEASE_LOCK('{$lockKey}')");
-            $pdoOther = null;
+            // Lepas lock pada koneksi kedua (bila sempat diperoleh) lalu purge koneksi agar selalu bersih
+            try {
+                if ($lockAcquired) {
+                    $lockConn->selectOne('SELECT RELEASE_LOCK(?) AS released', [$lockKey]);
+                }
+            } finally {
+                DB::purge($lockHolderName);
+            }
         }
 
         // Setelah lock dilepas, request yang sama kini harus berhasil dengan HTTP 201
