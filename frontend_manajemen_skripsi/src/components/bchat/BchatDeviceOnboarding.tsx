@@ -51,15 +51,20 @@ import type {
   BchatActiveDeviceInfo,
 } from '@/lib/bchat/api/bchat-api-types';
 import {
+  evaluateKeyPackageGateProof,
+  type BchatDeviceReadyMeta,
+} from '@/lib/bchat/device/bchat-onboarding-gate';
+import { BchatDeviceModeSelector } from './BchatDeviceModeSelector';
+
+export type { BchatDeviceReadyMeta };
+import {
   idbGet,
   idbPut,
-  idbGetAll,
 } from '@/lib/bchat/storage/bchat-idb-core';
 import {
   BCAT_STORES,
   type KeystoreRecord,
   type TabLeaseRecord,
-  type PendingKeyPackageRecord,
 } from '@/lib/bchat/storage/bchat-idb-schema';
 import {
   createBchatWorkerClient,
@@ -67,6 +72,7 @@ import {
 } from '@/lib/bchat/bchat-poc-rpc';
 import {
   publishKeyPackagesFlow,
+  reconcileDeviceKeyPackages,
 } from '@/lib/bchat/keypackage/bchat-keypackage-service';
 import axios from '@/lib/axios';
 
@@ -104,7 +110,7 @@ export interface OnboardingResult {
 
 export interface BchatDeviceOnboardingProps {
   /** Dipanggil ketika perangkat siap (lokal + backend konsisten & KeyPackage siap) */
-  onDeviceReady: (deviceUuid: string) => void;
+  onDeviceReady: (deviceUuid: string, meta?: BchatDeviceReadyMeta) => void;
   /** Dipanggil saat pengguna membatalkan onboarding */
   onCancel?: () => void;
   /** Nama perangkat default (dari browser) */
@@ -113,6 +119,8 @@ export interface BchatDeviceOnboardingProps {
   workerRpc?: BchatWorkerClient | null;
   /** Data akun yang sedang aktif untuk otentikasi worker INIT_PEER */
   currentUser?: { id?: number | string; email?: string; role?: string } | null;
+  /** Tujuan tampilan awal: onboarding perangkat baru atau pemenuhan KeyPackage perangkat trusted */
+  initialPurpose?: 'onboarding' | 'keypackage';
 }
 
 // -----------------------------------------------------------------------------
@@ -181,35 +189,13 @@ function getBrowserName(): string {
   return 'Browser Device';
 }
 
-// -----------------------------------------------------------------------------
-// HELPER: Cek jumlah KeyPackage aktif di IndexedDB (PENDING_KEY_PACKAGES)
-// -----------------------------------------------------------------------------
-
-async function countActiveKeyPackagesInStorage(deviceUuid: string): Promise<number> {
-  try {
-    const all = await idbGetAll<PendingKeyPackageRecord>(BCAT_STORES.PENDING_KEY_PACKAGES);
-    const valid = all.filter(
-      (p) =>
-        p.device_uuid?.toLowerCase() === deviceUuid.toLowerCase() &&
-        p.metadata?.status === 'pending' &&
-        p.metadata?.publication_status === 'published'
-    );
-    return valid.length;
-  } catch {
-    return 0;
-  }
-}
-
-// -----------------------------------------------------------------------------
-// KOMPONEN UTAMA
-// -----------------------------------------------------------------------------
-
 export function BchatDeviceOnboarding({
   onDeviceReady,
   onCancel,
   defaultDeviceName,
   workerRpc,
   currentUser,
+  initialPurpose = 'onboarding',
 }: BchatDeviceOnboardingProps) {
   const [phase, setPhase] = useState<OnboardingPhase>('CHECKING');
   const [statusMessage, setStatusMessage] = useState('Memeriksa status perangkat...');
@@ -233,15 +219,17 @@ export function BchatDeviceOnboarding({
   const notifiedReadyDeviceRef = useRef<string | null>(null);
 
   const notifyDeviceReadyOnce = useCallback(
-    (devUuid: string) => {
+    (devUuid: string, meta: BchatDeviceReadyMeta) => {
       const normalized = devUuid.trim().toLowerCase();
       if (notifiedReadyDeviceRef.current === normalized) {
         return;
       }
       notifiedReadyDeviceRef.current = normalized;
       setRegisteredDeviceUuid(devUuid);
-      setPhase('DEVICE_READY');
-      onDeviceReady(devUuid);
+      if (meta.isTrusted && meta.keyPackageReady) {
+        setPhase('DEVICE_READY');
+      }
+      onDeviceReady(devUuid, meta);
     },
     [onDeviceReady]
   );
@@ -264,12 +252,53 @@ export function BchatDeviceOnboarding({
 
   const runKeyPackagePublish = useCallback(
     async (devUuid: string, session: number) => {
-      // 1. Cek apakah di storage lokal sudah ada KeyPackage aktif & terpublikasi
-      setStatusMessage('Memeriksa ketersediaan paket kunci E2EE...');
-      const existingCount = await countActiveKeyPackagesInStorage(devUuid);
-      if (existingCount >= 1) {
+      // 1. Verifikasi kesiapan KeyPackage melalui rekonsiliasi lokal-server (bukan sekadar hitungan metadata IDB)
+      setStatusMessage('Memverifikasi kesiapan paket kunci E2EE dengan server...');
+      let preProofDecision;
+      try {
+        const preReconcile = await reconcileDeviceKeyPackages(devUuid);
         if (session !== sessionRef.current) return;
-        notifyDeviceReadyOnce(devUuid);
+        preProofDecision = evaluateKeyPackageGateProof({
+          deviceUuid: devUuid,
+          localStorageAvailable: true,
+          reconciliation: preReconcile,
+        });
+      } catch (err) {
+        if (session !== sessionRef.current) return;
+        setPhase('KEYPACKAGE_PUBLISH_FAILED');
+        setErrorMessage(
+          err instanceof Error
+            ? `Gagal memverifikasi kesiapan paket kunci: ${err.message}`
+            : 'Gagal memverifikasi kesiapan paket kunci dengan server.'
+        );
+        return;
+      }
+
+      if (preProofDecision.gate === 'PASSED') {
+        notifyDeviceReadyOnce(devUuid, {
+          isTrusted: true,
+          keyPackageReady: true,
+          source: 'keypackage_published',
+        });
+        return;
+      }
+
+      if (preProofDecision.gate === 'PAIRING') {
+        notifyDeviceReadyOnce(devUuid, {
+          isTrusted: false,
+          keyPackageReady: false,
+          source: 'existing_active',
+        });
+        return;
+      }
+
+      if (preProofDecision.gate !== 'KEY_PACKAGE_REQUIRED') {
+        // Konflik rekonsiliasi, kunci lokal korup, server punya key orphan, atau perangkat tidak aktif: fail-closed.
+        setPhase(preProofDecision.gate === 'ONBOARDING' ? 'PERMANENT_ERROR' : 'KEYPACKAGE_PUBLISH_FAILED');
+        setErrorMessage(
+          preProofDecision.errorMessage ||
+            'Status paket kunci lokal dan server tidak konsisten atau tidak dapat diverifikasi.'
+        );
         return;
       }
 
@@ -351,7 +380,30 @@ export function BchatDeviceOnboarding({
           internalWorkerRef.current = null;
         }
 
-        notifyDeviceReadyOnce(devUuid);
+        // 5. Bukti server + kesiapan lokal pasca-publikasi sebelum menyatakan siap
+        setStatusMessage('Mengonfirmasi publikasi paket kunci dengan server...');
+        const postReconcile = await reconcileDeviceKeyPackages(devUuid);
+        if (session !== sessionRef.current) return;
+        const postDecision = evaluateKeyPackageGateProof({
+          deviceUuid: devUuid,
+          localStorageAvailable: true,
+          reconciliation: postReconcile,
+        });
+
+        if (postDecision.gate !== 'PASSED') {
+          setPhase('KEYPACKAGE_PUBLISH_FAILED');
+          setErrorMessage(
+            postDecision.errorMessage ||
+              'Publikasi paket kunci belum terkonfirmasi di server atau gagal diverifikasi lokal.'
+          );
+          return;
+        }
+
+        notifyDeviceReadyOnce(devUuid, {
+          isTrusted: true,
+          keyPackageReady: true,
+          source: 'keypackage_published',
+        });
       } catch (err) {
         if (session !== sessionRef.current) return;
         if (internalWorkerRef.current && !workerRpc) {
@@ -379,7 +431,11 @@ export function BchatDeviceOnboarding({
     const session = sessionRef.current;
 
     setPhase('CHECKING');
-    setStatusMessage('Memeriksa status perangkat...');
+    setStatusMessage(
+      initialPurpose === 'keypackage'
+        ? 'Memeriksa kesiapan paket kunci perangkat tepercaya...'
+        : 'Memeriksa status perangkat...'
+    );
     setErrorMessage(null);
 
     try {
@@ -427,8 +483,12 @@ export function BchatDeviceOnboarding({
         if (matchingActiveDevice) {
           // Perangkat ACTIVE cocok dengan akun yang login.
           // Pastikan KeyPackage HANYA dipublikasikan jika perangkat sudah berstatus tepercaya (is_trusted === true).
-          if (matchingActiveDevice.is_trusted === false) {
-            notifyDeviceReadyOnce(localDevice.deviceUuid);
+          if (matchingActiveDevice.is_trusted !== true) {
+            notifyDeviceReadyOnce(localDevice.deviceUuid, {
+              isTrusted: false,
+              keyPackageReady: false,
+              source: 'existing_active',
+            });
             return;
           }
           setRegisteredDeviceUuid(localDevice.deviceUuid);
@@ -471,8 +531,12 @@ export function BchatDeviceOnboarding({
             );
             if (session !== sessionRef.current) return;
             setStagedKey(null);
-            if (matchedStaged.is_trusted === false) {
-              notifyDeviceReadyOnce(staged.deviceUuid);
+            if (matchedStaged.is_trusted !== true) {
+              notifyDeviceReadyOnce(staged.deviceUuid, {
+                isTrusted: false,
+                keyPackageReady: false,
+                source: 'staged',
+              });
               return;
             }
             setRegisteredDeviceUuid(staged.deviceUuid);
@@ -496,6 +560,13 @@ export function BchatDeviceOnboarding({
       }
 
       // Tidak ada lokal milik akun ini, tidak ada staged → registrasi perangkat baru (Multi-Device ADD_DEVICE)
+      if (initialPurpose === 'keypackage') {
+        setPhase('PERMANENT_ERROR');
+        setErrorMessage(
+          'Identitas perangkat aktif yang sesuai tidak lagi ditemukan. Muat ulang halaman untuk onboarding ulang.'
+        );
+        return;
+      }
       setPhase('NEEDS_REGISTRATION');
       setStatusMessage('');
     } catch (err) {
@@ -505,7 +576,7 @@ export function BchatDeviceOnboarding({
         (err instanceof Error ? err.message : 'Terjadi kesalahan tidak terduga saat pemeriksaan awal.')
       );
     }
-  }, [currentUser?.id, notifyDeviceReadyOnce, runKeyPackagePublish]);
+  }, [currentUser?.id, initialPurpose, notifyDeviceReadyOnce, runKeyPackagePublish]);
 
   // Jalankan pemeriksaan saat mount (1x)
   useEffect(() => {
@@ -552,9 +623,13 @@ export function BchatDeviceOnboarding({
 
       // Pastikan KeyPackage HANYA dipublikasikan jika perangkat telah berstatus tepercaya (is_trusted === true).
       // Jika perangkat baru belum tepercaya (misal perangkat tambahan), serahkan ke pairing/trust gate terlebih dahulu.
-      if (!result.isTrusted) {
+      if (result.isTrusted !== true) {
         setStatusMessage('Perangkat terdaftar. Menuju tahap verifikasi kepercayaan perangkat...');
-        notifyDeviceReadyOnce(result.deviceUuid);
+        notifyDeviceReadyOnce(result.deviceUuid, {
+          isTrusted: false,
+          keyPackageReady: false,
+          source: 'registered',
+        });
         return;
       }
 
@@ -610,9 +685,13 @@ export function BchatDeviceOnboarding({
       setRegisteredDeviceUuid(result.deviceUuid);
       setExistingActiveDevice(null);
 
-      if (!result.isTrusted) {
+      if (result.isTrusted !== true) {
         setStatusMessage('Perangkat terdaftar. Menuju tahap verifikasi kepercayaan perangkat...');
-        notifyDeviceReadyOnce(result.deviceUuid);
+        notifyDeviceReadyOnce(result.deviceUuid, {
+          isTrusted: false,
+          keyPackageReady: false,
+          source: 'replaced',
+        });
         return;
       }
 
@@ -863,6 +942,8 @@ export function BchatDeviceOnboarding({
               )}
             </div>
 
+            <BchatDeviceModeSelector />
+
             <div className="flex gap-2">
               <button
                 type="submit"
@@ -954,6 +1035,8 @@ export function BchatDeviceOnboarding({
               {passwordError && <p className="text-xs text-red-500">{passwordError}</p>}
             </div>
 
+            <BchatDeviceModeSelector />
+
             <div className="flex gap-2">
               <button
                 type="submit"
@@ -1012,17 +1095,6 @@ export function BchatDeviceOnboarding({
               className="inline-flex items-center gap-2 py-2 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition"
             >
               <RefreshCw className="w-4 h-4" /> Retry Unggah Kunci
-            </button>
-            <button
-              onClick={() => {
-                // Lewati keypackage dan lanjutkan
-                if (registeredDeviceUuid) {
-                  notifyDeviceReadyOnce(registeredDeviceUuid);
-                }
-              }}
-              className="py-2 px-4 bg-white border border-slate-200 text-slate-600 text-sm font-medium rounded-lg hover:bg-slate-50 transition"
-            >
-              Lanjutkan Tanpa Kunci
             </button>
           </div>
         </div>

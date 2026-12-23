@@ -1557,6 +1557,186 @@ export async function listPendingKeyPackages(
   return all.filter((r) => r.device_uuid?.toLowerCase() === canonicalDeviceUuid.toLowerCase());
 }
 
+export interface PendingKeyPackageLocalReadinessResult {
+  privateKeyReady: boolean;
+  cryptoStatus?: 'pending' | 'consumed' | null;
+  reason?: string;
+}
+
+export interface VerifyPendingKeyPackageLocalReadinessOptions {
+  record?: PendingKeyPackageRecord;
+  decryptEnvelopeFn?: (
+    envelope: BchatEncryptedEnvelope,
+    aadCtx: Omit<Parameters<typeof decryptPayloadFromEnvelope>[1], 'keyId'>
+  ) => Promise<Uint8Array>;
+}
+
+const SHA256_LOWER_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+/**
+ * Memverifikasi kesiapan kriptografis lokal PendingKeyPackage secara murni read-only tanpa
+ * mengembalikan objek PrivateKeyPackage, KEK, plaintext, atau byte kunci privat keluar fungsi.
+ *
+ * Memisahkan bukti integritas private key (`privateKeyReady`) dari status konsumsi (`cryptoStatus`),
+ * sehingga record `consumed` tetap diperiksa integritas amplop & kuncinya sebelum diklasifikasikan.
+ */
+export async function verifyPendingKeyPackageLocalReadiness(
+  deviceUuid: string,
+  keyPackageHash: string,
+  options?: VerifyPendingKeyPackageLocalReadinessOptions
+): Promise<PendingKeyPackageLocalReadinessResult> {
+  let canonicalDeviceUuid: string;
+  try {
+    canonicalDeviceUuid = normalizeCanonicalUuid(deviceUuid, 'deviceUuid');
+  } catch {
+    return { privateKeyReady: false, cryptoStatus: null, reason: 'INVALID_DEVICE_UUID' };
+  }
+
+  if (typeof keyPackageHash !== 'string') {
+    return { privateKeyReady: false, cryptoStatus: null, reason: 'INVALID_KEY_PACKAGE_HASH' };
+  }
+  const cleanHash = keyPackageHash.trim().toLowerCase();
+  if (!SHA256_LOWER_HEX_REGEX.test(cleanHash)) {
+    return { privateKeyReady: false, cryptoStatus: null, reason: 'INVALID_KEY_PACKAGE_HASH' };
+  }
+
+  let record: PendingKeyPackageRecord | undefined;
+  try {
+    record = options?.record
+      ? options.record
+      : await idbGet<PendingKeyPackageRecord>(
+          BCAT_STORES.PENDING_KEY_PACKAGES,
+          [canonicalDeviceUuid, cleanHash]
+        );
+  } catch {
+    return { privateKeyReady: false, cryptoStatus: null, reason: 'STORAGE_READ_FAILED' };
+  }
+
+  if (!record || typeof record !== 'object') {
+    return { privateKeyReady: false, cryptoStatus: null, reason: 'RECORD_NOT_FOUND' };
+  }
+
+  if (
+    typeof record.device_uuid !== 'string' ||
+    record.device_uuid.trim().toLowerCase() !== canonicalDeviceUuid
+  ) {
+    return { privateKeyReady: false, cryptoStatus: null, reason: 'DEVICE_UUID_MISMATCH' };
+  }
+
+  if (
+    typeof record.key_package_hash !== 'string' ||
+    record.key_package_hash.trim().toLowerCase() !== cleanHash
+  ) {
+    return { privateKeyReady: false, cryptoStatus: null, reason: 'KEY_PACKAGE_HASH_MISMATCH' };
+  }
+
+  const rawStatus = record.metadata?.status;
+  const cryptoStatus: 'pending' | 'consumed' | null =
+    rawStatus === 'pending' || rawStatus === 'consumed' ? rawStatus : null;
+  if (cryptoStatus === null) {
+    return { privateKeyReady: false, cryptoStatus: null, reason: 'INVALID_RECORD_STATUS' };
+  }
+
+  let validEnvelope: BchatEncryptedEnvelope;
+  try {
+    validEnvelope = validateStorageEnvelope(record.metadata?.envelope);
+  } catch {
+    return { privateKeyReady: false, cryptoStatus, reason: 'INVALID_ENVELOPE' };
+  }
+
+  const ownedRecordBuffers = new Set<ArrayBufferLike>();
+  if (record.private_key_package_bytes instanceof Uint8Array) {
+    ownedRecordBuffers.add(record.private_key_package_bytes.buffer);
+  }
+  if (record.public_key_package_bytes instanceof Uint8Array) {
+    ownedRecordBuffers.add(record.public_key_package_bytes.buffer);
+  }
+  ownedRecordBuffers.add(validEnvelope.ciphertext.buffer);
+  ownedRecordBuffers.add(validEnvelope.iv.buffer);
+
+  const decryptFn = options?.decryptEnvelopeFn ?? decryptPayloadFromEnvelope;
+  let decryptedBytes: Uint8Array | null = null;
+  let privatePackage: PrivateKeyPackage | null = null;
+
+  try {
+    decryptedBytes = await decryptFn(validEnvelope, {
+      deviceUuid: canonicalDeviceUuid,
+      roomUuid: null,
+      storeName: BCAT_STORES.PENDING_KEY_PACKAGES,
+      recordType: 'private_key_package',
+      recordKey: [canonicalDeviceUuid, cleanHash],
+    });
+  } catch {
+    return { privateKeyReady: false, cryptoStatus, reason: 'DECRYPTION_FAILED' };
+  }
+
+  try {
+    if (!(decryptedBytes instanceof Uint8Array) || decryptedBytes.byteLength === 0) {
+      return { privateKeyReady: false, cryptoStatus, reason: 'PRIVATE_KEY_DECODE_FAILED' };
+    }
+
+    privatePackage = decode(privateKeyPackageDecoder, decryptedBytes) ?? null;
+    if (
+      !privatePackage ||
+      !(privatePackage.initPrivateKey instanceof Uint8Array) ||
+      privatePackage.initPrivateKey.byteLength === 0 ||
+      !(privatePackage.hpkePrivateKey instanceof Uint8Array) ||
+      privatePackage.hpkePrivateKey.byteLength === 0 ||
+      !(privatePackage.signaturePrivateKey instanceof Uint8Array) ||
+      privatePackage.signaturePrivateKey.byteLength === 0
+    ) {
+      return { privateKeyReady: false, cryptoStatus, reason: 'PRIVATE_KEY_DECODE_FAILED' };
+    }
+  } catch {
+    return { privateKeyReady: false, cryptoStatus, reason: 'PRIVATE_KEY_DECODE_FAILED' };
+  } finally {
+    const wipeTemporaryArray = (arr: Uint8Array | null | undefined): void => {
+      if (arr instanceof Uint8Array && !ownedRecordBuffers.has(arr.buffer)) {
+        arr.fill(0);
+      }
+    };
+    if (privatePackage) {
+      wipeTemporaryArray(privatePackage.initPrivateKey);
+      wipeTemporaryArray(privatePackage.hpkePrivateKey);
+      wipeTemporaryArray(privatePackage.signaturePrivateKey);
+      privatePackage = null;
+    }
+    wipeTemporaryArray(decryptedBytes);
+    decryptedBytes = null;
+  }
+
+  if (record.public_key_package_bytes !== undefined) {
+    if (
+      !(record.public_key_package_bytes instanceof Uint8Array) ||
+      record.public_key_package_bytes.byteLength === 0
+    ) {
+      return { privateKeyReady: false, cryptoStatus, reason: 'INVALID_PUBLIC_PACKAGE_BYTES' };
+    }
+
+    let computedHash: string;
+    try {
+      computedHash = await computeSha256Hex(record.public_key_package_bytes);
+    } catch {
+      return { privateKeyReady: false, cryptoStatus, reason: 'HASH_VERIFICATION_FAILED' };
+    }
+
+    if (computedHash !== cleanHash) {
+      return { privateKeyReady: false, cryptoStatus, reason: 'PUBLIC_KEY_HASH_MISMATCH' };
+    }
+
+    try {
+      const publicPackage = decode(keyPackageDecoder, record.public_key_package_bytes);
+      if (!publicPackage || publicPackage.cipherSuite !== DEFAULT_CIPHERSUITE_ID) {
+        return { privateKeyReady: false, cryptoStatus, reason: 'CIPHERSUITE_MISMATCH' };
+      }
+    } catch {
+      return { privateKeyReady: false, cryptoStatus, reason: 'PUBLIC_KEY_DECODE_FAILED' };
+    }
+  }
+
+  return { privateKeyReady: true, cryptoStatus };
+}
+
 /**
  * Membaca tab lease aktif untuk perangkat tertentu dari IndexedDB.
  */

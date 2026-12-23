@@ -14,7 +14,7 @@
  *   perpindahan room hanya memperbarui initialRoomUuid dan URL ?room=.
  */
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Search,
@@ -40,6 +40,7 @@ import type {
   BchatActiveDeviceInfo,
 } from '@/lib/bchat/api/bchat-api-types';
 import { resolveActiveLocalDeviceForUser } from '@/lib/bchat/device/bchat-device-registration';
+import { getDraftRoomMapForUser } from '@/lib/bchat/storage/bchat-local-drafts';
 import {
   buildStudentInboxView,
   isArchivedRoom,
@@ -52,13 +53,28 @@ import {
 import { BchatDeviceOnboarding } from '@/components/bchat/BchatDeviceOnboarding';
 import { BchatDevicePairingGate } from '@/components/bchat/BchatDevicePairingGate';
 import { BchatProposalChat } from '@/components/bchat/BchatProposalChat';
+import {
+  resolveOnDeviceReadyDecision,
+  resolveOnPairingApprovedDecision,
+  resolveParentEmbeddedInvalidation,
+  runGuardedRoomDiscovery,
+  runInitialGateCheckFlow,
+  runVerifiedInboxRefresh,
+  type BchatDeviceReadyMeta,
+  type BchatGateDecision,
+  type BchatOnboardingGateState,
+} from '@/lib/bchat/device/bchat-onboarding-gate';
+import {
+  reconcileDeviceKeyPackages,
+  type DeviceKeyPackageReconciliationSummary,
+} from '@/lib/bchat/keypackage/bchat-keypackage-service';
 
 export interface BchatLecturerInboxProps {
   initialRoomUuid?: string;
   onBack?: () => void;
 }
 
-type InboxOnboardingGate = 'CHECKING' | 'ONBOARDING' | 'PAIRING' | 'PASSED';
+type InboxOnboardingGate = BchatOnboardingGateState;
 
 function formatActivityLabel(room: BchatRoomSummary): string {
   const raw = room.last_message_at;
@@ -118,10 +134,30 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
   const normalizedInitialRoom = initialRoomUuid?.trim() || null;
 
   const [onboardingGate, setOnboardingGate] = useState<InboxOnboardingGate>('CHECKING');
+  const [gateError, setGateError] = useState<string | null>(null);
   const [deviceUuid, setDeviceUuid] = useState<string | null>(null);
   const [rooms, setRooms] = useState<BchatRoomSummary[]>([]);
   const [isLoadingRooms, setIsLoadingRooms] = useState<boolean>(true);
   const [roomsError, setRoomsError] = useState<string | null>(null);
+  const isInboxMountedRef = useRef<boolean>(true);
+  const onboardingGateRef = useRef<InboxOnboardingGate>(onboardingGate);
+  onboardingGateRef.current = onboardingGate;
+  const deviceUuidRef = useRef<string | null>(deviceUuid);
+  deviceUuidRef.current = deviceUuid;
+  const isRefreshInFlightRef = useRef<boolean>(false);
+  const gateCheckSeqRef = useRef<number>(0);
+  const processedReadyDeviceRef = useRef<string | null>(null);
+  const isVerifyingDeviceReadyRef = useRef<boolean>(false);
+  const pairingLoopCountRef = useRef<number>(0);
+  const pairingApprovedCountRef = useRef<number>(0);
+  const keyPackageLoopCountRef = useRef<number>(0);
+
+  useEffect(() => {
+    isInboxMountedRef.current = true;
+    return () => {
+      isInboxMountedRef.current = false;
+    };
+  }, []);
 
   const [selectedRoomUuid, setSelectedRoomUuid] = useState<string | null>(normalizedInitialRoom);
   const [activeTab, setActiveTab] = useState<BchatInboxTab>('ACTIVE');
@@ -129,6 +165,19 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
   const [stageFilter, setStageFilter] = useState<BchatInboxStageFilter>('ALL');
   const [statusFilter, setStatusFilter] = useState<BchatInboxStatusFilter>('ALL');
   const [sortBy, setSortBy] = useState<BchatInboxSortOrder>('LATEST_ACTIVITY');
+  const [draftRoomMap, setDraftRoomMap] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!user?.id) return;
+    const syncDrafts = () => setDraftRoomMap(getDraftRoomMapForUser(Number(user.id)));
+    syncDrafts();
+    window.addEventListener('storage', syncDrafts);
+    window.addEventListener('bchat-drafts-changed', syncDrafts);
+    return () => {
+      window.removeEventListener('storage', syncDrafts);
+      window.removeEventListener('bchat-drafts-changed', syncDrafts);
+    };
+  }, [user?.id]);
 
   // Sinkronkan perubahan ?room= dari router/browser history tanpa remount chat
   useEffect(() => {
@@ -146,84 +195,348 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
     }
   }, [selectedRoomUuid, rooms]);
 
-  const loadRoomsMetadata = useCallback(async (activeDevUuid: string) => {
+  const loadRoomsMetadata = useCallback(async (gateDecision: BchatGateDecision, checkSeq: number) => {
     setIsLoadingRooms(true);
     setRoomsError(null);
-    try {
-      const res = await fetchRooms(activeDevUuid);
-      const supported = (res.data || []).filter((r) => {
-        const stage = (r.tahap || '').trim().toLowerCase();
-        return stage === 'proposal' || stage === 'skripsi';
-      });
-      setRooms(supported);
-    } catch (err: any) {
-      setRoomsError(err?.message || 'Gagal memuat daftar ruang bimbingan.');
-    } finally {
-      setIsLoadingRooms(false);
+    const discovery = await runGuardedRoomDiscovery({
+      gateDecision,
+      fetchRooms,
+      isStale: () => checkSeq !== gateCheckSeqRef.current,
+    });
+    if (discovery.status === 'STALE') {
+      return;
     }
+    if (discovery.status === 'FAILED') {
+      // Fail-closed: batalkan readiness PASSED jika room discovery ditolak atau status perangkat berubah
+      setRooms([]);
+      setDeviceUuid(discovery.failureDecision.deviceUuid);
+      setGateError(discovery.failureDecision.errorMessage);
+      setOnboardingGate(discovery.failureDecision.gate);
+      setRoomsError(discovery.failureDecision.errorMessage || 'Gagal memuat daftar ruang bimbingan.');
+      setIsLoadingRooms(false);
+      return;
+    }
+
+    const supported = (discovery.data.data || []).filter((r) => {
+      const stage = (r.tahap || '').trim().toLowerCase();
+      return stage === 'proposal' || stage === 'skripsi';
+    });
+    setRooms(supported);
+    setIsLoadingRooms(false);
   }, []);
 
-  // Lakukan verifikasi perangkat + fetch daftar room tepat 1x setelah user siap
-  useEffect(() => {
-    if (!user?.id) return;
-    let cancelled = false;
+  // Segarkan / Coba Lagi daftar ruang sambil memverifikasi ulang readiness perangkat + KeyPackage (F-0305-04)
+  const handleRefreshRoomsVerified = useCallback(async () => {
+    if (
+      !user?.id ||
+      isRefreshInFlightRef.current ||
+      isVerifyingDeviceReadyRef.current
+    ) {
+      return;
+    }
 
-    (async () => {
-      setOnboardingGate('CHECKING');
-      let activeList: BchatActiveDeviceInfo[] = [];
-      let backendAvailable = false;
+    isRefreshInFlightRef.current = true;
+    const checkSeq = ++gateCheckSeqRef.current;
+    setIsLoadingRooms(true);
+    setRoomsError(null);
 
-      try {
-        const statusRes = await getDeviceStatus();
-        if (cancelled) return;
-        activeList =
-          statusRes.data.active_devices ??
-          (statusRes.data.active_device ? [statusRes.data.active_device] : []);
-        backendAvailable = true;
-      } catch {
-        // Fallback resolusi lokal jika status perangkat sementara tidak terjangkau
+    try {
+      const refreshResult = await runVerifiedInboxRefresh({
+        getActiveDevices: async () => {
+          const statusRes = await getDeviceStatus();
+          return (
+            statusRes.data.active_devices ??
+            (statusRes.data.active_device ? [statusRes.data.active_device] : [])
+          );
+        },
+        resolveLocalDeviceUuid: async (backendActiveDeviceUuids) => {
+          const localDevice = await resolveActiveLocalDeviceForUser({
+            userId: user.id,
+            backendActiveDeviceUuids,
+          });
+          return localDevice?.deviceUuid ?? null;
+        },
+        reconcileKeyPackages: (devUuid) => reconcileDeviceKeyPackages(devUuid),
+        fetchRooms,
+        isStale: () =>
+          !isInboxMountedRef.current || checkSeq !== gateCheckSeqRef.current,
+      });
+
+      if (refreshResult.status === 'STALE') {
+        return;
       }
 
-      const localDevice = await resolveActiveLocalDeviceForUser({
-        userId: user.id,
-        backendActiveDeviceUuids: backendAvailable
-          ? activeList.map((d) => d.device_uuid)
-          : undefined,
-      });
-      if (cancelled) return;
-
-      if (!localDevice) {
-        setOnboardingGate('ONBOARDING');
+      if (refreshResult.status === 'GATE_FAILED') {
+        const failed = refreshResult.gateDecision;
+        processedReadyDeviceRef.current = null;
+        setRooms([]);
+        setSelectedRoomUuid(null);
+        setDeviceUuid(
+          failed.gate === 'PAIRING' || failed.gate === 'KEY_PACKAGE_REQUIRED'
+            ? failed.deviceUuid
+            : null
+        );
+        setGateError(failed.errorMessage);
+        setRoomsError(
+          failed.errorMessage || 'Verifikasi ulang perangkat E2EE gagal.'
+        );
+        setOnboardingGate(failed.gate);
         setIsLoadingRooms(false);
         return;
       }
 
-      if (backendAvailable) {
-        const matched = activeList.find(
-          (d) => d.device_uuid.toLowerCase() === localDevice.deviceUuid.toLowerCase()
+      const supported = (refreshResult.data.data || []).filter((r) => {
+        const stage = (r.tahap || '').trim().toLowerCase();
+        return stage === 'proposal' || stage === 'skripsi';
+      });
+      setDeviceUuid(refreshResult.gateDecision.deviceUuid);
+      setGateError(null);
+      setOnboardingGate('PASSED');
+      setRooms(supported);
+      setIsLoadingRooms(false);
+    } finally {
+      isRefreshInFlightRef.current = false;
+    }
+  }, [user?.id]);
+
+  // Propagasi invalidasi gate dari BchatProposalChat embedded saat device/trust/readiness ditolak backend (F-0305-02)
+  const handleEmbeddedGateInvalidated = useCallback(
+    (decision: BchatGateDecision, invalidatedFromDeviceUuid?: string | null) => {
+      const outcome = resolveParentEmbeddedInvalidation({
+        isParentMounted: isInboxMountedRef.current,
+        isVerifyingReady: isVerifyingDeviceReadyRef.current,
+        currentParentGate: onboardingGateRef.current,
+        currentParentDeviceUuid: deviceUuidRef.current,
+        invalidatedFromDeviceUuid,
+        failureDecision: decision,
+      });
+      if (!outcome.applied) {
+        return;
+      }
+
+      gateCheckSeqRef.current += 1;
+      processedReadyDeviceRef.current = null;
+      setRooms([]);
+      setSelectedRoomUuid(null);
+      setDeviceUuid(outcome.nextDeviceUuid);
+      setGateError(outcome.nextErrorMessage);
+      setIsLoadingRooms(false);
+      setOnboardingGate(outcome.nextGate);
+    },
+    []
+  );
+
+  // Lakukan verifikasi perangkat + rekonsiliasi KeyPackage + fetch daftar room tepat 1x (fail-closed)
+  const runInitialGateCheck = useCallback(async () => {
+    if (!user?.id) return;
+    const checkSeq = ++gateCheckSeqRef.current;
+    setOnboardingGate('CHECKING');
+    setGateError(null);
+    setRoomsError(null);
+
+    const decision = await runInitialGateCheckFlow({
+      getActiveDevices: async () => {
+        const statusRes = await getDeviceStatus();
+        return (
+          statusRes.data.active_devices ??
+          (statusRes.data.active_device ? [statusRes.data.active_device] : [])
         );
-        if (!matched) {
-          setOnboardingGate('ONBOARDING');
+      },
+      resolveLocalDeviceUuid: async (backendActiveDeviceUuids) => {
+        const localDevice = await resolveActiveLocalDeviceForUser({
+          userId: user.id,
+          backendActiveDeviceUuids,
+        });
+        return localDevice?.deviceUuid ?? null;
+      },
+      reconcileKeyPackages: (devUuid) => reconcileDeviceKeyPackages(devUuid),
+      isStale: () => checkSeq !== gateCheckSeqRef.current,
+    });
+    if (!decision) return;
+
+    if (decision.gate === 'ERROR') {
+      setRooms([]);
+      setDeviceUuid(null);
+      setGateError(decision.errorMessage);
+      setOnboardingGate('ERROR');
+      setIsLoadingRooms(false);
+      return;
+    }
+
+    if (decision.gate === 'ONBOARDING' || decision.gate === 'KEY_PACKAGE_REQUIRED') {
+      processedReadyDeviceRef.current = null;
+      setRooms([]);
+      setDeviceUuid(decision.gate === 'KEY_PACKAGE_REQUIRED' ? decision.deviceUuid : null);
+      setGateError(decision.errorMessage);
+      setOnboardingGate(decision.gate);
+      setIsLoadingRooms(false);
+      return;
+    }
+
+    if (decision.gate === 'PAIRING') {
+      setRooms([]);
+      setDeviceUuid(decision.deviceUuid);
+      setOnboardingGate('PAIRING');
+      setIsLoadingRooms(false);
+      return;
+    }
+
+    if (decision.gate === 'PASSED' && decision.canLoadRoomsMetadata && decision.deviceUuid) {
+      setDeviceUuid(decision.deviceUuid);
+      setOnboardingGate('PASSED');
+      await loadRoomsMetadata(decision, checkSeq);
+    }
+  }, [user?.id, loadRoomsMetadata]);
+
+  useEffect(() => {
+    void runInitialGateCheck();
+    return () => {
+      gateCheckSeqRef.current += 1;
+    };
+  }, [runInitialGateCheck]);
+
+  const handleRetryGateCheck = useCallback(() => {
+    pairingLoopCountRef.current = 0;
+    pairingApprovedCountRef.current = 0;
+    keyPackageLoopCountRef.current = 0;
+    processedReadyDeviceRef.current = null;
+    void runInitialGateCheck();
+  }, [runInitialGateCheck]);
+
+  const handleOnboardingDeviceReady = useCallback(
+    async (readyDevUuid: string, meta?: BchatDeviceReadyMeta) => {
+      if (isVerifyingDeviceReadyRef.current) {
+        return;
+      }
+      const normalizedReady = readyDevUuid.trim().toLowerCase();
+      if (normalizedReady && processedReadyDeviceRef.current === normalizedReady) {
+        return;
+      }
+
+      isVerifyingDeviceReadyRef.current = true;
+      const checkSeq = ++gateCheckSeqRef.current;
+      setOnboardingGate('CHECKING');
+      setGateError(null);
+
+      try {
+        let activeList: BchatActiveDeviceInfo[] = [];
+        let backendAvailable = false;
+        try {
+          const statusRes = await getDeviceStatus();
+          if (checkSeq !== gateCheckSeqRef.current) return;
+          activeList =
+            statusRes.data.active_devices ??
+            (statusRes.data.active_device ? [statusRes.data.active_device] : []);
+          backendAvailable = true;
+        } catch {
+          backendAvailable = false;
+        }
+
+        let reconciliation: DeviceKeyPackageReconciliationSummary | null = null;
+        let reconciliationError: string | null = null;
+        let localStorageAvailable = true;
+        const matchedActive = activeList.find(
+          (d) =>
+            d.device_uuid.trim().toLowerCase() === normalizedReady &&
+            typeof d.status === 'string' &&
+            d.status.trim().toUpperCase() === 'ACTIVE'
+        );
+
+        if (backendAvailable && matchedActive?.is_trusted === true && meta?.isTrusted === true) {
+          try {
+            reconciliation = await reconcileDeviceKeyPackages(matchedActive.device_uuid.trim() || readyDevUuid);
+          } catch (err) {
+            localStorageAvailable = false;
+            reconciliationError =
+              err instanceof Error
+                ? `Gagal memverifikasi kesiapan KeyPackage perangkat: ${err.message}`
+                : 'Gagal memverifikasi kesiapan KeyPackage perangkat.';
+          }
+          if (checkSeq !== gateCheckSeqRef.current) return;
+        }
+
+        const decision = resolveOnDeviceReadyDecision({
+          backendAvailable,
+          readyDeviceUuid: readyDevUuid,
+          meta,
+          activeDevices: activeList,
+          localStorageAvailable,
+          keyPackageReconciliation: reconciliation,
+          keyPackageReconciliationError: reconciliationError,
+          requireKeyPackageReady: true,
+          alreadyProcessedDeviceUuid: processedReadyDeviceRef.current,
+          pairingLoopCount: pairingLoopCountRef.current,
+          keyPackageLoopCount: keyPackageLoopCountRef.current,
+        });
+
+        if (decision.ignored) {
+          return;
+        }
+        if (decision.shouldIncrementPairingLoop) {
+          pairingLoopCountRef.current += 1;
+        }
+        if (decision.shouldIncrementKeyPackageLoop) {
+          keyPackageLoopCountRef.current += 1;
+        }
+
+        if (decision.gate === 'ERROR') {
+          processedReadyDeviceRef.current = null;
+          setRooms([]);
+          setDeviceUuid(null);
+          setGateError(decision.errorMessage);
+          setOnboardingGate('ERROR');
           setIsLoadingRooms(false);
           return;
         }
-        if (matched.is_trusted === false) {
-          setDeviceUuid(localDevice.deviceUuid);
+
+        if (decision.gate === 'ONBOARDING' || decision.gate === 'KEY_PACKAGE_REQUIRED') {
+          processedReadyDeviceRef.current = null;
+          setRooms([]);
+          setDeviceUuid(decision.gate === 'KEY_PACKAGE_REQUIRED' ? decision.deviceUuid : null);
+          setGateError(decision.errorMessage);
+          setOnboardingGate(decision.gate);
+          setIsLoadingRooms(false);
+          return;
+        }
+
+        if (decision.gate === 'PAIRING') {
+          processedReadyDeviceRef.current = normalizedReady || null;
+          setRooms([]);
+          setDeviceUuid(decision.deviceUuid);
           setOnboardingGate('PAIRING');
           setIsLoadingRooms(false);
           return;
         }
+
+        if (decision.gate === 'PASSED' && decision.canLoadRoomsMetadata && decision.deviceUuid) {
+          processedReadyDeviceRef.current = normalizedReady || null;
+          setDeviceUuid(decision.deviceUuid);
+          setOnboardingGate('PASSED');
+          await loadRoomsMetadata(decision, checkSeq);
+        }
+      } finally {
+        isVerifyingDeviceReadyRef.current = false;
       }
+    },
+    [loadRoomsMetadata]
+  );
 
-      setDeviceUuid(localDevice.deviceUuid);
-      setOnboardingGate('PASSED');
-      await loadRoomsMetadata(localDevice.deviceUuid);
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [user?.id, loadRoomsMetadata]);
+  const handlePairingApproved = useCallback(() => {
+    const decision = resolveOnPairingApprovedDecision({
+      deviceUuid,
+      pairingApprovedCount: pairingApprovedCountRef.current,
+    });
+    if (decision.gate === 'ERROR') {
+      setGateError(decision.errorMessage);
+      setOnboardingGate('ERROR');
+      setIsLoadingRooms(false);
+      return;
+    }
+    pairingApprovedCountRef.current += 1;
+    processedReadyDeviceRef.current = null;
+    setGateError(null);
+    setOnboardingGate(decision.gate);
+  }, [deviceUuid]);
 
   const handleSelectRoom = useCallback(
     (roomUuid: string | null) => {
@@ -261,14 +574,46 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
     );
   }
 
-  if (onboardingGate === 'ONBOARDING') {
+  if (onboardingGate === 'ERROR') {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[460px] bg-white rounded-3xl border border-rose-200/80 shadow-xs p-8 text-center gap-4">
+        <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-100 flex items-center justify-center text-rose-600">
+          <AlertCircle className="w-6 h-6" />
+        </div>
+        <div className="space-y-1 max-w-md">
+          <h3 className="text-sm font-bold text-slate-800">Verifikasi Perangkat E2EE Tertahan</h3>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            {gateError || 'Gagal memverifikasi kepercayaan perangkat dosen dengan server.'}
+          </p>
+        </div>
+        <div className="flex items-center gap-2.5">
+          {onBack && (
+            <button
+              onClick={onBack}
+              className="px-4 py-2 border border-slate-200 text-slate-700 hover:bg-slate-50 rounded-xl text-xs font-semibold transition cursor-pointer"
+            >
+              Kembali
+            </button>
+          )}
+          <button
+            onClick={handleRetryGateCheck}
+            className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold transition cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Coba Lagi
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (onboardingGate === 'ONBOARDING' || onboardingGate === 'KEY_PACKAGE_REQUIRED') {
     return (
       <BchatDeviceOnboarding
         currentUser={user ? { id: user.id, email: user.email, role: user.role } : null}
-        onDeviceReady={(readyDevUuid) => {
-          setDeviceUuid(readyDevUuid);
-          setOnboardingGate('PASSED');
-          loadRoomsMetadata(readyDevUuid);
+        initialPurpose={onboardingGate === 'KEY_PACKAGE_REQUIRED' ? 'keypackage' : 'onboarding'}
+        onDeviceReady={(readyDevUuid, meta) => {
+          void handleOnboardingDeviceReady(readyDevUuid, meta);
         }}
         onCancel={onBack}
       />
@@ -279,10 +624,7 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
     return (
       <BchatDevicePairingGate
         deviceUuid={deviceUuid}
-        onPairingApproved={() => {
-          setOnboardingGate('PASSED');
-          loadRoomsMetadata(deviceUuid);
-        }}
+        onPairingApproved={handlePairingApproved}
         onCancel={onBack}
       />
     );
@@ -310,8 +652,8 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
             </div>
             <button
               type="button"
-              onClick={() => deviceUuid && loadRoomsMetadata(deviceUuid)}
-              disabled={isLoadingRooms || !deviceUuid}
+              onClick={() => void handleRefreshRoomsVerified()}
+              disabled={isLoadingRooms}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50"
               title="Muat ulang daftar ruang bimbingan"
             >
@@ -431,7 +773,7 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
               <p className="text-[11px] leading-relaxed">{roomsError}</p>
               <button
                 type="button"
-                onClick={() => deviceUuid && loadRoomsMetadata(deviceUuid)}
+                onClick={() => void handleRefreshRoomsVerified()}
                 className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[11px] font-bold transition cursor-pointer"
               >
                 Coba Lagi
@@ -502,6 +844,8 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
                         : room.tahap;
                     const statusBadge = getRoomStatusLabel(room);
                     const activityLabel = formatActivityLabel(room);
+                    const hasDraft = Boolean(draftRoomMap[room.room_uuid.toLowerCase()]);
+                    const unreadCount = typeof room.unread_count === 'number' ? room.unread_count : 0;
 
                     return (
                       <button
@@ -533,6 +877,16 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
                             {room.action_hint?.action_required && (
                               <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
                                 Aksi
+                              </span>
+                            )}
+                            {hasDraft && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                                Draf
+                              </span>
+                            )}
+                            {unreadCount > 0 && !isSelected && (
+                              <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold bg-emerald-600 text-white">
+                                {unreadCount > 99 ? '99+' : unreadCount}
                               </span>
                             )}
                           </div>
@@ -602,9 +956,10 @@ export function BchatLecturerInbox({ initialRoomUuid, onBack }: BchatLecturerInb
           <BchatProposalChat
             initialRoomUuid={selectedRoomUuid ?? undefined}
             embeddedInInbox
-            preloadedDeviceUuid={deviceUuid}
-            preloadedRooms={rooms}
+            preloadedDeviceUuid={onboardingGate === 'PASSED' ? deviceUuid : null}
+            preloadedRooms={onboardingGate === 'PASSED' ? rooms : []}
             hideSwitchRoomButton
+            onEmbeddedGateInvalidated={handleEmbeddedGateInvalidated}
             onBack={() => handleSelectRoom(null)}
           />
         </div>

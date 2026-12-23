@@ -23,6 +23,7 @@
  */
 
 import { getEcho } from '@/lib/echo';
+import { isGateInvalidatingError } from '@/lib/bchat/device/bchat-onboarding-gate';
 import type {
   BchatWorkerClient,
   FencingRpcInput,
@@ -60,6 +61,22 @@ export interface BchatCommitPublishedSignal {
   added_device_uuid: string | null;
   removed_device_uuid?: string | null;
   created_at: string;
+}
+
+export interface BchatReceiptUpdatedSignal {
+  room_uuid: string;
+  reader_user_id: number;
+  status: 'DELIVERED' | 'READ';
+  up_to_sequence: number;
+  updated_at: string;
+}
+
+export interface BchatRoomStatusUpdatedSignal {
+  room_uuid: string;
+  status: string;
+  actor_user_id: number;
+  reason: string;
+  updated_at: string;
 }
 
 export type SubscriptionState =
@@ -136,6 +153,100 @@ export function shouldRunMessageSyncFallback(
   );
 }
 
+export interface OutboxFlushReadinessParams {
+  onboardingGate: string;
+  onboardingGateRefCurrent?: string;
+  roomStatus?: string | null;
+  hasLocalGroupState: boolean;
+  isTransitioningEpoch: boolean;
+  hasWorkerClient: boolean;
+  hasFencing: boolean;
+  isSubscriberReadyForFlush: boolean;
+  isOfflineFlushing?: boolean;
+}
+
+/**
+ * Guard kesiapan pengiriman offline outbox secara menyeluruh:
+ * mewajibkan onboarding PASSED, subscriber benar-benar siap pasca initial REST reconciliation,
+ * tidak ada rekonsiliasi/recovery tertunda, serta GroupState/fencing/worker aktif siap.
+ */
+export function shouldFlushOfflineOutbox(params: OutboxFlushReadinessParams): boolean {
+  const effectiveRefGate = params.onboardingGateRefCurrent ?? params.onboardingGate;
+  return (
+    !params.isOfflineFlushing &&
+    params.onboardingGate === 'PASSED' &&
+    effectiveRefGate === 'PASSED' &&
+    params.roomStatus === 'ACTIVE' &&
+    params.hasLocalGroupState &&
+    !params.isTransitioningEpoch &&
+    params.hasWorkerClient &&
+    params.hasFencing &&
+    params.isSubscriberReadyForFlush
+  );
+}
+
+export interface BchatRealtimeGateFailure {
+  status?: number;
+  errorCode?: string;
+  message: string;
+}
+
+export interface BchatReconnectVerifyResult {
+  valid: boolean;
+  shouldInvalidateGate?: boolean;
+  failure?: BchatRealtimeGateFailure;
+}
+
+export function extractGateInvalidatingFailure(
+  err: unknown
+): BchatRealtimeGateFailure | null {
+  if (!err || typeof err !== 'object') {
+    return null;
+  }
+  const obj = err as {
+    status?: unknown;
+    httpStatus?: unknown;
+    errorCode?: unknown;
+    message?: unknown;
+    response?: { status?: unknown; data?: { error_code?: unknown; message?: unknown } };
+    data?: { error_code?: unknown; message?: unknown };
+  };
+  const status =
+    typeof obj.status === 'number'
+      ? obj.status
+      : typeof obj.httpStatus === 'number'
+        ? obj.httpStatus
+        : typeof obj.response?.status === 'number'
+          ? obj.response.status
+          : undefined;
+  const rawCode =
+    typeof obj.errorCode === 'string'
+      ? obj.errorCode
+      : typeof obj.response?.data?.error_code === 'string'
+        ? obj.response.data.error_code
+        : typeof obj.data?.error_code === 'string'
+          ? obj.data.error_code
+          : undefined;
+  const errorCode = rawCode && rawCode.trim() ? rawCode.trim().toUpperCase() : undefined;
+  const rawMsg =
+    typeof obj.message === 'string' && obj.message.trim()
+      ? obj.message.trim()
+      : typeof obj.response?.data?.message === 'string' && obj.response.data.message.trim()
+        ? obj.response.data.message.trim()
+        : typeof obj.data?.message === 'string' && obj.data.message.trim()
+          ? obj.data.message.trim()
+          : 'Otoritas perangkat E2EE tidak lagi valid.';
+
+  if (!isGateInvalidatingError({ status, errorCode, message: rawMsg })) {
+    return null;
+  }
+  return {
+    status,
+    errorCode,
+    message: rawMsg,
+  };
+}
+
 export interface BchatRecoveryState {
   isRecoveryRequired: boolean;
   failedSequence: number | null;
@@ -168,9 +279,18 @@ export interface BchatRealtimeSubscriberOptions {
   onCommitPublished?: (signal: BchatCommitPublishedSignal) => void;
   onMessageDecrypted?: (message: DecryptedMessageItem) => void;
   onReconciled?: (reconciledCount: number, latestSequence: number) => void;
+  onReconcileSettled?: () => void;
   onRecoveryRequired?: (failedSequence: number, error: string, category?: BchatInboundErrorCategory) => void;
   onRecoveryStateChange?: (state: BchatRecoveryState) => void;
+  onReceiptUpdated?: (signal: BchatReceiptUpdatedSignal) => void;
+  onRoomStatusUpdated?: (signal: BchatRoomStatusUpdatedSignal) => void;
+  onPartnerTyping?: (isTyping: boolean, senderUserId: number) => void;
+  onPartnerPresence?: (isOnline: boolean, senderUserId: number) => void;
   onError?: (error: Error) => void;
+  onGateInvalidated?: (failure: BchatRealtimeGateFailure) => void;
+  verifyAuthorityBeforeReconnect?: () => Promise<BchatReconnectVerifyResult>;
+  reconcileMessagesFn?: typeof reconcileInboundMessages;
+  getEchoFn?: typeof getEcho;
 }
 
 const UUID_V4_REGEX =
@@ -251,6 +371,25 @@ export class BchatRealtimeSubscriber {
   private recoveryErrorDetail: string | null = null;
   private lastFailedSequence: number | null = null;
   private subscriptionState: SubscriptionState = 'IDLE';
+  private isGateInvalidated: boolean = false;
+  private hasEmittedGateInvalidation: boolean = false;
+  private isTransportConnected: boolean = false;
+  private hasVerifiedAuthorityForConnection: boolean = false;
+  private hasCompletedInitialReconcile: boolean = false;
+  private connectionTransitionGeneration: number = 0;
+  private lastReconcileStartGen: number = -1;
+  private initialSubscribePromise: Promise<void> | null = null;
+  private initialSubscribeGeneration: number | null = null;
+  private reconnectVerifyPromise: Promise<void> | null = null;
+  private reconnectVerifyGeneration: number | null = null;
+  private inFlightReconcilePromise: Promise<number> | null = null;
+  private pendingReconcileRetryUnresolved: boolean = false;
+  private lastReconcileFailure: {
+    errorCategory?: BchatInboundErrorCategory;
+    errorStatus?: number;
+    errorCode?: string;
+    message: string;
+  } | null = null;
 
   constructor(options: BchatRealtimeSubscriberOptions) {
     this.options = options;
@@ -549,6 +688,7 @@ export class BchatRealtimeSubscriber {
    */
   public subscribe(): void {
     if (
+      this.isGateInvalidated ||
       this.subscriptionState === 'SUBSCRIBED' ||
       this.subscriptionState === 'CONNECTING' ||
       this.subscriptionState === 'RECONNECTING'
@@ -556,12 +696,16 @@ export class BchatRealtimeSubscriber {
       return;
     }
 
-    const echo = getEcho(this.options.deviceUuid);
+    const echo = (this.options.getEchoFn ?? getEcho)(this.options.deviceUuid);
     if (!echo) {
       this.updateStatus('ERROR', 'Instance Laravel Echo tidak tersedia.');
       this.options.onError?.(new Error('Instance Laravel Echo tidak tersedia.'));
       return;
     }
+
+    this.isTransportConnected = false;
+    this.hasVerifiedAuthorityForConnection = false;
+    this.connectionTransitionGeneration += 1;
 
     this.updateStatus(
       this.hasConfirmedSubscriptionOnce ? 'RECONNECTING' : 'CONNECTING',
@@ -580,9 +724,12 @@ export class BchatRealtimeSubscriber {
         this.detachConnectionListeners();
         this.boundPusherConnection = pusherConnection;
         this.connectionStateHandler = (states: { previous?: string; current?: string }) => {
-          if (this.subscriptionState === 'UNSUBSCRIBED') return;
+          if (this.subscriptionState === 'UNSUBSCRIBED' || this.isGateInvalidated) return;
           const current = states?.current;
           if (current === 'connecting') {
+            this.isTransportConnected = false;
+            this.hasVerifiedAuthorityForConnection = false;
+            this.connectionTransitionGeneration += 1;
             this.updateStatus(
               this.hasConfirmedSubscriptionOnce ? 'RECONNECTING' : 'CONNECTING',
               this.hasConfirmedSubscriptionOnce
@@ -590,17 +737,27 @@ export class BchatRealtimeSubscriber {
                 : 'Menghubungkan saluran Reverb...'
             );
           } else if (current === 'unavailable' || current === 'disconnected') {
+            this.isTransportConnected = false;
+            this.hasVerifiedAuthorityForConnection = false;
+            this.connectionTransitionGeneration += 1;
             this.updateStatus(
               'DISCONNECTED',
               'Saluran WebSocket terputus. Menunggu sambungan kembali...'
             );
           } else if (current === 'failed') {
+            this.isTransportConnected = false;
+            this.hasVerifiedAuthorityForConnection = false;
+            this.connectionTransitionGeneration += 1;
             this.updateStatus('ERROR', 'Koneksi WebSocket Reverb gagal.');
           } else if (current === 'connected') {
             // Transport terhubung tidak otomatis berarti private channel sudah terotorisasi & subscribed.
+            // Pada reconnect, jangan pulihkan status menjadi SUBSCRIBED sebelum otoritas perangkat terverifikasi ulang.
+            if (!this.isTransportConnected) {
+              this.isTransportConnected = true;
+              this.connectionTransitionGeneration += 1;
+            }
             if (this.echoChannel?.subscription?.subscribed === true) {
-              this.hasConfirmedSubscriptionOnce = true;
-              this.updateStatus('SUBSCRIBED', 'Terhubung aman via E2EE');
+              void this.completeSubscribedTransition(this.hasConfirmedSubscriptionOnce);
             } else {
               this.updateStatus(
                 this.hasConfirmedSubscriptionOnce ? 'RECONNECTING' : 'CONNECTING',
@@ -613,17 +770,23 @@ export class BchatRealtimeSubscriber {
       }
 
       channel.subscribed(() => {
-        if (this.subscriptionState === 'UNSUBSCRIBED') return;
-        this.hasConfirmedSubscriptionOnce = true;
-        this.updateStatus('SUBSCRIBED', 'Terhubung aman via E2EE');
-        // Saat pertama terhubung atau reconnect: rekonsiliasi pesan yang mungkin terlewat
-        this.reconcileFromRest().catch((_err) => {
-          // Error ditangani melalui onError callback di dalam reconcileFromRest
-        });
+        if (this.subscriptionState === 'UNSUBSCRIBED' || this.isGateInvalidated) return;
+        if (!this.isTransportConnected) {
+          this.isTransportConnected = true;
+          this.connectionTransitionGeneration += 1;
+        }
+        void this.completeSubscribedTransition(this.hasConfirmedSubscriptionOnce);
       });
 
       channel.error((err: any) => {
-        if (this.subscriptionState === 'UNSUBSCRIBED') return;
+        if (this.subscriptionState === 'UNSUBSCRIBED' || this.isGateInvalidated) return;
+        this.hasVerifiedAuthorityForConnection = false;
+        this.connectionTransitionGeneration += 1;
+        const gateFailure = extractGateInvalidatingFailure(err);
+        if (gateFailure) {
+          this.triggerGateInvalidation(gateFailure);
+          return;
+        }
         const errMsg = err?.message || JSON.stringify(err) || 'Autentikasi private channel ditolak.';
         this.updateStatus('ERROR', errMsg);
         this.options.onError?.(new Error(`Otorisasi saluran privat gagal: ${errMsg}`));
@@ -642,10 +805,54 @@ export class BchatRealtimeSubscriber {
         }
       });
 
+      // Dengarkan tanda terima DELIVERED/READ (.receipt.updated)
+      channel.listen('.receipt.updated', (rawPayload: unknown) => {
+        if (this.subscriptionState === 'UNSUBSCRIBED') return;
+        const payload = rawPayload as Partial<BchatReceiptUpdatedSignal> | null;
+        if (
+          payload &&
+          typeof payload.reader_user_id === 'number' &&
+          typeof payload.up_to_sequence === 'number' &&
+          (payload.status === 'DELIVERED' || payload.status === 'READ')
+        ) {
+          this.options.onReceiptUpdated?.(payload as BchatReceiptUpdatedSignal);
+        }
+      });
+
+      // Dengarkan pembaruan status ruang arsip/buka kembali (.room.status_updated)
+      channel.listen('.room.status_updated', (rawPayload: unknown) => {
+        if (this.subscriptionState === 'UNSUBSCRIBED') return;
+        const payload = rawPayload as Partial<BchatRoomStatusUpdatedSignal> | null;
+        if (payload && typeof payload.status === 'string') {
+          this.options.onRoomStatusUpdated?.(payload as BchatRoomStatusUpdatedSignal);
+        }
+      });
+
+      // Dengarkan client-whisper typing & presence ephemera (tanpa menyentuh server/DB)
+      if (typeof channel.listenForWhisper === 'function') {
+        channel.listenForWhisper('typing', (raw: unknown) => {
+          if (this.subscriptionState === 'UNSUBSCRIBED') return;
+          const d = raw as { user_id?: number; is_typing?: boolean } | null;
+          if (d && typeof d.user_id === 'number' && d.user_id !== this.options.currentUserId) {
+            this.options.onPartnerTyping?.(Boolean(d.is_typing), d.user_id);
+          }
+        });
+        channel.listenForWhisper('presence', (raw: unknown) => {
+          if (this.subscriptionState === 'UNSUBSCRIBED') return;
+          const d = raw as { user_id?: number; online?: boolean } | null;
+          if (d && typeof d.user_id === 'number' && d.user_id !== this.options.currentUserId) {
+            this.options.onPartnerPresence?.(Boolean(d.online), d.user_id);
+          }
+        });
+      }
+
       // Jika library melaporkan channel sudah dalam status subscribed secara eksplisit
       if (channel?.subscription?.subscribed === true) {
-        this.hasConfirmedSubscriptionOnce = true;
-        this.updateStatus('SUBSCRIBED', 'Terhubung aman via E2EE');
+        if (!this.isTransportConnected) {
+          this.isTransportConnected = true;
+          this.connectionTransitionGeneration += 1;
+        }
+        void this.completeSubscribedTransition(this.hasConfirmedSubscriptionOnce);
       }
     } catch (err: any) {
       const errMsg = err?.message || 'Gagal memulai koneksi WebSocket.';
@@ -658,8 +865,43 @@ export class BchatRealtimeSubscriber {
    * Melakukan reconnect bersih: membersihkan listener dan saluran lama sebelum berlangganan kembali.
    */
   public reconnect(): void {
+    if (this.isGateInvalidated) {
+      return;
+    }
     this.unsubscribe();
     this.subscribe();
+  }
+
+  /**
+   * Mengirim sinyal mengetik ephemera melalui Reverb Whisper (tidak disimpan ke DB/Admin).
+   */
+  public sendTypingWhisper(isTyping: boolean): void {
+    try {
+      if (this.echoChannel && typeof this.echoChannel.whisper === 'function' && this.subscriptionState === 'SUBSCRIBED') {
+        this.echoChannel.whisper('typing', {
+          user_id: this.options.currentUserId,
+          is_typing: isTyping,
+        });
+      }
+    } catch {
+      // Abaikan kegagalan whisper non-kritis
+    }
+  }
+
+  /**
+   * Mengirim sinyal kehadiran Online/Offline ephemera melalui Reverb Whisper (tanpa Last Seen).
+   */
+  public sendPresenceWhisper(online: boolean): void {
+    try {
+      if (this.echoChannel && typeof this.echoChannel.whisper === 'function' && this.subscriptionState === 'SUBSCRIBED') {
+        this.echoChannel.whisper('presence', {
+          user_id: this.options.currentUserId,
+          online,
+        });
+      }
+    } catch {
+      // Abaikan kegagalan whisper non-kritis
+    }
   }
 
   /**
@@ -736,86 +978,253 @@ export class BchatRealtimeSubscriber {
     });
   }
 
+  public getHasCompletedInitialReconcile(): boolean {
+    return this.hasCompletedInitialReconcile;
+  }
+
+  public getLastReconcileErrorDetail(): string | null {
+    return this.lastReconcileFailure?.message ?? null;
+  }
+
+  /**
+   * Menentukan apakah subscriber siap mengirim pesan antrean outbox secara aman:
+   * - Langganan SUBSCRIBED, transport aktif, otoritas terverifikasi, tidak terinvalidasi.
+   * - Initial REST reconciliation sudah selesai sukses.
+   * - Tidak ada rekonsiliasi aktif, pending catch-up, kegagalan REST, atau recovery tertunda.
+   */
+  public isReadyForOutboundFlush(): boolean {
+    return (
+      this.subscriptionState === 'SUBSCRIBED' &&
+      this.hasCompletedInitialReconcile &&
+      !this.isReconciling &&
+      !this.hasPendingReconcileRequest &&
+      !this.isRecoveryRequired &&
+      this.lastReconcileFailure === null &&
+      this.isChannelReadyForSubscribed()
+    );
+  }
+
+  public async waitForActiveSubscriptionTransition(): Promise<void> {
+    if (this.initialSubscribePromise) {
+      await this.initialSubscribePromise.catch(() => {});
+    }
+    if (this.reconnectVerifyPromise) {
+      await this.reconnectVerifyPromise.catch(() => {});
+    }
+  }
+
   /**
    * Mengambil pesan baru dari REST API (Single Source of Truth) dan memproses dekripsi inbound melalui coordinator.
    * - Tetap memproses pesan baru meskipun ada sequence lama di unresolvedSequences.
    * - Mempertahankan contiguousSequence agar tidak pernah melompati pesan gagal/celah.
    * - Dilengkapi pencegahan race condition konkurensi (single-flight + pending catch-up).
    */
-  public async reconcileFromRest(options?: { retryUnresolved?: boolean }): Promise<number> {
-    if (this.subscriptionState === 'UNSUBSCRIBED') {
+  public async reconcileFromRest(options?: {
+    retryUnresolved?: boolean;
+    coalesceInFlight?: boolean;
+  }): Promise<number> {
+    if (this.subscriptionState === 'UNSUBSCRIBED' || this.isGateInvalidated) {
       return 0;
     }
 
     const retryUnresolved = Boolean(options?.retryUnresolved);
+    const coalesceInFlight = Boolean(options?.coalesceInFlight);
 
-    if (this.isReconciling) {
-      // Hindari konkurensi ganda, tandai request tertunda untuk dieksekusi setelah batch selesai
-      this.hasPendingReconcileRequest = true;
-      return 0;
+    if (this.inFlightReconcilePromise) {
+      // Hindari konkurensi ganda: pemanggil rutin/sinyal menandai catch-up pada loop single-flight aktif,
+      // sedangkan coalesceInFlight (mis. initial bootstrap yang sinkron) bergabung tanpa duplikasi fetch.
+      if (!coalesceInFlight) {
+        this.hasPendingReconcileRequest = true;
+        if (retryUnresolved) {
+          this.pendingReconcileRetryUnresolved = true;
+        }
+      }
+      return this.inFlightReconcilePromise;
     }
+
+    const capturedStartGen = this.connectionTransitionGeneration;
     this.isReconciling = true;
+    this.lastReconcileFailure = null;
 
-    try {
-      const reconcileRes = await reconcileInboundMessages({
-        roomUuid: this.options.roomUuid,
-        deviceUuid: this.options.deviceUuid,
-        currentUserId: this.options.currentUserId,
-        workerRpc: this.options.workerRpc,
-        fencing: this.options.fencing,
-        afterSequence: Math.max(this.sessionFloor, this.contiguousSequence),
-        sessionFloor: this.sessionFloor,
-        sessionUuid: this.sessionUuid ?? undefined,
-        batchLimit: this.options.batchLimit,
-        processedSequences: this.processedSequences,
-        unresolvedSequences: this.unresolvedSequences,
-        retryUnresolved,
-        onMessageDecrypted: this.options.onMessageDecrypted,
-      });
+    let runPromise: Promise<number> | null = null;
+    runPromise = (async (): Promise<number> => {
+      let currentRetryUnresolved = retryUnresolved;
+      let totalReconciled = 0;
 
-      this.contiguousSequence = reconcileRes.contiguousSequence;
-      this.highestObservedSequence = Math.max(
-        this.highestObservedSequence,
-        reconcileRes.highestSeenSequence
-      );
+      try {
+        let keepRunning = true;
+        while (keepRunning) {
+          if (this.getSubscriptionState() === 'UNSUBSCRIBED' || this.isGateInvalidated) {
+            keepRunning = false;
+            break;
+          }
 
-      this.refreshRecoveryFlags();
+          this.hasPendingReconcileRequest = false;
+          this.pendingReconcileRetryUnresolved = false;
+          this.lastReconcileFailure = null;
+          this.lastReconcileStartGen = this.connectionTransitionGeneration;
 
-      if (reconcileRes.hasErrors) {
-        const errorMsg =
-          reconcileRes.error ||
-          `Sebagian pesan membutuhkan pemulihan pada sequence #${reconcileRes.failedSequence}.`;
+          let iterReconciled = 0;
+          let shouldAbortCatchUp = false;
 
-        if (this.isRecoveryRequired) {
-          this.recoveryErrorDetail = errorMsg;
-          this.options.onRecoveryRequired?.(
-            this.lastFailedSequence ?? reconcileRes.failedSequence ?? 0,
-            errorMsg,
-            reconcileRes.errorCategory
-          );
+          try {
+            const reconcileFn = this.options.reconcileMessagesFn ?? reconcileInboundMessages;
+            const reconcileRes = await reconcileFn({
+              roomUuid: this.options.roomUuid,
+              deviceUuid: this.options.deviceUuid,
+              currentUserId: this.options.currentUserId,
+              workerRpc: this.options.workerRpc,
+              fencing: this.options.fencing,
+              afterSequence: Math.max(this.sessionFloor, this.contiguousSequence),
+              sessionFloor: this.sessionFloor,
+              sessionUuid: this.sessionUuid ?? undefined,
+              batchLimit: this.options.batchLimit,
+              processedSequences: this.processedSequences,
+              unresolvedSequences: this.unresolvedSequences,
+              retryUnresolved: currentRetryUnresolved,
+              onMessageDecrypted: this.options.onMessageDecrypted,
+            });
+
+            iterReconciled = reconcileRes.reconciledCount;
+            totalReconciled += iterReconciled;
+            this.contiguousSequence = reconcileRes.contiguousSequence;
+            this.highestObservedSequence = Math.max(
+              this.highestObservedSequence,
+              reconcileRes.highestSeenSequence
+            );
+
+            this.refreshRecoveryFlags();
+
+            if (reconcileRes.hasErrors) {
+              const errorMsg =
+                reconcileRes.error ||
+                `Sebagian pesan membutuhkan pemulihan pada sequence #${reconcileRes.failedSequence}.`;
+
+              const gateFailure = isGateInvalidatingError({
+                status: reconcileRes.errorStatus,
+                errorCode: reconcileRes.errorCode,
+                message: errorMsg,
+              })
+                ? {
+                    status: reconcileRes.errorStatus,
+                    errorCode: reconcileRes.errorCode,
+                    message: errorMsg,
+                  }
+                : null;
+
+              if (gateFailure) {
+                this.lastReconcileFailure = {
+                  errorCategory: reconcileRes.errorCategory,
+                  errorStatus: gateFailure.status,
+                  errorCode: gateFailure.errorCode,
+                  message: errorMsg,
+                };
+                const fatalErr = Object.assign(new Error(errorMsg), {
+                  status: gateFailure.status,
+                  errorCode: gateFailure.errorCode,
+                });
+                this.triggerGateInvalidation(gateFailure);
+                this.options.onError?.(fatalErr);
+                shouldAbortCatchUp = true;
+                break;
+              }
+
+              if (
+                reconcileRes.errorCategory === 'TRANSIENT_ERROR' ||
+                reconcileRes.errorCategory === 'CLIENT_REJECTED_ERROR'
+              ) {
+                this.lastReconcileFailure = {
+                  errorCategory: reconcileRes.errorCategory,
+                  errorStatus: reconcileRes.errorStatus,
+                  errorCode: reconcileRes.errorCode,
+                  message: errorMsg,
+                };
+                shouldAbortCatchUp = true;
+              }
+
+              if (this.isRecoveryRequired) {
+                this.recoveryErrorDetail = errorMsg;
+                this.options.onRecoveryRequired?.(
+                  this.lastFailedSequence ?? reconcileRes.failedSequence ?? 0,
+                  errorMsg,
+                  reconcileRes.errorCategory
+                );
+              }
+
+              const enrichedError =
+                reconcileRes.errorCode || reconcileRes.errorStatus !== undefined
+                  ? Object.assign(new Error(errorMsg), {
+                      status: reconcileRes.errorStatus,
+                      errorCode: reconcileRes.errorCode,
+                    })
+                  : new Error(errorMsg);
+              this.options.onError?.(enrichedError);
+            }
+
+            this.emitRecoveryState();
+            this.options.onReconciled?.(iterReconciled, this.contiguousSequence);
+          } catch (err: any) {
+            const gateFailure = extractGateInvalidatingFailure(err);
+            const errorObj = err instanceof Error ? err : new Error(String(err));
+            this.lastReconcileFailure = {
+              errorStatus:
+                gateFailure?.status ?? (typeof err?.status === 'number' ? err.status : undefined),
+              errorCode:
+                gateFailure?.errorCode ??
+                (typeof err?.errorCode === 'string' ? err.errorCode : undefined),
+              message: errorObj.message,
+            };
+            if (gateFailure) {
+              this.triggerGateInvalidation(gateFailure);
+            }
+            this.options.onError?.(errorObj);
+            shouldAbortCatchUp = true;
+            break;
+          }
+
+          if (
+            shouldAbortCatchUp ||
+            !this.hasPendingReconcileRequest ||
+            this.isGateInvalidated ||
+            this.getSubscriptionState() === 'UNSUBSCRIBED'
+          ) {
+            this.hasPendingReconcileRequest = false;
+            this.pendingReconcileRetryUnresolved = false;
+            break;
+          }
+
+          currentRetryUnresolved = this.pendingReconcileRetryUnresolved;
         }
 
-        this.options.onError?.(new Error(errorMsg));
-      }
-
-      this.emitRecoveryState();
-      this.options.onReconciled?.(reconcileRes.reconciledCount, this.contiguousSequence);
-      return reconcileRes.reconciledCount;
-    } catch (err: any) {
-      const errorObj = err instanceof Error ? err : new Error(String(err));
-      this.options.onError?.(errorObj);
-      return 0;
-    } finally {
-      this.isReconciling = false;
-      // Jika ada request sinyal baru yang tiba di tengah rekonsiliasi, jalankan catch-up
-      // (termasuk saat ada unresolved sequence lama, karena pesan baru tetap harus diproses!)
-      if (
-        this.hasPendingReconcileRequest &&
-        this.getSubscriptionState() !== 'UNSUBSCRIBED'
-      ) {
+        return totalReconciled;
+      } finally {
+        this.isReconciling = false;
         this.hasPendingReconcileRequest = false;
-        this.reconcileFromRest({ retryUnresolved: false }).catch((_err) => {});
+        this.pendingReconcileRetryUnresolved = false;
+        if (this.inFlightReconcilePromise === runPromise) {
+          this.inFlightReconcilePromise = null;
+        }
+        this.tryPromoteReadyAfterReconcile(capturedStartGen);
+        this.options.onReconcileSettled?.();
       }
+    })();
+
+    this.inFlightReconcilePromise = runPromise;
+    return runPromise;
+  }
+
+  private tryPromoteReadyAfterReconcile(expectedGen: number): void {
+    if (
+      this.subscriptionState === 'ERROR' &&
+      this.lastReconcileFailure === null &&
+      this.connectionTransitionGeneration === expectedGen &&
+      !this.reconnectVerifyPromise &&
+      !this.initialSubscribePromise &&
+      this.isChannelReadyForSubscribed()
+    ) {
+      this.hasConfirmedSubscriptionOnce = true;
+      this.hasCompletedInitialReconcile = true;
+      this.updateStatus('SUBSCRIBED', 'Terhubung aman via E2EE');
     }
   }
 
@@ -824,7 +1233,23 @@ export class BchatRealtimeSubscriber {
    * (memulihkan jika riwayat lokal sudah terisi atau ratchet valid tersedia, tanpa memaksakan decrypt ilegal).
    */
   public async retryRecovery(): Promise<number> {
-    return this.reconcileFromRest({ retryUnresolved: true });
+    const capturedGen = this.connectionTransitionGeneration;
+    const recoveredCount = await this.reconcileFromRest({ retryUnresolved: true });
+
+    if (
+      this.subscriptionState === 'ERROR' &&
+      this.lastReconcileFailure === null &&
+      this.connectionTransitionGeneration === capturedGen &&
+      !this.reconnectVerifyPromise &&
+      !this.initialSubscribePromise &&
+      this.isChannelReadyForSubscribed()
+    ) {
+      this.hasConfirmedSubscriptionOnce = true;
+      this.hasCompletedInitialReconcile = true;
+      this.updateStatus('SUBSCRIBED', 'Terhubung aman via E2EE');
+    }
+
+    return recoveredCount;
   }
 
   /**
@@ -887,7 +1312,15 @@ export class BchatRealtimeSubscriber {
    * Berhenti berlangganan dan membersihkan saluran WebSocket.
    */
   public unsubscribe(): void {
-    this.updateStatus('UNSUBSCRIBED');
+    const wasUnsubscribed = this.subscriptionState === 'UNSUBSCRIBED';
+    this.isTransportConnected = false;
+    this.hasVerifiedAuthorityForConnection = false;
+    this.hasPendingReconcileRequest = false;
+    this.pendingReconcileRetryUnresolved = false;
+    this.connectionTransitionGeneration += 1;
+    if (!wasUnsubscribed) {
+      this.updateStatus('UNSUBSCRIBED');
+    }
     this.detachConnectionListeners();
     if (this.echoChannel) {
       try {
@@ -898,7 +1331,7 @@ export class BchatRealtimeSubscriber {
       } catch (_err) {
         // noop
       }
-      const echo = getEcho(this.options.deviceUuid);
+      const echo = (this.options.getEchoFn ?? getEcho)(this.options.deviceUuid);
       if (echo) {
         try {
           echo.leave(`bchat.rooms.${this.options.roomUuid}`);
@@ -907,6 +1340,284 @@ export class BchatRealtimeSubscriber {
         }
       }
       this.echoChannel = null;
+    }
+  }
+
+  private isChannelReadyForSubscribed(): boolean {
+    return (
+      !this.isGateInvalidated &&
+      this.subscriptionState !== 'UNSUBSCRIBED' &&
+      this.isTransportConnected &&
+      this.echoChannel !== null &&
+      this.echoChannel?.subscription?.subscribed !== false &&
+      this.hasVerifiedAuthorityForConnection
+    );
+  }
+
+  private async completeSubscribedTransition(isReconnect: boolean): Promise<void> {
+    if (this.subscriptionState === 'UNSUBSCRIBED' || this.isGateInvalidated) {
+      return;
+    }
+
+    const capturedGen = this.connectionTransitionGeneration;
+
+    // Jika transisi initial pada generasi koneksi ini masih berjalan, deduplikasikan pemanggil konkuren
+    // (termasuk bila event ke-2 tiba sesaat setelah hasConfirmedSubscriptionOnce menjadi true).
+    if (this.initialSubscribePromise && this.initialSubscribeGeneration === capturedGen) {
+      return this.initialSubscribePromise;
+    }
+
+    if (!isReconnect) {
+      if (this.initialSubscribePromise) {
+        await this.initialSubscribePromise.catch(() => {});
+        if (
+          this.getSubscriptionState() === 'UNSUBSCRIBED' ||
+          this.isGateInvalidated ||
+          this.connectionTransitionGeneration !== capturedGen ||
+          !this.isTransportConnected
+        ) {
+          return;
+        }
+      }
+
+      // Pastikan koneksi berikutnya setelah initial subscribe tetap melewati alur reconnect penuh.
+      this.hasConfirmedSubscriptionOnce = true;
+      this.hasCompletedInitialReconcile = false;
+      this.updateStatus('CONNECTING', 'Menyelaraskan riwayat pesan awal E2EE...');
+
+      const initialRun = (async () => {
+        if (
+          this.getSubscriptionState() === 'UNSUBSCRIBED' ||
+          this.isGateInvalidated ||
+          this.connectionTransitionGeneration !== capturedGen ||
+          !this.isTransportConnected
+        ) {
+          return;
+        }
+
+        // Initial onboarding gate + fetchRoomDetail sudah diverifikasi sebelum subscribe().
+        this.hasVerifiedAuthorityForConnection = true;
+
+        if (this.inFlightReconcilePromise) {
+          const startedDuringCurrentGen = this.lastReconcileStartGen === capturedGen;
+          await this.inFlightReconcilePromise.catch(() => 0);
+          if (
+            this.getSubscriptionState() === 'UNSUBSCRIBED' ||
+            this.isGateInvalidated ||
+            this.connectionTransitionGeneration !== capturedGen ||
+            !this.isTransportConnected
+          ) {
+            return;
+          }
+          if (!startedDuringCurrentGen || this.lastReconcileFailure !== null) {
+            await this.reconcileFromRest();
+          }
+        } else {
+          await this.reconcileFromRest();
+        }
+
+        const postReconcileState = this.getSubscriptionState();
+        if (
+          postReconcileState === 'UNSUBSCRIBED' ||
+          this.isGateInvalidated ||
+          this.connectionTransitionGeneration !== capturedGen ||
+          !this.isTransportConnected
+        ) {
+          return;
+        }
+
+        if (postReconcileState === 'ERROR' || this.lastReconcileFailure !== null) {
+          if (postReconcileState !== 'ERROR') {
+            this.updateStatus(
+              'ERROR',
+              this.lastReconcileFailure?.message ||
+                'Sinkronisasi pesan awal dari server gagal.'
+            );
+          }
+          return;
+        }
+
+        if (!this.isChannelReadyForSubscribed()) {
+          return;
+        }
+
+        this.hasCompletedInitialReconcile = true;
+        if (this.subscriptionState !== 'SUBSCRIBED') {
+          this.updateStatus('SUBSCRIBED', 'Terhubung aman via E2EE');
+        }
+      })();
+
+      this.initialSubscribeGeneration = capturedGen;
+      let guardedInitialPromise: Promise<void> | null = null;
+      guardedInitialPromise = initialRun.finally(() => {
+        if (this.initialSubscribePromise === guardedInitialPromise) {
+          this.initialSubscribePromise = null;
+          this.initialSubscribeGeneration = null;
+        }
+      });
+      this.initialSubscribePromise = guardedInitialPromise;
+      return guardedInitialPromise;
+    }
+
+    if (this.initialSubscribePromise) {
+      await this.initialSubscribePromise.catch(() => {});
+      if (
+        this.getSubscriptionState() === 'UNSUBSCRIBED' ||
+        this.isGateInvalidated ||
+        this.connectionTransitionGeneration !== capturedGen ||
+        !this.isTransportConnected
+      ) {
+        return;
+      }
+    }
+
+    // Reconnect: jangan langsung pulihkan SUBSCRIBED/CONNECTED sebelum verifikasi otoritas & reconcile wajib selesai.
+    if (this.reconnectVerifyPromise && this.reconnectVerifyGeneration === capturedGen) {
+      return this.reconnectVerifyPromise;
+    }
+    if (this.reconnectVerifyPromise) {
+      await this.reconnectVerifyPromise.catch(() => {});
+      if (
+        this.getSubscriptionState() === 'UNSUBSCRIBED' ||
+        this.isGateInvalidated ||
+        this.connectionTransitionGeneration !== capturedGen ||
+        !this.isTransportConnected
+      ) {
+        return;
+      }
+    }
+
+    this.hasVerifiedAuthorityForConnection = false;
+    this.updateStatus('RECONNECTING', 'Memverifikasi ulang otoritas perangkat E2EE...');
+    const verifyRun = (async () => {
+      if (this.options.verifyAuthorityBeforeReconnect) {
+        try {
+          const check = await this.options.verifyAuthorityBeforeReconnect();
+          if (this.subscriptionState === 'UNSUBSCRIBED' || this.isGateInvalidated) {
+            return;
+          }
+          if (!check.valid) {
+            if (check.shouldInvalidateGate && check.failure) {
+              this.triggerGateInvalidation(check.failure);
+            } else if (
+              this.connectionTransitionGeneration === capturedGen &&
+              this.isTransportConnected
+            ) {
+              const errMsg =
+                check.failure?.message ||
+                'Gagal memverifikasi ulang otoritas perangkat setelah reconnect.';
+              this.updateStatus('ERROR', errMsg);
+              this.options.onError?.(new Error(errMsg));
+            }
+            return;
+          }
+        } catch (verifyErr: any) {
+          if (this.subscriptionState === 'UNSUBSCRIBED' || this.isGateInvalidated) {
+            return;
+          }
+          const gateFailure = extractGateInvalidatingFailure(verifyErr);
+          if (gateFailure) {
+            this.triggerGateInvalidation(gateFailure);
+            return;
+          }
+          if (
+            this.connectionTransitionGeneration === capturedGen &&
+            this.isTransportConnected
+          ) {
+            const errMsg =
+              verifyErr?.message ||
+              'Gagal memverifikasi ulang otoritas perangkat setelah reconnect.';
+            this.updateStatus('ERROR', errMsg);
+            this.options.onError?.(new Error(errMsg));
+          }
+          return;
+        }
+      }
+
+      if (
+        this.subscriptionState === 'UNSUBSCRIBED' ||
+        this.isGateInvalidated ||
+        this.connectionTransitionGeneration !== capturedGen ||
+        !this.isTransportConnected
+      ) {
+        return;
+      }
+
+      this.hasVerifiedAuthorityForConnection = true;
+
+      if (this.inFlightReconcilePromise) {
+        const startedDuringCurrentGen = this.lastReconcileStartGen === capturedGen;
+        await this.inFlightReconcilePromise.catch(() => 0);
+        if (
+          this.getSubscriptionState() === 'UNSUBSCRIBED' ||
+          this.isGateInvalidated ||
+          this.connectionTransitionGeneration !== capturedGen ||
+          !this.isTransportConnected
+        ) {
+          return;
+        }
+        // Jika reconcile aktif dimulai pada generasi koneksi sebelum reconnect ini (atau gagal sebelumnya),
+        // jalankan 1 rekonsiliasi pasca-verifikasi; jika sudah berjalan pada generasi reconnect ini,
+        // gunakan hasilnya tanpa duplikasi REST fetch.
+        if (!startedDuringCurrentGen || this.lastReconcileFailure !== null) {
+          await this.reconcileFromRest();
+        }
+      } else {
+        await this.reconcileFromRest();
+      }
+
+      const postReconcileState = this.getSubscriptionState();
+      if (
+        postReconcileState === 'UNSUBSCRIBED' ||
+        this.isGateInvalidated ||
+        this.connectionTransitionGeneration !== capturedGen ||
+        !this.isTransportConnected
+      ) {
+        return;
+      }
+      if (postReconcileState === 'ERROR' || this.lastReconcileFailure !== null) {
+        if (postReconcileState !== 'ERROR') {
+          this.updateStatus(
+            'ERROR',
+            this.lastReconcileFailure?.message ||
+              'Rekonsiliasi pesan gagal setelah reconnect.'
+          );
+        }
+        return;
+      }
+
+      if (!this.isChannelReadyForSubscribed()) {
+        return;
+      }
+
+      this.hasConfirmedSubscriptionOnce = true;
+      this.hasCompletedInitialReconcile = true;
+      if (this.subscriptionState !== 'SUBSCRIBED') {
+        this.updateStatus('SUBSCRIBED', 'Terhubung aman via E2EE');
+      }
+    })();
+
+    this.reconnectVerifyGeneration = capturedGen;
+    let guardedVerifyPromise: Promise<void> | null = null;
+    guardedVerifyPromise = verifyRun.finally(() => {
+      if (this.reconnectVerifyPromise === guardedVerifyPromise) {
+        this.reconnectVerifyPromise = null;
+        this.reconnectVerifyGeneration = null;
+      }
+    });
+    this.reconnectVerifyPromise = guardedVerifyPromise;
+    return guardedVerifyPromise;
+  }
+
+  private triggerGateInvalidation(failure: BchatRealtimeGateFailure): void {
+    this.isGateInvalidated = true;
+    this.hasVerifiedAuthorityForConnection = false;
+    this.hasPendingReconcileRequest = false;
+    this.pendingReconcileRetryUnresolved = false;
+    this.unsubscribe();
+    if (!this.hasEmittedGateInvalidation) {
+      this.hasEmittedGateInvalidation = true;
+      this.options.onGateInvalidated?.(failure);
     }
   }
 

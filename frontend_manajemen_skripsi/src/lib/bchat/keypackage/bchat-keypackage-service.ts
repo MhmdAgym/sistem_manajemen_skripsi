@@ -18,11 +18,16 @@
 
 import {
   uploadKeyPackages,
+  getKeyPackageStatus,
   BchatApiError,
 } from '@/lib/bchat/api/bchat-api-client';
 import type {
   BchatKeyPackageUploadRequest,
   BchatKeyPackageUploadResponseData,
+  BchatKeyPackageStatusQuery,
+  BchatKeyPackageStatusData,
+  BchatKeyPackageMatchedHashItem,
+  BchatSuccessResponse,
 } from '@/lib/bchat/api/bchat-api-types';
 import type { BchatWorkerClient } from '@/lib/bchat/bchat-poc-rpc';
 import type {
@@ -30,8 +35,12 @@ import type {
   GenerateKeyPackageResult,
   FencingRpcInput,
 } from '@/lib/bchat/bchat-poc-types';
+import type { PendingKeyPackageRecord } from '@/lib/bchat/storage/bchat-idb-schema';
 import {
   updateKeyPackagePublicationStatus,
+  listPendingKeyPackages,
+  verifyPendingKeyPackageLocalReadiness,
+  type PendingKeyPackageLocalReadinessResult,
   type FencingCredentials,
   type KeyPackagePublicationStatus,
 } from '@/lib/bchat/storage/bchat-mls-persistence';
@@ -577,5 +586,567 @@ async function markBatchUnknownSafe(
   } catch {
     // Abaikan kegagalan sekunder agar error validasi utama tetap dilemparkan
   }
+}
+
+// -----------------------------------------------------------------------------
+// REKONSILIASI STATUS KEYPACKAGE LOKAL vs SERVER (READ-ONLY)
+// -----------------------------------------------------------------------------
+
+export const MAX_RECONCILIATION_HASHES_PER_BATCH = 25;
+
+export type KeyPackageReconciliationStatus =
+  | 'published'
+  | 'consumed'
+  | 'unknown'
+  | 'rejected'
+  | 'missing'
+  | 'local_key_missing';
+
+export interface ReconciledKeyPackageItem {
+  keyPackageHash: string;
+  classification: KeyPackageReconciliationStatus;
+  privateKeyReady: boolean;
+  localStatus: 'pending' | 'consumed' | null;
+  localPublicationStatus: KeyPackagePublicationStatus | null;
+  serverMatched: boolean;
+  serverIsConsumed: boolean | null;
+  serverCreatedAt: string | null;
+  reason?: string;
+}
+
+export interface DeviceKeyPackageReconciliationError {
+  message: string;
+  status: number;
+  errorCode?: string;
+  retryAfterSeconds?: number;
+  errors?: Record<string, string[]>;
+}
+
+export interface DeviceKeyPackageReconciliationSummary {
+  deviceUuid: string;
+  serverReachable: boolean;
+  serverDeviceStatus: string | null;
+  serverIsTrusted: boolean | null;
+  serverCounts: {
+    totalCount: number;
+    activeCount: number;
+    consumedCount: number;
+  } | null;
+  items: ReconciledKeyPackageItem[];
+  readyActiveCount: number;
+  hasUnresolvedUnknown: boolean;
+  localOnlyPendingCount: number;
+  error?: DeviceKeyPackageReconciliationError;
+}
+
+export interface ReconcileDeviceKeyPackagesOptions {
+  listPendingFn?: (deviceUuid: string) => Promise<PendingKeyPackageRecord[]>;
+  verifyLocalReadinessFn?: (
+    deviceUuid: string,
+    keyPackageHash: string,
+    record: PendingKeyPackageRecord
+  ) => Promise<PendingKeyPackageLocalReadinessResult>;
+  fetchStatusFn?: (
+    query: BchatKeyPackageStatusQuery
+  ) => Promise<BchatSuccessResponse<BchatKeyPackageStatusData>>;
+}
+
+export function classifyKeyPackageRecordState(params: {
+  privateKeyReady: boolean;
+  localStatus: 'pending' | 'consumed' | null;
+  localPublicationStatus: KeyPackagePublicationStatus | null;
+  hasPublishedTimestamp?: boolean;
+  localReadinessReason?: string;
+  chunkVerified: boolean;
+  serverMatch?: BchatKeyPackageMatchedHashItem;
+}): { classification: KeyPackageReconciliationStatus; reason?: string } {
+  const {
+    privateKeyReady,
+    localStatus,
+    localPublicationStatus,
+    hasPublishedTimestamp = false,
+    localReadinessReason,
+    chunkVerified,
+    serverMatch,
+  } = params;
+
+  // 1. WAJIB DIDAHULUKAN (F-01): Private key lokal tidak terbukti tersedia -> 'local_key_missing'
+  // (berlaku baik ketika server tidak ditemukan, aktif, maupun server melaporkan is_consumed=true).
+  if (!privateKeyReady) {
+    return {
+      classification: 'local_key_missing',
+      reason: localReadinessReason ?? 'LOCAL_PRIVATE_KEY_UNAVAILABLE',
+    };
+  }
+
+  // 2. Status lokal null / tidak valid (selain pending/consumed) -> fail-closed 'unknown' (F-03)
+  if (localStatus !== 'pending' && localStatus !== 'consumed') {
+    return {
+      classification: 'unknown',
+      reason: 'INVALID_LOCAL_STATUS',
+    };
+  }
+
+  // 3. Jika respons chunk terverifikasi dan server mengembalikan matched hash:
+  if (serverMatch) {
+    if (serverMatch.is_consumed === true) {
+      return {
+        classification: 'consumed',
+        reason:
+          localStatus === 'consumed'
+            ? 'SERVER_AND_LOCAL_CONFIRMED_CONSUMED'
+            : 'SERVER_CONFIRMED_CONSUMED',
+      };
+    }
+
+    // serverMatch.is_consumed === false
+    if (localStatus === 'consumed') {
+      // Pertentangan eksplisit: lokal mencatat consumed sementara server menganggap masih aktif.
+      return {
+        classification: 'unknown',
+        reason: 'LOCAL_CONSUMED_SERVER_ACTIVE_CONFLICT',
+      };
+    }
+
+    // localStatus === 'pending' && privateKeyReady === true && server is_consumed === false
+    return { classification: 'published' };
+  }
+
+  // 4. Penolakan definitif lokal tetap dipertahankan sebagai 'rejected'.
+  if (localPublicationStatus === 'rejected') {
+    return { classification: 'rejected', reason: 'RECORDED_DEFINITIVE_REJECTION' };
+  }
+
+  // 5. Respons server untuk chunk ini belum berhasil atau malformed -> tetap 'unknown'.
+  if (!chunkVerified) {
+    return { classification: 'unknown', reason: 'SERVER_VERIFICATION_INCOMPLETE' };
+  }
+
+  // 6. Status lokal consumed tetapi tidak ditemukan di server setelah respons valid -> konflik 'unknown'.
+  if (localStatus === 'consumed') {
+    return { classification: 'unknown', reason: 'LOCAL_CONSUMED_NOT_FOUND_ON_SERVER' };
+  }
+
+  // 7. Status upload unknown/uploading yang belum diselesaikan -> tetap 'unknown'.
+  if (localPublicationStatus === 'unknown' || localPublicationStatus === 'uploading') {
+    return { classification: 'unknown', reason: 'UNRESOLVED_PUBLICATION_STATE' };
+  }
+
+  // 8. Respons server valid namun hash tidak ada di matched_hashes (F-03):
+  // Bedakan hash 'local_only' yang belum pernah dipublikasikan dari hash 'published' yang hilang di server.
+  if (localPublicationStatus === 'local_only' && !hasPublishedTimestamp) {
+    return { classification: 'missing', reason: 'LOCAL_ONLY_NOT_PUBLISHED' };
+  }
+
+  return { classification: 'missing', reason: 'HASH_NOT_FOUND_ON_SERVER' };
+}
+
+interface ValidatedChunkStatusPayload {
+  deviceStatus: string;
+  isTrusted: boolean;
+  serverCounts: {
+    totalCount: number;
+    activeCount: number;
+    consumedCount: number;
+  };
+  matchedByHash: Map<string, BchatKeyPackageMatchedHashItem>;
+}
+
+const ISO_8601_TIMESTAMP_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))$/;
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function isValidIsoTimestampString(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
+    return false;
+  }
+  const match = ISO_8601_TIMESTAMP_REGEX.exec(value);
+  if (!match) {
+    return false;
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+
+  if (month < 1 || month > 12) {
+    return false;
+  }
+
+  const daysInMonth = [
+    31,
+    isLeapYear(year) ? 29 : 28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31,
+  ];
+  if (day < 1 || day > daysInMonth[month - 1]) {
+    return false;
+  }
+
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+    return false;
+  }
+
+  if (!match[7]) {
+    const offsetHour = Number(match[9]);
+    const offsetMinute = Number(match[10]);
+    if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) {
+      return false;
+    }
+  }
+
+  return Number.isFinite(Date.UTC(year, month - 1, day, hour, minute, second));
+}
+
+function validateChunkServerStatusResponse(
+  response: BchatSuccessResponse<BchatKeyPackageStatusData> | undefined | null,
+  expectedDeviceUuid: string,
+  requestedChunkHashes: string[]
+): { ok: true; payload: ValidatedChunkStatusPayload } | { ok: false; reason: string } {
+  if (!response || typeof response !== 'object' || Array.isArray(response)) {
+    return { ok: false, reason: 'Respons status server tidak berupa objek.' };
+  }
+
+  const data = (response as { data?: unknown }).data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, reason: 'Field data pada respons status server tidak valid.' };
+  }
+
+  const typed = data as Record<string, unknown>;
+  if (
+    typeof typed.device_uuid !== 'string' ||
+    typed.device_uuid.trim().toLowerCase() !== expectedDeviceUuid
+  ) {
+    return { ok: false, reason: 'Device UUID pada respons status server tidak cocok.' };
+  }
+
+  if (typeof typed.device_status !== 'string' || typeof typed.is_trusted !== 'boolean') {
+    return { ok: false, reason: 'Status atau flag kepercayaan perangkat pada respons server tidak valid.' };
+  }
+
+  if (
+    typeof typed.total_count !== 'number' ||
+    !Number.isInteger(typed.total_count) ||
+    typed.total_count < 0 ||
+    typeof typed.active_count !== 'number' ||
+    !Number.isInteger(typed.active_count) ||
+    typed.active_count < 0 ||
+    typeof typed.consumed_count !== 'number' ||
+    !Number.isInteger(typed.consumed_count) ||
+    typed.consumed_count < 0
+  ) {
+    return { ok: false, reason: 'Hitungan agregat KeyPackage pada respons server tidak valid.' };
+  }
+
+  if (typed.total_count !== typed.active_count + typed.consumed_count) {
+    return {
+      ok: false,
+      reason:
+        'Hitungan agregat KeyPackage pada respons server tidak konsisten (total_count !== active_count + consumed_count).',
+    };
+  }
+
+  if (!Array.isArray(typed.matched_hashes)) {
+    return { ok: false, reason: 'Field matched_hashes pada respons server wajib berupa array.' };
+  }
+
+  const expectedSet = new Set(requestedChunkHashes);
+  const matchedByHash = new Map<string, BchatKeyPackageMatchedHashItem>();
+
+  for (const rawItem of typed.matched_hashes) {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return { ok: false, reason: 'Elemen matched_hashes tidak valid.' };
+    }
+    const item = rawItem as Record<string, unknown>;
+    if (
+      typeof item.key_package_hash !== 'string' ||
+      !SHA256_HEX_REGEX.test(item.key_package_hash)
+    ) {
+      return { ok: false, reason: 'Hash pada matched_hashes tidak berupa 64-hex lowercase valid.' };
+    }
+    if (!expectedSet.has(item.key_package_hash)) {
+      return { ok: false, reason: 'Respons server mengembalikan hash yang tidak diminta dalam batch.' };
+    }
+    if (typeof item.is_consumed !== 'boolean') {
+      return { ok: false, reason: 'Field is_consumed pada matched_hashes harus bertipe boolean.' };
+    }
+    if (item.created_at !== null && !isValidIsoTimestampString(item.created_at)) {
+      return {
+        ok: false,
+        reason: 'Field created_at pada matched_hashes harus bernilai null atau string timestamp ISO-8601 yang valid.',
+      };
+    }
+    if (matchedByHash.has(item.key_package_hash)) {
+      return { ok: false, reason: 'Respons server mengandung duplikasi hash yang ambigu.' };
+    }
+
+    const validCreatedAt: string | null = item.created_at === null ? null : (item.created_at as string);
+    matchedByHash.set(item.key_package_hash, {
+      key_package_hash: item.key_package_hash,
+      is_consumed: item.is_consumed,
+      created_at: validCreatedAt,
+    });
+  }
+
+  return {
+    ok: true,
+    payload: {
+      deviceStatus: typed.device_status,
+      isTrusted: typed.is_trusted,
+      serverCounts: {
+        totalCount: typed.total_count,
+        activeCount: typed.active_count,
+        consumedCount: typed.consumed_count,
+      },
+      matchedByHash,
+    },
+  };
+}
+
+/**
+ * Menjalankan rekonsiliasi metadata KeyPackage lokal (PENDING_KEY_PACKAGES) terhadap
+ * endpoint server GET /api/bchat/key-packages/status secara murni READ-ONLY.
+ *
+ * Invarian mutlak:
+ * - Tidak melakukan upload, INIT_PEER, generate KeyPackage, atau perubahan state onboarding.
+ * - Tidak menghapus atau mengubah record lokal maupun GroupState.
+ * - Tidak menganggap respons server sebagai bukti kesiapan private key lokal.
+ */
+export async function reconcileDeviceKeyPackages(
+  deviceUuid: string,
+  options?: ReconcileDeviceKeyPackagesOptions
+): Promise<DeviceKeyPackageReconciliationSummary> {
+  const canonicalDeviceUuid = validateCanonicalUuid(deviceUuid, 'deviceUuid');
+  const listPending = options?.listPendingFn ?? listPendingKeyPackages;
+  const verifyLocalReadiness =
+    options?.verifyLocalReadinessFn ??
+    ((devUuid: string, hash: string, record: PendingKeyPackageRecord) =>
+      verifyPendingKeyPackageLocalReadiness(devUuid, hash, { record }));
+  const fetchStatus = options?.fetchStatusFn ?? getKeyPackageStatus;
+
+  // 1. Baca seluruh record lokal untuk perangkat target (read-only)
+  const rawRecords = await listPending(canonicalDeviceUuid);
+
+  // Deduplikasi berdasar key_package_hash lowercase (pertahankan urutan kemunculan)
+  const uniqueRecordsByHash = new Map<string, PendingKeyPackageRecord>();
+  for (const record of rawRecords) {
+    if (!record || typeof record.key_package_hash !== 'string') continue;
+    const cleanHash = record.key_package_hash.trim().toLowerCase();
+    if (!SHA256_HEX_REGEX.test(cleanHash)) continue;
+    if (!uniqueRecordsByHash.has(cleanHash)) {
+      uniqueRecordsByHash.set(cleanHash, record);
+    }
+  }
+
+  // 2. Uji kesiapan private key lokal tiap record secara non-eksposur & read-only
+  const readinessByHash = new Map<string, PendingKeyPackageLocalReadinessResult>();
+  for (const [hash, record] of Array.from(uniqueRecordsByHash.entries())) {
+    const proof = await verifyLocalReadiness(canonicalDeviceUuid, hash, record);
+    readinessByHash.set(hash, proof);
+  }
+
+  // 3. Panggil GET /api/bchat/key-packages/status dalam batch <= 25 hash (atau 1 panggilan agregat)
+  const uniqueHashes = Array.from(uniqueRecordsByHash.keys());
+  const serverMatchedMap = new Map<string, BchatKeyPackageMatchedHashItem>();
+  const verifiedHashes = new Set<string>();
+
+  let serverReachable = true;
+  let allChunksSucceeded = true;
+  let verifiedServerMetadata: {
+    deviceStatus: string;
+    isTrusted: boolean;
+    serverCounts: {
+      totalCount: number;
+      activeCount: number;
+      consumedCount: number;
+    };
+  } | null = null;
+  let requestError: DeviceKeyPackageReconciliationError | undefined;
+
+  const chunks: string[][] = [];
+  if (uniqueHashes.length === 0) {
+    chunks.push([]);
+  } else {
+    for (let i = 0; i < uniqueHashes.length; i += MAX_RECONCILIATION_HASHES_PER_BATCH) {
+      chunks.push(uniqueHashes.slice(i, i + MAX_RECONCILIATION_HASHES_PER_BATCH));
+    }
+  }
+
+  for (const chunk of chunks) {
+    try {
+      const query: BchatKeyPackageStatusQuery =
+        chunk.length > 0
+          ? { device_uuid: canonicalDeviceUuid, hashes: chunk }
+          : { device_uuid: canonicalDeviceUuid };
+
+      const response = await fetchStatus(query);
+      const validation = validateChunkServerStatusResponse(response, canonicalDeviceUuid, chunk);
+      if (!validation.ok) {
+        allChunksSucceeded = false;
+        serverReachable = false;
+        requestError = {
+          message: 'reason' in validation ? validation.reason : 'Respons status server tidak valid.',
+          status: 502,
+          errorCode: 'MALFORMED_SERVER_RESPONSE',
+        };
+        // Jangan tandai chunk sebagai terverifikasi; hentikan batch berikutnya.
+        break;
+      }
+
+      const validatedPayload = 'payload' in validation ? validation.payload : undefined;
+      if (!validatedPayload) {
+        allChunksSucceeded = false;
+        serverReachable = false;
+        requestError = {
+          message: 'Respons status server tidak valid.',
+          status: 502,
+          errorCode: 'MALFORMED_SERVER_RESPONSE',
+        };
+        break;
+      }
+
+      if (verifiedServerMetadata === null) {
+        verifiedServerMetadata = {
+          deviceStatus: validatedPayload.deviceStatus,
+          isTrusted: validatedPayload.isTrusted,
+          serverCounts: validatedPayload.serverCounts,
+        };
+      } else if (
+        verifiedServerMetadata.deviceStatus !== validatedPayload.deviceStatus ||
+        verifiedServerMetadata.isTrusted !== validatedPayload.isTrusted ||
+        verifiedServerMetadata.serverCounts.totalCount !== validatedPayload.serverCounts.totalCount ||
+        verifiedServerMetadata.serverCounts.activeCount !== validatedPayload.serverCounts.activeCount ||
+        verifiedServerMetadata.serverCounts.consumedCount !== validatedPayload.serverCounts.consumedCount
+      ) {
+        allChunksSucceeded = false;
+        serverReachable = false;
+        requestError = {
+          message: 'Metadata perangkat atau hitungan agregat KeyPackage tidak konsisten antar-batch.',
+          status: 502,
+          errorCode: 'MALFORMED_SERVER_RESPONSE',
+        };
+        break;
+      }
+
+      for (const h of chunk) {
+        verifiedHashes.add(h);
+      }
+
+      for (const [matchedHash, matchedItem] of Array.from(validatedPayload.matchedByHash.entries())) {
+        serverMatchedMap.set(matchedHash, matchedItem);
+      }
+    } catch (err) {
+      allChunksSucceeded = false;
+      serverReachable = false;
+      if (err instanceof BchatApiError) {
+        requestError = {
+          message: err.message,
+          status: err.status,
+          ...(err.errorCode !== undefined ? { errorCode: err.errorCode } : {}),
+          ...(err.retryAfterSeconds !== undefined ? { retryAfterSeconds: err.retryAfterSeconds } : {}),
+          ...(err.errors !== undefined ? { errors: err.errors } : {}),
+        };
+      } else {
+        requestError = {
+          message: err instanceof Error ? err.message : 'Gagal menghubungi endpoint status KeyPackage.',
+          status: 0,
+        };
+      }
+      // Fail-closed: hentikan batch lanjutan saat terjadi kegagalan komunikasi server
+      break;
+    }
+  }
+
+  // 4. Klasifikasi akhir per item tanpa memutasi record lokal
+  const items: ReconciledKeyPackageItem[] = [];
+  let readyActiveCount = 0;
+  let hasUnresolvedUnknown = !serverReachable;
+  let localOnlyPendingCount = 0;
+
+  for (const [hash, record] of Array.from(uniqueRecordsByHash.entries())) {
+    const proof = readinessByHash.get(hash) ?? {
+      privateKeyReady: false,
+      cryptoStatus: null,
+      reason: 'LOCAL_PROOF_MISSING',
+    };
+    const localStatus: 'pending' | 'consumed' | null =
+      record.metadata?.status === 'pending' || record.metadata?.status === 'consumed'
+        ? record.metadata.status
+        : null;
+    const localPublicationStatus: KeyPackagePublicationStatus | null =
+      record.metadata?.publication_status ?? null;
+    const hasPublishedTimestamp = typeof record.metadata?.published_at === 'number';
+    const chunkVerified = verifiedHashes.has(hash);
+    const serverMatch = chunkVerified ? serverMatchedMap.get(hash) : undefined;
+
+    const { classification, reason } = classifyKeyPackageRecordState({
+      privateKeyReady: proof.privateKeyReady,
+      localStatus,
+      localPublicationStatus,
+      hasPublishedTimestamp,
+      localReadinessReason: proof.reason,
+      chunkVerified,
+      serverMatch,
+    });
+
+    if (classification === 'published' && proof.privateKeyReady) {
+      readyActiveCount += 1;
+    }
+    if (classification === 'unknown') {
+      hasUnresolvedUnknown = true;
+    }
+    if (
+      localStatus === 'pending' &&
+      localPublicationStatus === 'local_only' &&
+      !hasPublishedTimestamp &&
+      proof.privateKeyReady &&
+      classification === 'missing' &&
+      reason === 'LOCAL_ONLY_NOT_PUBLISHED'
+    ) {
+      localOnlyPendingCount += 1;
+    }
+
+    items.push({
+      keyPackageHash: hash,
+      classification,
+      privateKeyReady: proof.privateKeyReady,
+      localStatus,
+      localPublicationStatus,
+      serverMatched: Boolean(serverMatch),
+      serverIsConsumed: serverMatch ? Boolean(serverMatch.is_consumed) : null,
+      serverCreatedAt: serverMatch ? serverMatch.created_at : null,
+      ...(reason !== undefined ? { reason } : {}),
+    });
+  }
+
+  const completeServerMetadata =
+    allChunksSucceeded && serverReachable ? verifiedServerMetadata : null;
+
+  return {
+    deviceUuid: canonicalDeviceUuid,
+    serverReachable,
+    serverDeviceStatus: completeServerMetadata ? completeServerMetadata.deviceStatus : null,
+    serverIsTrusted: completeServerMetadata ? completeServerMetadata.isTrusted : null,
+    serverCounts: completeServerMetadata ? completeServerMetadata.serverCounts : null,
+    items,
+    readyActiveCount,
+    hasUnresolvedUnknown,
+    localOnlyPendingCount,
+    ...(requestError !== undefined ? { error: requestError } : {}),
+  };
 }
 

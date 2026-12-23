@@ -43,6 +43,7 @@ import {
   submitCommitWelcomeAck,
   markEvictionFallback,
   getDeviceStatus,
+  parseBchatApiError,
   BchatApiError,
 } from '@/lib/bchat/api/bchat-api-client';
 import type {
@@ -105,6 +106,27 @@ import {
   DECIMAL_STRING_REGEX,
   SHA256_HEX_REGEX,
 } from '@/lib/bchat/handshake/bchat-welcome-ack-builder';
+import {
+  resolveMultiDeviceCommitAddPlan,
+  evaluateMultiDeviceReadOnlyStatus,
+  type MultiDeviceReadOnlyDiagnostics,
+  type MultiDeviceReadOnlyReasonCode,
+  type MultiDeviceReadOnlyDiagnosticPeer,
+  type PolicyActiveDeviceSummary,
+  type PolicyCommitSummary,
+  type MultiDeviceCommitAddPlanResult,
+} from './bchat-multidevice-commit-relay-policy';
+
+export {
+  resolveMultiDeviceCommitAddPlan,
+  evaluateMultiDeviceReadOnlyStatus,
+  type MultiDeviceReadOnlyDiagnostics,
+  type MultiDeviceReadOnlyReasonCode,
+  type MultiDeviceReadOnlyDiagnosticPeer,
+  type PolicyActiveDeviceSummary,
+  type PolicyCommitSummary,
+  type MultiDeviceCommitAddPlanResult,
+};
 
 // -----------------------------------------------------------------------------
 // KELAS ERROR DOMAIN HANDSHAKE
@@ -2751,6 +2773,7 @@ export interface MultiDeviceCommitRelayInitiateResult {
   toEpoch?: number;
   addedDeviceUuid?: string;
   status?: string;
+  initiatedByPrimaryDevice?: boolean;
 }
 
 export interface RemoveDeviceCommitRelayInitiateResult {
@@ -2820,6 +2843,7 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
   options?: {
     fencing?: FencingRpcInput;
     userId?: number;
+    secondaryYieldMs?: number;
   }
 ): Promise<MultiDeviceCommitRelayInitiateResult> {
   const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid');
@@ -2919,95 +2943,90 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
     devStatusRes.data.active_devices ??
     (devStatusRes.data.active_device ? [devStatusRes.data.active_device] : []);
 
-  // Urutkan perangkat berdasarkan waktu registrasi (perangkat primer adalah yang pertama terdaftar)
-  const sortedDevices = [...activeList].sort(
-    (a, b) => new Date(a.registered_at).getTime() - new Date(b.registered_at).getTime()
-  );
-
-  const primaryDevice = sortedDevices[0];
-  const isPrimary =
-    primaryDevice &&
-    primaryDevice.device_uuid.toLowerCase() === cleanActiveDevUuid.toLowerCase();
-
-  // ATURAN INTEGRITAS MLS: Perangkat sekunder yang bergabung via Welcome TIDAK BOLEH menginisiasi penambahan perangkat lain
-  if (!isPrimary) {
-    return {
-      initiated: false,
-      reason: 'SECONDARY_DEVICE_CANNOT_INITIATE_RELAY: Hanya perangkat primer yang berhak menginisiasi relay multi-device.',
-    };
-  }
-
-  // Cek apakah perangkat aktif saat ini pernah ditambahkan melalui commit
-  const wasAddedViaCommit = allCommits.some(
-    (c) =>
-      c.added_device_uuid &&
-      c.added_device_uuid.toLowerCase() === cleanActiveDevUuid.toLowerCase()
-  );
-  if (wasAddedViaCommit) {
-    return {
-      initiated: false,
-      reason: 'ADDED_DEVICE_CANNOT_INITIATE_RELAY: Perangkat sekunder tidak diizinkan menerbitkan commit add member.',
-    };
-  }
-
-  // Cari perangkat sekunder yang sudah ACTIVE dan is_trusted === true
-  const candidateSecondaryDevices = sortedDevices.filter(
-    (d) =>
-      d.status === 'ACTIVE' &&
-      d.is_trusted === true &&
-      d.device_uuid.toLowerCase() !== cleanActiveDevUuid.toLowerCase()
-  );
-
-  if (candidateSecondaryDevices.length === 0) {
-    return { initiated: false, reason: 'NO_SECONDARY_TRUSTED_DEVICE' };
-  }
-
-  // 5. Verifikasi Keanggotaan MLS Aktual: Himpun seluruh identitas perangkat anggota MLS room
-  const existingMlsMemberDeviceUuids = new Set<string>();
-  existingMlsMemberDeviceUuids.add(cleanActiveDevUuid.toLowerCase());
-  if (primaryDevice) {
-    existingMlsMemberDeviceUuids.add(primaryDevice.device_uuid.toLowerCase());
-  }
-
-  // Anggota dari riwayat commit yang telah disahkan (status ACTIVE)
-  for (const c of allCommits) {
-    if (c.status === 'ACTIVE') {
-      if (c.sender_device_uuid) {
-        existingMlsMemberDeviceUuids.add(c.sender_device_uuid.toLowerCase());
-      }
-      if (c.added_device_uuid) {
-        existingMlsMemberDeviceUuids.add(c.added_device_uuid.toLowerCase());
-      }
-    }
-  }
-
-  // Anggota dari penyimpanan lokal IndexedDB (jika perangkat sekunder ada di IDB yang sama)
-  for (const cand of candidateSecondaryDevices) {
-    const candUuid = cand.device_uuid.toLowerCase();
+  // Kumpulkan anggota MLS lokal dari IndexedDB & ratchet tree Worker (best-effort)
+  const localMlsMemberDeviceUuids: string[] = [cleanActiveDevUuid];
+  for (const dev of activeList) {
+    const devUuidLower = dev.device_uuid.toLowerCase();
+    if (devUuidLower === cleanActiveDevUuid.toLowerCase()) continue;
     try {
-      const localGs = await idbGet<GroupStateRecord>(BCAT_STORES.GROUP_STATES, [candUuid, cleanRoomUuid]);
+      const localGs = await idbGet<GroupStateRecord>(BCAT_STORES.GROUP_STATES, [
+        devUuidLower,
+        cleanRoomUuid,
+      ]);
       if (localGs && localGs.status === 'active') {
-        existingMlsMemberDeviceUuids.add(candUuid);
+        localMlsMemberDeviceUuids.push(devUuidLower);
       }
     } catch {
-      // Abaikan jika IDB get gagal (fail-closed: tidak menganggap perangkat sebagai anggota jika get gagal)
+      // Abaikan jika IDB get gagal (fail-closed: tidak menganggap perangkat sebagai anggota)
     }
   }
 
-  // Filter perangkat sekunder yang benar-benar BELUM menjadi anggota MLS
-  const unaddedCandidates = candidateSecondaryDevices.filter(
-    (d) => !existingMlsMemberDeviceUuids.has(d.device_uuid.toLowerCase())
-  );
+  if (typeof workerClient.inspectGroupMembers === 'function') {
+    try {
+      const inspectRes = await workerClient.inspectGroupMembers({ roomUuid: cleanRoomUuid });
+      for (const m of inspectRes?.members ?? []) {
+        if (m?.deviceUuid) {
+          localMlsMemberDeviceUuids.push(m.deviceUuid.toLowerCase());
+        }
+      }
+    } catch {
+      // Abaikan jika inspectGroupMembers tidak tersedia atau gagal
+    }
+  }
 
-  if (unaddedCandidates.length === 0) {
+  // 5. Evaluasi kelayakan & target perangkat (mengizinkan perangkat sekunder terpercaya yang memegang GroupState sah)
+  let plan = resolveMultiDeviceCommitAddPlan({
+    callingDeviceUuid: cleanActiveDevUuid,
+    activeDevices: activeList,
+    allCommits,
+    currentEpoch: currentEpochNum,
+    localMlsMemberDeviceUuids,
+  });
+
+  if (!plan.eligibleToInitiate || !plan.targetDevice) {
     return {
       initiated: false,
-      reason: 'ALL_TRUSTED_DEVICES_ALREADY_MEMBERS',
+      reason: plan.reason,
+      initiatedByPrimaryDevice: plan.isPrimaryDevice,
     };
+  }
+
+  // Jika ada perangkat aktif MLS yang lebih lama (primer), beri jeda singkat lalu verifikasi ulang
+  // agar perangkat primer tetap mendapat prioritas alami bila terbuka bersamaan, tanpa memblokir
+  // perangkat sekunder ketika perangkat primer offline/tidak tersedia.
+  const yieldMs = options?.secondaryYieldMs ?? 500;
+  if (plan.shouldYieldBeforeCommit && yieldMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, yieldMs));
+    try {
+      const recheckRes = await fetchPendingCommits(cleanRoomUuid, cleanActiveDevUuid, 0);
+      allCommits = recheckRes.data || [];
+    } catch (recheckErr: any) {
+      return {
+        initiated: false,
+        reason: `MEMBERSHIP_VERIFICATION_FAILED: ${recheckErr?.message || 'Gagal memverifikasi ulang riwayat commit room'}`,
+        initiatedByPrimaryDevice: plan.isPrimaryDevice,
+      };
+    }
+
+    plan = resolveMultiDeviceCommitAddPlan({
+      callingDeviceUuid: cleanActiveDevUuid,
+      activeDevices: activeList,
+      allCommits,
+      currentEpoch: currentEpochNum,
+      localMlsMemberDeviceUuids,
+    });
+
+    if (!plan.eligibleToInitiate || !plan.targetDevice) {
+      return {
+        initiated: false,
+        reason: plan.reason,
+        initiatedByPrimaryDevice: plan.isPrimaryDevice,
+      };
+    }
   }
 
   // Ambil kandidat pertama yang belum ditambahkan
-  const targetDevice = unaddedCandidates[0];
+  const targetDevice = plan.targetDevice;
   const targetDeviceUuid = normalizeCanonicalUuid(targetDevice.device_uuid, 'targetDeviceUuid');
 
   // 6. Ambil KeyPackage aktif milik target device
@@ -3018,15 +3037,20 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
     return {
       initiated: false,
       reason: `KEY_PACKAGE_UNAVAILABLE: ${kpErr?.message || 'KeyPackage tidak tersedia untuk perangkat kedua'}`,
+      initiatedByPrimaryDevice: plan.isPrimaryDevice,
     };
   }
 
   const keyPackageData = kpRes.data;
   if (!keyPackageData || !keyPackageData.key_package_data || !keyPackageData.key_package_hash) {
-    return { initiated: false, reason: 'KEY_PACKAGE_PAYLOAD_INVALID' };
+    return {
+      initiated: false,
+      reason: 'KEY_PACKAGE_PAYLOAD_INVALID',
+      initiatedByPrimaryDevice: plan.isPrimaryDevice,
+    };
   }
 
-  // 6. Panggil Worker COMMIT_ADD_MEMBER untuk menghasilkan MLS Commit & Welcome wireformat
+  // 7. Panggil Worker COMMIT_ADD_MEMBER untuk menghasilkan MLS Commit & Welcome wireformat
   const commitRes = await workerClient.sendRequest<CommitAddMemberPayload, CommitAddMemberResult>(
     'COMMIT_ADD_MEMBER',
     {
@@ -3048,7 +3072,7 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
 
   const targetEpochNum = parseInt(commitRes.epoch, 10);
 
-  // 7. Terbitkan Commit ke backend (status PENDING_ACKS)
+  // 8. Terbitkan Commit ke backend (status PENDING_ACKS)
   let publishRes: Awaited<ReturnType<typeof publishCommitRelay>>;
   try {
     publishRes = await publishCommitRelay(cleanRoomUuid, {
@@ -3078,6 +3102,20 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
         // Best effort cleanup marker
       }
     }
+    const parsedErr = parseBchatApiError(publishErr);
+    if (
+      parsedErr.status === 409 &&
+      (parsedErr.errorCode === 'TRANSITION_ALREADY_PENDING' ||
+        parsedErr.errorCode === 'EPOCH_TRANSITION_ALREADY_EXISTS' ||
+        parsedErr.errorCode === 'COMMIT_CONFLICT' ||
+        parsedErr.errorCode === 'KEY_PACKAGE_ALREADY_CONSUMED')
+    ) {
+      return {
+        initiated: false,
+        reason: parsedErr.errorCode,
+        initiatedByPrimaryDevice: plan.isPrimaryDevice,
+      };
+    }
     throw publishErr;
   }
 
@@ -3105,7 +3143,35 @@ export async function checkAndInitiateMultiDeviceCommitRelayFlow(
     toEpoch: targetEpochNum,
     addedDeviceUuid: targetDeviceUuid,
     status: publishRes.data.status,
+    initiatedByPrimaryDevice: plan.isPrimaryDevice,
   };
+}
+
+/**
+ * Mengambil diagnostik read-only untuk menjelaskan mengapa perangkat baru masih berada pada
+ * mode Read-Only History (belum ada Commit ADD vs menunggu ACK perangkat lain).
+ */
+export async function fetchMultiDeviceReadOnlyDiagnostics(
+  roomUuid: string,
+  currentDeviceUuid: string
+): Promise<MultiDeviceReadOnlyDiagnostics> {
+  const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid');
+  const cleanDeviceUuid = normalizeCanonicalUuid(currentDeviceUuid, 'currentDeviceUuid');
+
+  const [devStatusRes, commitsRes] = await Promise.all([
+    getDeviceStatus(),
+    fetchPendingCommits(cleanRoomUuid, cleanDeviceUuid, 0, true),
+  ]);
+
+  const activeList =
+    devStatusRes.data.active_devices ??
+    (devStatusRes.data.active_device ? [devStatusRes.data.active_device] : []);
+
+  return evaluateMultiDeviceReadOnlyStatus({
+    currentDeviceUuid: cleanDeviceUuid,
+    activeDevices: activeList,
+    roomCommits: commitsRes.data || [],
+  });
 }
 
 /**

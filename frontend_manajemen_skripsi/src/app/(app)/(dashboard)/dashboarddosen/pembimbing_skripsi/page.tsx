@@ -6,7 +6,12 @@ import { ClipboardList, MessageSquare, ArrowRight, ShieldCheck } from "lucide-re
 import axios from "@/lib/axios";
 import { fetchRooms, getDeviceStatus } from "@/lib/bchat/api/bchat-api-client";
 import { resolveActiveLocalDeviceForUser } from "@/lib/bchat/device/bchat-device-registration";
-import type { BchatActiveDeviceInfo, BchatRoomSummary } from "@/lib/bchat/api/bchat-api-types";
+import {
+  runGuardedRoomDiscovery,
+  runInitialGateCheckFlow,
+} from "@/lib/bchat/device/bchat-onboarding-gate";
+import { reconcileDeviceKeyPackages } from "@/lib/bchat/keypackage/bchat-keypackage-service";
+import type { BchatRoomSummary } from "@/lib/bchat/api/bchat-api-types";
 
 type PartnerWithStudentIdentity = BchatRoomSummary["partner"] & {
   user_id?: number | null;
@@ -104,39 +109,58 @@ export default function PembimbingSkripsiPage() {
         const userRes = await axios.get("/api/user").catch(() => null);
         if (!isMounted) return;
         const userId = userRes?.data?.id ?? null;
-        const localDevice = await resolveActiveLocalDeviceForUser({ userId });
-        if (!isMounted || !localDevice?.deviceUuid) return;
-
-        const statusRes = await getDeviceStatus();
-        if (!isMounted) return;
-
-        const activeDevices: BchatActiveDeviceInfo[] = Array.isArray(statusRes?.data?.active_devices)
-          ? statusRes.data.active_devices
-          : statusRes?.data?.active_device
-            ? [statusRes.data.active_device]
-            : [];
-        const normalizedLocalUuid = localDevice.deviceUuid.trim().toLowerCase();
-        const matchedDevice = activeDevices.find(
-          (device) => (device.device_uuid || "").trim().toLowerCase() === normalizedLocalUuid
-        );
-        if (
-          !matchedDevice ||
-          matchedDevice.status !== "ACTIVE" ||
-          matchedDevice.is_trusted !== true
-        ) {
+        if (!userId) {
+          setProposalRooms([]);
           return;
         }
 
-        const res = await fetchRooms(localDevice.deviceUuid);
+        const gateDecision = await runInitialGateCheckFlow({
+          getActiveDevices: async () => {
+            const statusRes = await getDeviceStatus();
+            return Array.isArray(statusRes?.data?.active_devices)
+              ? statusRes.data.active_devices
+              : statusRes?.data?.active_device
+                ? [statusRes.data.active_device]
+                : [];
+          },
+          resolveLocalDeviceUuid: async (backendActiveDeviceUuids) => {
+            const localDevice = await resolveActiveLocalDeviceForUser({
+              userId,
+              backendActiveDeviceUuids,
+            });
+            return localDevice?.deviceUuid ?? null;
+          },
+          reconcileKeyPackages: (devUuid) => reconcileDeviceKeyPackages(devUuid),
+          isStale: () => !isMounted,
+        });
+
+        if (!isMounted || !gateDecision || gateDecision.gate !== "PASSED") {
+          if (isMounted) setProposalRooms([]);
+          return;
+        }
+
+        const discovery = await runGuardedRoomDiscovery({
+          gateDecision,
+          fetchRooms,
+          isStale: () => !isMounted,
+        });
         if (!isMounted) return;
-        const all = (res.data || []) as ProposalRoomSummary[];
+        if (discovery.status !== "OK") {
+          if (discovery.status === "FAILED") {
+            setProposalRooms([]);
+          }
+          return;
+        }
+
+        const all = (discovery.data.data || []) as ProposalRoomSummary[];
         const filtered = all.filter((r) => {
           const stage = (r.tahap || "").trim().toLowerCase();
           return stage === "proposal" || stage === "skripsi";
         });
         setProposalRooms(filtered);
       } catch {
-        // Abaikan error background fetch di halaman ikhtisar
+        // Fail-closed: jangan pertahankan daftar ruang basi jika pemeriksaan gagal
+        if (isMounted) setProposalRooms([]);
       }
     })();
 

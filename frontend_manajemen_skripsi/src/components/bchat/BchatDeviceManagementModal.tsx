@@ -41,6 +41,9 @@ import { useAuth } from '@/hooks/auth';
 import {
   getDeviceStatus,
   revokeDevice,
+  fetchRooms,
+  fetchPendingCommits,
+  abortPendingCommitRelay,
   BchatApiError,
 } from '@/lib/bchat/api/bchat-api-client';
 import type {
@@ -54,14 +57,17 @@ import {
   approvePairingFlow,
   rejectPairing,
 } from '@/lib/bchat/device/bchat-pairing-client';
+import { BchatDeviceModeSelector } from './BchatDeviceModeSelector';
 
 export interface BchatDeviceManagementModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentDeviceUuid: string | null;
+  roomUuid?: string | null;
   onDeviceRevoked?: (revokedUuid: string, evictions?: BchatDeviceEvictionSummary[]) => void;
   onRequestHistoryTransfer?: (sourceDevice: BchatActiveDeviceInfo) => void;
   onDevicesChanged?: () => void;
+  onCommitAborted?: () => void | Promise<void>;
 }
 
 function getDeviceIcon(name: string) {
@@ -103,9 +109,11 @@ export function BchatDeviceManagementModal({
   isOpen,
   onClose,
   currentDeviceUuid,
+  roomUuid,
   onDeviceRevoked,
   onRequestHistoryTransfer,
   onDevicesChanged,
+  onCommitAborted,
 }: BchatDeviceManagementModalProps) {
   // State data perangkat
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -133,6 +141,9 @@ export function BchatDeviceManagementModal({
   const [revocationReason, setRevocationReason] = useState<string>('');
   const [isRevoking, setIsRevoking] = useState<boolean>(false);
   const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [isRevokeBlockedByPendingCommit, setIsRevokeBlockedByPendingCommit] =
+    useState<boolean>(false);
+  const [isAbortingPendingCommits, setIsAbortingPendingCommits] = useState<boolean>(false);
 
   // Fetch daftar perangkat aktif & riwayat dari backend
   const loadDevices = useCallback(async () => {
@@ -177,6 +188,7 @@ export function BchatDeviceManagementModal({
       setTargetDevice(null);
       setAccountPassword('');
       setRevokeError(null);
+      setIsRevokeBlockedByPendingCommit(false);
     }
   }, [isOpen, loadDevices]);
 
@@ -190,6 +202,7 @@ export function BchatDeviceManagementModal({
     setShowPassword(false);
     setRevocationReason('');
     setRevokeError(null);
+    setIsRevokeBlockedByPendingCommit(false);
   };
 
   // Batalkan pencabutan
@@ -197,13 +210,11 @@ export function BchatDeviceManagementModal({
     setTargetDevice(null);
     setAccountPassword('');
     setRevokeError(null);
+    setIsRevokeBlockedByPendingCommit(false);
   };
 
-  // Submit pencabutan perangkat dengan password akun
-  const handleConfirmRevoke = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeRevokeWithCredentials = async () => {
     if (!targetDevice) return;
-
     if (!accountPassword.trim()) {
       setRevokeError('Kata sandi akun wajib diisi untuk mengonfirmasi pencabutan.');
       return;
@@ -211,6 +222,7 @@ export function BchatDeviceManagementModal({
 
     setIsRevoking(true);
     setRevokeError(null);
+    setIsRevokeBlockedByPendingCommit(false);
 
     try {
       const reason = revocationReason.trim() || 'Dicabut oleh pengguna melalui Manajemen Perangkat';
@@ -229,6 +241,7 @@ export function BchatDeviceManagementModal({
       // Reset state form konfirmasi
       setTargetDevice(null);
       setAccountPassword('');
+      setIsRevokeBlockedByPendingCommit(false);
       setSuccessMsg(
         hasOnboardingRequired
           ? `Akses perangkat "${revokedName}" dicabut. Pengguna tidak memiliki perangkat tepercaya tersisa pada ruang aktif, sehingga diperlukan penautan perangkat baru dan rotasi sesi.`
@@ -253,8 +266,9 @@ export function BchatDeviceManagementModal({
         } else if (err.errorCode === 'STEP_UP_REQUIRED') {
           setRevokeError('Otorisasi kata sandi akun diperlukan.');
         } else if (err.errorCode === 'REVOKE_BLOCKED_PENDING_COMMIT') {
+          setIsRevokeBlockedByPendingCommit(true);
           setRevokeError(
-            'Pencabutan perangkat ditahan sementara karena terdapat transisi MLS Commit berstatus PENDING_ACKS yang sedang berlangsung. Selesaikan sinkronisasi terlebih dahulu.'
+            'Pencabutan perangkat ditahan sementara karena terdapat transisi MLS Commit berstatus PENDING_ACKS yang sedang berlangsung.'
           );
         } else {
           setRevokeError(err.message || 'Gagal mencabut akses perangkat.');
@@ -267,17 +281,99 @@ export function BchatDeviceManagementModal({
     }
   };
 
-  // Cari sesi pairing berdasarkan kode pairing (approver device)
+  // Submit pencabutan perangkat dengan password akun
+  const handleConfirmRevoke = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeRevokeWithCredentials();
+  };
+
+  // Batalkan seluruh commit PENDING_ACKS macet lalu lanjutkan pencabutan perangkat yang sudah tidak dapat diakses
+  const handleAbortPendingCommitsAndRetryRevoke = async () => {
+    if (!targetDevice || !currentDeviceUuid || isAbortingPendingCommits || isRevoking) return;
+    if (!accountPassword.trim()) {
+      setRevokeError('Kata sandi akun wajib diisi sebelum membatalkan transisi dan mencabut perangkat.');
+      return;
+    }
+
+    setIsAbortingPendingCommits(true);
+    setRevokeError(null);
+    try {
+      let targetRoomUuids: string[] = [];
+      if (roomUuid) {
+        targetRoomUuids = [roomUuid];
+      } else {
+        const roomsRes = await fetchRooms(currentDeviceUuid);
+        targetRoomUuids = (roomsRes.data || [])
+          .filter((r) => r.status === 'ACTIVE')
+          .map((r) => r.room_uuid);
+      }
+
+      let abortedAny = false;
+      for (const rUuid of targetRoomUuids) {
+        try {
+          const commitsRes = await fetchPendingCommits(rUuid, currentDeviceUuid, 0);
+          const pendingCommits = (commitsRes.data || []).filter(
+            (c) => c.status === 'PENDING_ACKS'
+          );
+          for (const pc of pendingCommits) {
+            await abortPendingCommitRelay(rUuid, pc.commit_uuid, {
+              device_uuid: currentDeviceUuid,
+              reason: `Dibatalkan untuk mencabut perangkat ${targetDevice.device_name} yang tidak dapat diakses`,
+            });
+            abortedAny = true;
+          }
+        } catch {
+          // Lanjutkan cek room lain jika room ini tidak memiliki akses / tidak relevan
+        }
+      }
+
+      if (!abortedAny) {
+        setRevokeError(
+          'Tidak ditemukan transisi PENDING_ACKS yang dapat dibatalkan dengan perangkat aktif ini.'
+        );
+        return;
+      }
+
+      if (onCommitAborted) {
+        await onCommitAborted();
+      }
+
+      await executeRevokeWithCredentials();
+    } catch (abortErr) {
+      if (abortErr instanceof BchatApiError) {
+        setRevokeError(abortErr.message || 'Gagal membatalkan transisi Commit tertunda.');
+      } else {
+        setRevokeError('Terjadi kesalahan saat membatalkan transisi Commit tertunda.');
+      }
+    } finally {
+      setIsAbortingPendingCommits(false);
+    }
+  };
+
+  // Cari sesi pairing berdasarkan kode pairing atau tempel QR payload JSON (approver device)
   const handleLookupPairing = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pairingCodeInput.trim()) return;
+    const rawInput = pairingCodeInput.trim();
+    if (!rawInput) return;
+
+    let resolvedCode = rawInput.toUpperCase();
+    if (rawInput.startsWith('{') && rawInput.endsWith('}')) {
+      try {
+        const parsedQr = JSON.parse(rawInput) as { pairing_code?: unknown };
+        if (typeof parsedQr.pairing_code === 'string' && parsedQr.pairing_code.trim() !== '') {
+          resolvedCode = parsedQr.pairing_code.trim().toUpperCase();
+        }
+      } catch {
+        // Biarkan lookup API memvalidasi input jika bukan JSON valid
+      }
+    }
 
     setIsLookingUpPairing(true);
     setLookupError(null);
     setFoundPairing(null);
 
     try {
-      const res = await lookupPairingByCode(pairingCodeInput);
+      const res = await lookupPairingByCode(resolvedCode);
       setFoundPairing(res.data);
     } catch (err) {
       if (err instanceof BchatApiError) {
@@ -635,6 +731,9 @@ export function BchatDeviceManagementModal({
                 </div>
               )}
 
+              {/* Mode Perangkat Sesi Browser Ini */}
+              <BchatDeviceModeSelector syncTrigger={isOpen} className="rounded-2xl p-3.5" />
+
               {/* Informasi Kebijakan Multi-Device */}
               <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200/80 flex items-start gap-2.5 text-[11px] text-slate-500">
                 <Info className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
@@ -694,9 +793,37 @@ export function BchatDeviceManagementModal({
               </div>
 
               {revokeError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-xs text-rose-700">
-                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-                  <span>{revokeError}</span>
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl space-y-2 text-xs text-rose-700">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{revokeError}</span>
+                  </div>
+                  {isRevokeBlockedByPendingCommit && currentDeviceUuid && (
+                    <div className="pt-1 border-t border-rose-200/80 space-y-1.5">
+                      <p className="text-[11px] text-rose-800 leading-relaxed">
+                        Jika perangkat yang ditargetkan sudah hilang/tidak dapat memberi ACK, Anda dapat membatalkan transisi{' '}
+                        <strong>PENDING_ACKS</strong> yang macet lalu melanjutkan pencabutan perangkat ini.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={isAbortingPendingCommits || isRevoking || !accountPassword.trim()}
+                        onClick={() => void handleAbortPendingCommitsAndRetryRevoke()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold rounded-lg transition cursor-pointer disabled:opacity-50"
+                      >
+                        {isAbortingPendingCommits ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Membatalkan &amp; Mencabut...</span>
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Batalkan Transisi PENDING_ACKS &amp; Cabut Perangkat</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -818,23 +945,23 @@ export function BchatDeviceManagementModal({
                 <form onSubmit={handleLookupPairing} className="space-y-4">
                   <div className="p-3.5 bg-slate-50 border border-slate-200/80 rounded-2xl text-xs text-slate-600 space-y-1">
                     <p>
-                      Masukkan kode pairing 8 karakter yang tertera pada layar perangkat baru Anda (format: <strong>XXXX-XXXX</strong>).
+                      Masukkan kode pairing 8 karakter yang tertera pada layar perangkat baru Anda (format: <strong>XXXX-XXXX</strong>) atau tempel payload QR JSON hasil pemindaian.
                     </p>
                   </div>
 
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                      Kode Pairing <span className="text-rose-500">*</span>
+                      Kode Pairing / Payload QR <span className="text-rose-500">*</span>
                     </label>
                     <input
                       type="text"
                       value={pairingCodeInput}
-                      onChange={(e) => setPairingCodeInput(e.target.value.toUpperCase())}
-                      placeholder="Contoh: PAIR-ABCD"
+                      onChange={(e) => setPairingCodeInput(e.target.value)}
+                      placeholder="Contoh: PAIR-ABCD atau tempel JSON QR"
                       required
                       autoFocus
                       disabled={isLookingUpPairing}
-                      className="w-full px-3.5 py-2.5 text-sm font-mono tracking-widest text-center bg-slate-50 border border-slate-200 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 uppercase"
+                      className="w-full px-3.5 py-2.5 text-sm font-mono tracking-widest text-center bg-slate-50 border border-slate-200 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                     />
                   </div>
 

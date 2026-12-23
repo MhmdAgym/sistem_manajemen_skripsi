@@ -109,6 +109,27 @@ export interface BchatKeyPackageUploadResponseData {
     remaining_active_packages: number
 }
 
+export interface BchatKeyPackageStatusQuery {
+    device_uuid: string
+    hashes?: string[]
+}
+
+export interface BchatKeyPackageMatchedHashItem {
+    key_package_hash: string
+    is_consumed: boolean
+    created_at: string | null
+}
+
+export interface BchatKeyPackageStatusData {
+    device_uuid: string
+    device_status: string
+    is_trusted: boolean
+    total_count: number
+    active_count: number
+    consumed_count: number
+    matched_hashes: BchatKeyPackageMatchedHashItem[]
+}
+
 // -----------------------------------------------------------------------------
 // 6. ROOM DISCOVERY & SUMMARY (GET /api/bchat/rooms)
 // -----------------------------------------------------------------------------
@@ -162,6 +183,11 @@ export interface BchatRoomSummary {
     partner: BchatPartnerSummary
     assignment: BchatAssignmentSummary
     action_hint: BchatActionHint
+    unread_count?: number
+    mute?: {
+        is_permanent: boolean
+        muted_until: string | null
+    } | null
     last_message_at?: string | null
     created_at?: string | null
     updated_at?: string | null
@@ -205,6 +231,7 @@ export interface BchatRoomCapabilities {
     can_send_messages: boolean
     can_read_messages: boolean
     can_handshake: boolean
+    can_reopen?: boolean
 }
 
 export type BchatPendingSessionActionType =
@@ -430,6 +457,9 @@ export interface BchatSendMessageRequest {
     payload_hash_sha256: string // 64-character lowercase hex SHA-256 of raw ciphertext
     client_sent_at: string // ISO-8601 date string
     attachment_uuids?: string[] // Wajib minimal 1 UUID v4 saat content_type === 2 (ATTACHMENT_MANIFEST)
+    control_action?: 'EDIT' | 'DELETE'
+    target_message_uuid?: string
+    reply_to_message_uuid?: string
 }
 
 export interface BchatMessageData {
@@ -443,6 +473,10 @@ export interface BchatMessageData {
     payload_hash_sha256: string
     session_uuid?: string | null
     session_generation?: number | null
+    delivery_status?: 'SENT' | 'DELIVERED' | 'READ'
+    reply_to_message_uuid?: string | null
+    edited_at?: string | null
+    deleted_at?: string | null
     client_sent_at: string | null
     created_at: string | null
 }
@@ -451,9 +485,54 @@ export type BchatSendMessageResponse = BchatSuccessResponse<BchatMessageData>
 
 export interface BchatFetchMessagesQuery {
     after_sequence?: number
+    before_sequence?: number
     limit?: number
     session_uuid?: string
     generation_number?: number
+}
+
+export interface BchatSubmitReceiptsRequest {
+    status: 'DELIVERED' | 'READ'
+    up_to_sequence?: number
+    message_uuids?: string[]
+}
+
+export interface BchatSubmitReceiptsResponseData {
+    room_uuid: string
+    status: 'DELIVERED' | 'READ'
+    up_to_sequence: number
+    recorded_rows: number
+}
+
+export interface BchatRoomReopenResponseData {
+    room_uuid: string
+    status: string
+}
+
+export interface BchatUploadSessionStatusData {
+    session_uuid: string
+    attachment_uuid: string | null
+    room_uuid: string
+    status: string
+    total_chunks: number
+    uploaded_chunk_indices: number[]
+    is_expired: boolean
+    expires_at: string | null
+}
+
+export interface BchatSecurityLogItem {
+    source: string
+    event_type: string
+    device_uuid: string | null
+    summary: string
+    metadata: Record<string, string | number | boolean | null> | null
+    occurred_at: string | null
+}
+
+export interface BchatServiceStatusData {
+    service_status: 'NORMAL' | 'MAINTENANCE' | 'DEGRADED'
+    database_ok: boolean
+    checked_at: string
 }
 
 export type BchatFetchMessagesResponse = BchatSuccessResponse<BchatMessageData[]>
@@ -680,6 +759,18 @@ export interface BchatDeviceKeyPackageResponseData {
     user_id: string
     key_package_hash: string
     key_package_data: string
+}
+
+export interface BchatAbortCommitRequest {
+    device_uuid: string
+    reason?: string
+}
+
+export interface BchatAbortCommitResponseData {
+    commit_uuid: string
+    room_uuid: string
+    status: string
+    updated_at?: string | null
 }
 
 

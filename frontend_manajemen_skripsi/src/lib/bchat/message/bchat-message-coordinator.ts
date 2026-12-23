@@ -22,6 +22,7 @@ import {
   fetchMessages,
   BchatApiError,
 } from '@/lib/bchat/api/bchat-api-client';
+import { isGateInvalidatingError } from '@/lib/bchat/device/bchat-onboarding-gate';
 import type {
   BchatSendMessageRequest,
   BchatMessageData,
@@ -82,12 +83,14 @@ export class BchatMessageIntegrityError extends BchatMessageError {
 
 export class BchatMessageSendError extends BchatMessageError {
   readonly httpStatus?: number;
+  readonly status?: number;
   readonly errorCode?: string;
 
   constructor(message: string, httpStatus?: number, errorCode?: string, cause?: unknown) {
     super(message, cause);
     this.name = 'BchatMessageSendError';
     this.httpStatus = httpStatus;
+    this.status = httpStatus;
     this.errorCode = errorCode;
   }
 }
@@ -122,6 +125,9 @@ export interface SendApplicationMessageParams {
   clientMessageUuid?: string;
   contentType?: 1 | 2 | 3;
   attachmentUuids?: string[];
+  controlAction?: 'EDIT' | 'DELETE';
+  targetMessageUuid?: string;
+  replyToMessageUuid?: string;
 }
 
 export interface SendApplicationMessageResult {
@@ -153,6 +159,7 @@ export interface DecryptedMessageItem {
   plaintext: string;
   client_sent_at: string | null;
   created_at: string | null;
+  delivery_status?: 'SENT' | 'DELIVERED' | 'READ';
   error?: string;
 }
 
@@ -180,7 +187,9 @@ export interface ProcessInboundMessageParams {
 export type BchatInboundErrorCategory =
   | 'TRANSIENT_ERROR'
   | 'PAYLOAD_INTEGRITY_ERROR'
-  | 'MLS_CRYPTO_ERROR';
+  | 'MLS_CRYPTO_ERROR'
+  | 'DEVICE_AUTH_ERROR'
+  | 'CLIENT_REJECTED_ERROR';
 
 export interface UnresolvedSequenceDetail {
   server_sequence: number;
@@ -224,6 +233,7 @@ export interface ReconcileInboundMessagesParams {
    */
   retryUnresolved?: boolean;
   onMessageDecrypted?: (message: DecryptedMessageItem) => void;
+  fetchMessagesFn?: typeof fetchMessages;
 }
 
 export interface ReconcileInboundMessagesResult {
@@ -238,6 +248,8 @@ export interface ReconcileInboundMessagesResult {
   failedSequence?: number;
   error?: string;
   errorCategory?: BchatInboundErrorCategory;
+  errorStatus?: number;
+  errorCode?: string;
   requiresRecovery?: boolean;
   unresolvedSequences: UnresolvedSequenceDetail[];
   resolvedSequences: number[];
@@ -583,23 +595,77 @@ export function classifyInboundError(
   return 'TRANSIENT_ERROR';
 }
 
+function extractHttpStatus(err: unknown): number | undefined {
+  if (err instanceof BchatApiError) {
+    return err.status;
+  }
+  if (err && typeof err === 'object') {
+    const record = err as { status?: unknown; httpStatus?: unknown; response?: { status?: unknown } };
+    if (typeof record.status === 'number') return record.status;
+    if (typeof record.httpStatus === 'number') return record.httpStatus;
+    if (typeof record.response?.status === 'number') return record.response.status;
+  }
+  return undefined;
+}
+
+function extractHttpErrorCode(err: unknown): string | undefined {
+  if (err && typeof err === 'object') {
+    const record = err as {
+      errorCode?: unknown;
+      response?: { data?: { error_code?: unknown } };
+    };
+    const rawCode =
+      typeof record.errorCode === 'string'
+        ? record.errorCode
+        : typeof record.response?.data?.error_code === 'string'
+          ? record.response.data.error_code
+          : undefined;
+    if (rawCode && rawCode.trim() !== '') {
+      return rawCode.trim().toUpperCase();
+    }
+  }
+  return undefined;
+}
+
+function isNonRetryableHttpRejection(err: unknown): boolean {
+  const status = extractHttpStatus(err);
+  const errorCode = extractHttpErrorCode(err);
+  if (isGateInvalidatingError({ status, errorCode })) {
+    return true;
+  }
+  return (
+    status !== undefined &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 408 &&
+    status !== 409 &&
+    status !== 429
+  );
+}
+
 /**
  * Pengambilan pesan REST dengan retry eksponensial untuk transient network errors.
+ * Penolakan HTTP deterministik 4xx (termasuk DEVICE_NOT_TRUSTED / DEVICE_NOT_ACTIVE / ROOM_NOT_FOUND / FORBIDDEN)
+ * tidak pernah diulang secara otomatis.
  */
 async function fetchWithTransientRetry(
   roomUuid: string,
   query: BchatFetchMessagesQuery,
   maxAttempts = 3,
-  deviceUuid?: string
+  deviceUuid?: string,
+  fetchFn: typeof fetchMessages = fetchMessages
 ) {
   let attempt = 0;
   let lastError: unknown;
   while (attempt < maxAttempts) {
     attempt++;
     try {
-      return await fetchMessages(roomUuid, query, deviceUuid);
+      return await fetchFn(roomUuid, query, deviceUuid);
     } catch (err: any) {
       lastError = err;
+      if (isNonRetryableHttpRejection(err)) {
+        throw err;
+      }
       if (attempt < maxAttempts) {
         const delay = Math.min(150 * Math.pow(2, attempt - 1), 1000);
         await sleep(delay);
@@ -745,6 +811,9 @@ export async function sendApplicationMessageFlow(
     ...(normalizedAttachmentUuids.length > 0
       ? { attachment_uuids: normalizedAttachmentUuids }
       : {}),
+    ...(params.controlAction ? { control_action: params.controlAction } : {}),
+    ...(params.targetMessageUuid ? { target_message_uuid: params.targetMessageUuid } : {}),
+    ...(params.replyToMessageUuid ? { reply_to_message_uuid: params.replyToMessageUuid } : {}),
   };
 
   // 4. Kirim ciphertext ke Backend REST API
@@ -1070,6 +1139,7 @@ export async function processInboundMessageItem(
         plaintext: cachedLocalPlaintext,
         client_sent_at: item.client_sent_at,
         created_at: item.created_at,
+        delivery_status: item.delivery_status,
       },
       advancedSequence: allowCursorAdvance ? seq : undefined,
     };
@@ -1116,6 +1186,7 @@ export async function processInboundMessageItem(
         plaintext: cachedLocalPlaintext,
         client_sent_at: item.client_sent_at,
         created_at: item.created_at,
+        delivery_status: item.delivery_status,
       },
       advancedSequence: allowCursorAdvance ? seq : undefined,
     };
@@ -1175,6 +1246,7 @@ export async function processInboundMessageItem(
         plaintext: decResult.plaintext,
         client_sent_at: item.client_sent_at,
         created_at: item.created_at,
+        delivery_status: item.delivery_status,
       },
       advancedSequence: allowCursorAdvance ? seq : undefined,
     };
@@ -1391,11 +1463,40 @@ export async function reconcileInboundMessages(
 
     let fetchRes;
     try {
-      fetchRes = await fetchWithTransientRetry(roomUuid, query, 3, deviceUuid);
+      fetchRes = await fetchWithTransientRetry(
+        roomUuid,
+        query,
+        3,
+        deviceUuid,
+        params.fetchMessagesFn ?? fetchMessages
+      );
     } catch (fetchErr: any) {
       const unresolvedList = Array.from(unresolvedMap.values()).sort(
         (a, b) => a.server_sequence - b.server_sequence
       );
+      const errStatus = extractHttpStatus(fetchErr);
+      const errCode = extractHttpErrorCode(fetchErr);
+      const safeMsg =
+        typeof fetchErr?.message === 'string' && fetchErr.message.trim()
+          ? fetchErr.message.trim()
+          : 'Network error';
+      const isGateInvalid = isGateInvalidatingError({
+        status: errStatus,
+        errorCode: errCode,
+        message: safeMsg,
+      });
+      const isDeterministic4xx =
+        errStatus !== undefined &&
+        errStatus >= 400 &&
+        errStatus < 500 &&
+        errStatus !== 408 &&
+        errStatus !== 409 &&
+        errStatus !== 429;
+      const errorCategory: BchatInboundErrorCategory = isGateInvalid
+        ? 'DEVICE_AUTH_ERROR'
+        : isDeterministic4xx
+          ? 'CLIENT_REJECTED_ERROR'
+          : 'TRANSIENT_ERROR';
       return {
         reconciledCount,
         latestSequence: contiguousCursor,
@@ -1403,9 +1504,14 @@ export async function reconcileInboundMessages(
         highestSeenSequence,
         hasErrors: true,
         failedSequence: unresolvedList[0]?.server_sequence,
-        errorCategory: 'TRANSIENT_ERROR',
+        errorCategory,
+        errorStatus: errStatus,
+        errorCode: errCode,
         requiresRecovery: unresolvedList.some((u) => u.requiresRecovery),
-        error: `Gagal mengambil batch pesan dari REST server: ${fetchErr?.message || 'Network error'}`,
+        error:
+          isGateInvalid || isDeterministic4xx
+            ? safeMsg
+            : `Gagal mengambil batch pesan dari REST server: ${safeMsg}`,
         unresolvedSequences: unresolvedList,
         resolvedSequences,
         processedItems,
@@ -1608,6 +1714,120 @@ export async function receiveApplicationMessagesFlow(
     messages: reconcileRes.processedItems,
     latestSequence: reconcileRes.latestSequence,
     count: reconcileRes.reconciledCount,
+  };
+}
+
+export interface OutboxFlushBatchItem {
+  clientMessageUuid: string;
+  status: 'QUEUED' | 'SENDING' | 'FAILED';
+  [key: string]: any;
+}
+
+export interface RunOutboxFlushBatchParams<TItem extends OutboxFlushBatchItem> {
+  queue: readonly TItem[];
+  /**
+   * Seleksi eksplisit UUID target untuk manual retry (mengizinkan retry FAILED atau QUEUED terpilih).
+   * Bila tidak disetel, mode otomatis hanya memproses item berstatus QUEUED (FAILED selalu dikecualikan).
+   */
+  manualTargetUuids?: ReadonlySet<string> | readonly string[];
+  /**
+   * Filter eligibility tambahan (mis. STRICT_FIFO + cooldown). Tidak dapat membuka retry FAILED di mode otomatis.
+   */
+  isItemEligible?: (item: TItem) => boolean;
+  isAborted?: () => boolean;
+  onItemSending?: (item: TItem, updatedQueue: TItem[]) => Promise<void> | void;
+  onQueueChange?: (nextQueue: TItem[]) => void;
+  sendItem: (item: TItem) => Promise<void>;
+  onItemSent?: (item: TItem, updatedQueue: TItem[]) => Promise<void> | void;
+  onItemFailed: (
+    queue: TItem[],
+    item: TItem,
+    error: unknown
+  ) => Promise<TItem[]> | TItem[];
+  onGateInvalidated: (error: unknown) => void;
+}
+
+export interface RunOutboxFlushBatchResult<TItem extends OutboxFlushBatchItem> {
+  queue: TItem[];
+  sentCount: number;
+  abortedByGateInvalidation: boolean;
+}
+
+/**
+ * Mengeksekusi flush outbox FIFO dengan fail-closed gate invalidation guard:
+ * - Segera menghentikan loop pada item pertama yang ditolak oleh otoritas perangkat/trust.
+ * - Tidak pernah menghapus ciphertext outbox atau mencoba item berikutnya setelah invalidasi.
+ */
+export async function runOutboxFlushBatch<TItem extends OutboxFlushBatchItem>(
+  params: RunOutboxFlushBatchParams<TItem>
+): Promise<RunOutboxFlushBatchResult<TItem>> {
+  const manualSet: ReadonlySet<string> | null =
+    params.manualTargetUuids === undefined
+      ? null
+      : params.manualTargetUuids instanceof Set
+        ? params.manualTargetUuids
+        : new Set(params.manualTargetUuids);
+
+  const isAllowedByBaseMode = (item: TItem): boolean => {
+    if (manualSet !== null) {
+      return (
+        manualSet.has(item.clientMessageUuid) &&
+        (item.status === 'FAILED' || item.status === 'QUEUED')
+      );
+    }
+    return item.status === 'QUEUED';
+  };
+
+  const eligible = params.queue.filter(
+    (item) =>
+      isAllowedByBaseMode(item) && (params.isItemEligible ? params.isItemEligible(item) : true)
+  );
+
+  let currentQueue = [...params.queue] as TItem[];
+  let sentCount = 0;
+
+  for (const item of eligible) {
+    if (params.isAborted?.()) {
+      break;
+    }
+
+    currentQueue = currentQueue.map((q) =>
+      q.clientMessageUuid === item.clientMessageUuid
+        ? ({ ...q, status: 'SENDING' } as TItem)
+        : q
+    );
+    await params.onItemSending?.(item, currentQueue);
+    params.onQueueChange?.(currentQueue);
+
+    try {
+      await params.sendItem(item);
+      sentCount += 1;
+      currentQueue = currentQueue.filter(
+        (q) => q.clientMessageUuid !== item.clientMessageUuid
+      );
+      params.onQueueChange?.(currentQueue);
+      await params.onItemSent?.(item, currentQueue);
+    } catch (err: unknown) {
+      currentQueue = await params.onItemFailed(currentQueue, item, err);
+      params.onQueueChange?.(currentQueue);
+
+      const errStatus = extractHttpStatus(err) ?? extractHttpStatus((err as any)?.cause);
+      const errCode = extractHttpErrorCode(err) ?? extractHttpErrorCode((err as any)?.cause);
+      if (isGateInvalidatingError({ status: errStatus, errorCode: errCode })) {
+        params.onGateInvalidated(err);
+        return {
+          queue: currentQueue,
+          sentCount,
+          abortedByGateInvalidation: true,
+        };
+      }
+    }
+  }
+
+  return {
+    queue: currentQueue,
+    sentCount,
+    abortedByGateInvalidation: false,
   };
 }
 

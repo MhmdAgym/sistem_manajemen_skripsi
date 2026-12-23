@@ -81,6 +81,7 @@ export interface UploadAttachmentParams {
   preDerivedCekBytes?: Uint8Array;
   onProgress?: (progress: { chunkIndex: number; totalChunks: number; percent: number }) => void;
   maxRetriesPerChunk?: number;
+  signal?: AbortSignal;
 }
 
 export interface UploadAttachmentResult {
@@ -249,7 +250,12 @@ export class BchatAttachmentCoordinator {
       preDerivedCekBytes,
       onProgress,
       maxRetriesPerChunk = 2,
+      signal,
     } = params;
+
+    if (signal?.aborted) {
+      throw new AttachmentUploadError('UPLOAD_CANCELLED', 'Unggahan lampiran dibatalkan oleh pengguna.');
+    }
 
     // 1. Validasi Kuota Berkas
     validateAttachmentQuotas([{ size: fileBytes.length }]);
@@ -313,6 +319,9 @@ export class BchatAttachmentCoordinator {
 
     // 6. Enkripsi dan Unggah Tiap Chunk
     for (let i = 0; i < meta.totalChunks; i++) {
+      if (signal?.aborted) {
+        throw new AttachmentUploadError('UPLOAD_CANCELLED', 'Unggahan lampiran dibatalkan oleh pengguna.');
+      }
       const chunkPt = plaintextChunks[i];
       const nonce = constructNonce(sessionSalt, i);
       const aad = serializeAad({

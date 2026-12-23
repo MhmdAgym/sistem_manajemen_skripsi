@@ -40,6 +40,16 @@ import {
   X,
   Smartphone,
   History,
+  Search,
+  Settings,
+  Reply,
+  Pencil,
+  Trash2,
+  Copy,
+  CheckSquare,
+  ExternalLink,
+  Eye,
+  VolumeX,
 } from 'lucide-react';
 import { useAuth } from '@/hooks/auth';
 import {
@@ -47,11 +57,18 @@ import {
   fetchRoomDetail,
   getDeviceStatus,
   fetchPendingCommits,
+  abortPendingCommitRelay,
+  markEvictionFallback,
+  fetchMessages,
+  reopenArchivedRoom,
+  submitMessageReceipts,
+  fetchBchatServiceStatus,
   BchatApiError,
 } from '@/lib/bchat/api/bchat-api-client';
 import type {
   BchatRoomSummary,
   BchatRoomDetail,
+  BchatCommitItem,
 } from '@/lib/bchat/api/bchat-api-types';
 import {
   createBchatWorkerClient,
@@ -62,6 +79,23 @@ import {
   resolveActiveLocalDeviceForUser,
 } from '@/lib/bchat/device/bchat-device-registration';
 import {
+  evaluateKeyPackageGateProof,
+  isGateInvalidatingError,
+  resolveEmbeddedGateState,
+  resolveOnDeviceReadyDecision,
+  resolveOnPairingApprovedDecision,
+  resolveRoomDiscoveryFailureDecision,
+  runGuardedRoomDiscovery,
+  runInitialGateCheckFlow,
+  type BchatDeviceReadyMeta,
+  type BchatGateDecision,
+  type BchatOnboardingGateState,
+} from '@/lib/bchat/device/bchat-onboarding-gate';
+import {
+  reconcileDeviceKeyPackages,
+  type DeviceKeyPackageReconciliationSummary,
+} from '@/lib/bchat/keypackage/bchat-keypackage-service';
+import {
   publishWelcomeHandshakeFlow,
   fetchChallengeAndAckHandshakeFlow,
   initiateNextSessionHandshakeFlow,
@@ -69,11 +103,13 @@ import {
   evaluateActiveRoomFoundState,
   shouldPollIncomingHistoryTransfers,
   checkAndInitiateMultiDeviceCommitRelayFlow,
+  fetchMultiDeviceReadOnlyDiagnostics,
   initiateRemoveDeviceCommitRelayFlow,
   processPendingCommitRelayFlow,
   recoverActiveWelcomeFlow,
   syncSubsequentCommitsFlow,
   BchatHandshakeCoordinatorError,
+  type MultiDeviceReadOnlyDiagnostics,
 } from '@/lib/bchat/handshake/bchat-handshake-coordinator';
 import type {
   GetRoomOutboxPayload,
@@ -82,6 +118,7 @@ import type {
 } from '@/lib/bchat/bchat-poc-types';
 import {
   sendApplicationMessageFlow,
+  runOutboxFlushBatch,
   getGroupStateCursor,
   updateGroupStateCursor,
   loadEncryptedHistory,
@@ -93,10 +130,12 @@ import {
 import {
   BchatRealtimeSubscriber,
   mapSubscriptionStateToConnectionStatus,
+  shouldFlushOfflineOutbox,
   shouldRunMessageSyncFallback,
   MESSAGE_SYNC_FALLBACK_INTERVAL_MS,
   type SubscriptionState,
   type BchatRecoveryState,
+  type BchatRealtimeGateFailure,
 } from '@/lib/bchat/message/bchat-realtime-listener';
 import {
   idbGet,
@@ -113,6 +152,8 @@ import { BchatDeviceOnboarding } from '@/components/bchat/BchatDeviceOnboarding'
 import { BchatDeviceManagementModal } from '@/components/bchat/BchatDeviceManagementModal';
 import { BchatDevicePairingGate } from '@/components/bchat/BchatDevicePairingGate';
 import { BchatHistoryTransferModal } from '@/components/bchat/BchatHistoryTransferModal';
+import { BchatPdfPreviewModal } from '@/components/bchat/BchatPdfPreviewModal';
+import { BchatExtrasPanelModal, type ExtrasTabId } from '@/components/bchat/BchatExtrasPanelModal';
 import {
   fetchPendingHistoryTransfers,
   type BchatHistoryTransferData,
@@ -125,18 +166,150 @@ import {
   type BchatAttachmentItemManifest,
   type BchatAttachmentManifest,
 } from '@/lib/bchat/attachment';
+import { validateBchatAttachmentBinary } from '@/lib/bchat/attachment/bchat-file-validator';
+import { runSequentialDownloadQueue } from '@/lib/bchat/attachment/bchat-download-queue';
+import {
+  applyMessageTimelineTransform,
+  encodeChatInnerPayload,
+  encodeEditControlPayload,
+  encodeDeleteControlPayload,
+  formatChatDateDivider,
+  formatMultiSelectCopyText,
+  formatWelcomeStageNotice,
+  getCalendarDayKey,
+  isWithinEditWindow,
+  shouldGroupConsecutiveMessages,
+  type BchatReplyRef,
+  type RenderedTimelineMessage,
+} from '@/lib/bchat/message/bchat-message-payload';
+import {
+  extractFirstSafeUrl,
+  fetchClientLinkPreviewBestEffort,
+  splitTextIntoSegments,
+} from '@/lib/bchat/message/bchat-link-preview';
+import {
+  applyOutboxBatchTransition,
+  applyOutboxFailure,
+  buildOfflineOutboxStorageKey,
+  computeOutboxAutoSchedulePlan,
+  createOfflineOutboxEntry,
+  createSerializedOutboxPersistenceExecutor,
+  loadOfflineOutboxList,
+  normalizeOutboxStatusForDurability,
+  normalizeRestoredOutboxItems,
+  pruneOutboxCooldownMap,
+  reconstructOutboxCooldownMap,
+  recordOutboxItemCooldown,
+  selectAutoEligibleOutboxUuids,
+  selectManualTargetOutboxUuids,
+  shouldAcceptOutboxTimerFire,
+  type OfflineOutboxItem,
+} from '@/lib/bchat/message/bchat-offline-outbox';
+import {
+  loadEncryptedLocalDraft,
+  removeEncryptedLocalDraft,
+  saveEncryptedLocalDraft,
+} from '@/lib/bchat/storage/bchat-local-drafts';
+import {
+  buildSafeGenericNotificationBody,
+  getTextSizeCssClass,
+  isRoomCurrentlyMuted,
+  loadBchatUiPreferences,
+  loadRoomScrollOffset,
+  resolveIncomingMessageUiEffects,
+  saveBchatUiPreferences,
+  saveRoomScrollOffset,
+  type BchatNotificationSettings,
+} from '@/lib/bchat/preferences/bchat-ui-preferences';
 
 // -----------------------------------------------------------------------------
 // ONBOARDING GATE TYPE
 // -----------------------------------------------------------------------------
 
-type OnboardingGate = 'PENDING' | 'ONBOARDING' | 'PAIRING' | 'PASSED';
+type OnboardingGate = 'PENDING' | BchatOnboardingGateState;
 
 // -----------------------------------------------------------------------------
 // KONSTANTA & REGEX
 // -----------------------------------------------------------------------------
 
 const CANONICAL_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function extractGateFailureInput(err: unknown): {
+  status?: number;
+  errorCode?: string;
+  message?: string;
+} | null {
+  if (!err || typeof err !== 'object') return null;
+
+  const rootObj = err as {
+    errorCode?: unknown;
+    cause?: unknown;
+    originalError?: unknown;
+  };
+  const outerErrorCode =
+    typeof rootObj.errorCode === 'string' && rootObj.errorCode.trim()
+      ? rootObj.errorCode.trim().toUpperCase()
+      : undefined;
+
+  const inspectCandidate = (
+    candidate: unknown,
+    isNestedFromPartnerKpFetch: boolean
+  ): { status?: number; errorCode?: string; message?: string } | null => {
+    if (!candidate || typeof candidate !== 'object') return null;
+    const obj = candidate as {
+      status?: unknown;
+      httpStatus?: unknown;
+      errorCode?: unknown;
+      message?: unknown;
+      response?: { status?: unknown; data?: { error_code?: unknown; message?: unknown } };
+      data?: { error_code?: unknown; message?: unknown };
+    };
+    const status =
+      typeof obj.status === 'number'
+        ? obj.status
+        : typeof obj.httpStatus === 'number'
+          ? obj.httpStatus
+          : typeof obj.response?.status === 'number'
+            ? obj.response.status
+            : undefined;
+    const rawCode =
+      typeof obj.errorCode === 'string'
+        ? obj.errorCode
+        : typeof obj.response?.data?.error_code === 'string'
+          ? obj.response.data.error_code
+          : typeof obj.data?.error_code === 'string'
+            ? obj.data.error_code
+            : undefined;
+    const errorCode = rawCode && rawCode.trim() ? rawCode.trim().toUpperCase() : undefined;
+    const message =
+      typeof obj.message === 'string' && obj.message.trim()
+        ? obj.message.trim()
+        : typeof obj.response?.data?.message === 'string' && obj.response.data.message.trim()
+          ? obj.response.data.message.trim()
+          : typeof obj.data?.message === 'string' && obj.data.message.trim()
+            ? obj.data.message.trim()
+            : undefined;
+
+    if (
+      isNestedFromPartnerKpFetch &&
+      (errorCode === 'KEY_PACKAGE_UNAVAILABLE' || errorCode === 'NO_KEY_PACKAGE_AVAILABLE')
+    ) {
+      return null;
+    }
+
+    if (isGateInvalidatingError({ status, errorCode, message })) {
+      return { status, errorCode, message };
+    }
+    return null;
+  };
+
+  const isPartnerKpFetch = outerErrorCode === 'FETCH_PARTNER_KEY_PACKAGE_FAILED';
+  return (
+    inspectCandidate(err, false) ??
+    inspectCandidate(rootObj.originalError, isPartnerKpFetch) ??
+    inspectCandidate(rootObj.cause, isPartnerKpFetch)
+  );
+}
 
 // -----------------------------------------------------------------------------
 // FORMATTER WAKTU
@@ -164,6 +337,10 @@ export interface BchatProposalChatProps {
   preloadedRooms?: BchatRoomSummary[];
   preloadedDeviceUuid?: string | null;
   hideSwitchRoomButton?: boolean;
+  onEmbeddedGateInvalidated?: (
+    decision: BchatGateDecision,
+    invalidatedDeviceUuid?: string | null
+  ) => void;
 }
 
 export function BchatProposalChat({
@@ -173,6 +350,7 @@ export function BchatProposalChat({
   preloadedRooms,
   preloadedDeviceUuid = null,
   hideSwitchRoomButton = false,
+  onEmbeddedGateInvalidated,
 }: BchatProposalChatProps) {
   const router = useRouter();
   const { user } = useAuth({ middleware: 'auth' });
@@ -184,11 +362,22 @@ export function BchatProposalChat({
   preloadedRoomsRef.current = preloadedRooms;
   const preloadedDeviceUuidRef = useRef(preloadedDeviceUuid);
   preloadedDeviceUuidRef.current = preloadedDeviceUuid;
+  const onEmbeddedGateInvalidatedRef = useRef(onEmbeddedGateInvalidated);
+  onEmbeddedGateInvalidatedRef.current = onEmbeddedGateInvalidated;
 
-  // Onboarding Gate (jika sudah lulus di Inbox parent, langsung PASSED)
+  // Onboarding Gate (mode embedded bergantung pada parent Inbox; mode standalone fail-closed mulai CHECKING)
   const [onboardingGate, setOnboardingGate] = useState<OnboardingGate>(
-    embeddedInInbox && preloadedDeviceUuid ? 'PASSED' : 'ONBOARDING'
+    embeddedInInbox ? (preloadedDeviceUuid ? 'PASSED' : 'PENDING') : 'CHECKING'
   );
+  const onboardingGateRef = useRef<OnboardingGate>(onboardingGate);
+  onboardingGateRef.current = onboardingGate;
+  const [gateError, setGateError] = useState<string | null>(null);
+  const standaloneGateCheckSeqRef = useRef<number>(0);
+  const standaloneProcessedReadyRef = useRef<string | null>(null);
+  const standaloneIsVerifyingReadyRef = useRef<boolean>(false);
+  const standalonePairingLoopCountRef = useRef<number>(0);
+  const standalonePairingApprovedCountRef = useRef<number>(0);
+  const standaloneKeyPackageLoopCountRef = useRef<number>(0);
 
   // State Multi-Room Selection (Proposal & Skripsi)
   const [selectedRoomUuid, setSelectedRoomUuid] = useState<string | null>(initialRoomUuid || null);
@@ -198,9 +387,13 @@ export function BchatProposalChat({
 
   // State Room & Kredensial
   const [deviceUuid, setDeviceUuid] = useState<string | null>(preloadedDeviceUuid || null);
+  const deviceUuidRef = useRef<string | null>(deviceUuid);
+  deviceUuidRef.current = deviceUuid;
   const [isDeviceModalOpen, setIsDeviceModalOpen] = useState<boolean>(false);
   const [roomSummary, setRoomSummary] = useState<BchatRoomSummary | null>(null);
   const [roomDetail, setRoomDetail] = useState<BchatRoomDetail | null>(null);
+  const roomSummaryRef = useRef<BchatRoomSummary | null>(null);
+  roomSummaryRef.current = roomSummary;
   const activeRoomUuidRef = useRef<string | null>(null);
   activeRoomUuidRef.current = roomSummary?.room_uuid ? roomSummary.room_uuid.toLowerCase() : null;
 
@@ -213,6 +406,57 @@ export function BchatProposalChat({
   const [inputText, setInputText] = useState('');
   const [sendingSessionMap, setSendingSessionMap] = useState<Record<number, boolean>>({});
   const [sendError, setSendError] = useState<string | null>(null);
+
+  // State UX Pesan: Draft, Offline Outbox, Reply, Edit, Delete, Multi-Select, Read/Typing, Search/PDF
+  const [offlineOutbox, setOfflineOutbox] = useState<OfflineOutboxItem[]>([]);
+  const offlineOutboxRef = useRef<OfflineOutboxItem[]>([]);
+  const queueRevisionRef = useRef<number>(0);
+  const uiQueueRevisionRef = useRef<number>(0);
+  const offlineFlushingRef = useRef<boolean>(false);
+  const outboxCooldownMapRef = useRef<Map<string, number>>(new Map());
+  const outboxRetryTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const outboxTimerTokenRef = useRef<number>(0);
+  const pendingManualRetryUuidsRef = useRef<Set<string>>(new Set());
+  const outboxPersistExecutorRef = useRef(createSerializedOutboxPersistenceExecutor());
+  const activeOutboxSessionContextRef = useRef<{
+    sessionId: number;
+    userId: number;
+    deviceUuid: string;
+    roomUuid: string;
+    storageKey: string;
+    keyGen: number;
+  } | null>(null);
+  const [outboxScheduleTick, setOutboxScheduleTick] = useState<number>(0);
+  const [draftStatusText, setDraftStatusText] = useState<string | null>(null);
+  const [replyTarget, setReplyTarget] = useState<BchatReplyRef | null>(null);
+  const [editingTarget, setEditingTarget] = useState<RenderedTimelineMessage | null>(null);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<RenderedTimelineMessage | null>(null);
+  const [isMultiSelectMode, setIsMultiSelectMode] = useState<boolean>(false);
+  const [selectedMsgUuids, setSelectedMsgUuids] = useState<Set<string>>(new Set());
+  const [expandedLongMsgUuids, setExpandedLongMsgUuids] = useState<Set<string>>(new Set());
+  const [partnerTyping, setPartnerTyping] = useState<boolean>(false);
+  const partnerTypingTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const typingThrottleRef = useRef<number>(0);
+  const [partnerOnline, setPartnerOnline] = useState<boolean>(false);
+  const [unreadNewBelowCount, setUnreadNewBelowCount] = useState<number>(0);
+  const [firstUnreadSeq, setFirstUnreadSeq] = useState<number | null>(null);
+  const [isLoadingOlder, setIsLoadingOlder] = useState<boolean>(false);
+  const [hasMoreOlder, setHasMoreOlder] = useState<boolean>(true);
+  const [highlightedMsgUuid, setHighlightedMsgUuid] = useState<string | null>(null);
+  const [externalLinkConfirmUrl, setExternalLinkConfirmUrl] = useState<string | null>(null);
+  const [showReopenConfirm, setShowReopenConfirm] = useState<boolean>(false);
+  const [isReopeningRoom, setIsReopeningRoom] = useState<boolean>(false);
+  const [serviceStatusBanner, setServiceStatusBanner] = useState<'NORMAL' | 'MAINTENANCE' | 'DEGRADED'>('NORMAL');
+  const [inAppToastMsg, setInAppToastMsg] = useState<{ title: string; body: string } | null>(null);
+  const [uiPrefs, setUiPrefs] = useState<BchatNotificationSettings>(() => loadBchatUiPreferences());
+  const [extrasModalOpen, setExtrasModalOpen] = useState<boolean>(false);
+  const [extrasInitialTab, setExtrasInitialTab] = useState<ExtrasTabId>('search');
+  const [roomMuteOverride, setRoomMuteOverride] = useState<{ is_permanent: boolean; muted_until: string | null } | null | undefined>(undefined);
+  const [pdfPreviewState, setPdfPreviewState] = useState<{ attachmentUuid: string; fileName: string; blobUrl: string } | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const [isVerifyingDownloadFile, setIsVerifyingDownloadFile] = useState<boolean>(false);
+  const receiptMaxSentSeqRef = useRef<number>(0);
+  const showScrollBottomRef = useRef<boolean>(false);
 
   // State Lampiran E2EE (Stage 4)
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
@@ -242,6 +486,7 @@ export function BchatProposalChat({
     'INITIALIZING' | 'CONNECTED' | 'RECONNECTING' | 'OFFLINE' | 'ERROR'
   >('INITIALIZING');
   const [statusDetail, setStatusDetail] = useState<string>('Menyiapkan sesi E2EE...');
+  const [isSubscriberReadyForFlush, setIsSubscriberReadyForFlush] = useState<boolean>(false);
   const [initError, setInitError] = useState<string | null>(null);
   const [recoveryState, setRecoveryState] = useState<BchatRecoveryState | null>(null);
   const [isRetryingRecovery, setIsRetryingRecovery] = useState<boolean>(false);
@@ -263,9 +508,15 @@ export function BchatProposalChat({
   } | null>(null);
   const [hasLocalGroupState, setHasLocalGroupState] = useState<boolean>(false);
   const hasLocalGroupStateRef = useRef<boolean>(false);
+  const [readOnlyDiagnostics, setReadOnlyDiagnostics] =
+    useState<MultiDeviceReadOnlyDiagnostics | null>(null);
   const [isRemovedFromGroup, setIsRemovedFromGroup] = useState<boolean>(false);
   const isRemovedFromGroupRef = useRef<boolean>(false);
   const [isTransitioningEpoch, setIsTransitioningEpoch] = useState<boolean>(false);
+  const [pendingTransitionCommit, setPendingTransitionCommit] = useState<BchatCommitItem | null>(null);
+  const [isAbortingTransition, setIsAbortingTransition] = useState<boolean>(false);
+  const [showAbortTransitionConfirm, setShowAbortTransitionConfirm] = useState<boolean>(false);
+  const [abortTransitionError, setAbortTransitionError] = useState<string | null>(null);
   const [sessionDivergenceInfo, setSessionDivergenceInfo] = useState<{
     reason: string;
     canInitiateNewSession: boolean;
@@ -279,6 +530,7 @@ export function BchatProposalChat({
   const [showNewSessionConfirm, setShowNewSessionConfirm] = useState<boolean>(false);
   const handshakeInProgressRef = useRef<boolean>(false);
   const pollingTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const multiDeviceRelayPollingTimerRef = useRef<NodeJS.Timeout | null>(null);
   const historyTransferPollingTimerRef = useRef<NodeJS.Timeout | null>(null);
   const historyTransferInFlightRef = useRef<boolean>(false);
   const messageSyncFallbackTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -305,12 +557,22 @@ export function BchatProposalChat({
     }
   }, []);
 
-  // Deteksi posisi scroll untuk menampilkan tombol floating scroll-down
+  // Deteksi posisi scroll untuk menampilkan tombol floating scroll-down & simpan posisi terakhir
   const handleScroll = () => {
     if (!scrollContainerRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = scrollContainerRef.current;
     const isNearBottom = scrollHeight - scrollTop - clientHeight < 120;
+    showScrollBottomRef.current = !isNearBottom;
     setShowScrollBottom(!isNearBottom);
+    if (isNearBottom) {
+      setUnreadNewBelowCount(0);
+    }
+    if (userRef.current?.id && roomSummary?.room_uuid) {
+      saveRoomScrollOffset(Number(userRef.current.id), roomSummary.room_uuid, scrollTop);
+    }
+    if (scrollTop < 48 && hasMoreOlder && !isLoadingOlder && messages.length > 0) {
+      void handleLoadOlderMessages();
+    }
   };
 
   // Sinkronkan ref status MLS GroupState lokal untuk mencegah stale closure pada subscriber
@@ -359,15 +621,94 @@ export function BchatProposalChat({
     });
   }, []);
 
+  const clearOutboxRetryTimer = useCallback(() => {
+    if (outboxRetryTimerRef.current) {
+      clearTimeout(outboxRetryTimerRef.current);
+      outboxRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const resetOutboxPresentationState = useCallback(
+    (invalidateStorageWrites = true) => {
+      outboxTimerTokenRef.current += 1;
+      clearOutboxRetryTimer();
+      outboxCooldownMapRef.current.clear();
+      pendingManualRetryUuidsRef.current.clear();
+      if (invalidateStorageWrites && activeOutboxSessionContextRef.current) {
+        outboxPersistExecutorRef.current.invalidateKeyWrites(
+          activeOutboxSessionContextRef.current.storageKey
+        );
+      }
+      activeOutboxSessionContextRef.current = null;
+      offlineOutboxRef.current = [];
+      if (isMountedRef.current) {
+        setOfflineOutbox([]);
+      }
+    },
+    [clearOutboxRetryTimer]
+  );
+
+  const commitOfflineOutboxMutation = useCallback(
+    (
+      updater: (latestQueue: OfflineOutboxItem[]) => OfflineOutboxItem[],
+      options: { durable?: boolean } = { durable: true }
+    ): OfflineOutboxItem[] => {
+      const next = updater(offlineOutboxRef.current);
+      offlineOutboxRef.current = next;
+      uiQueueRevisionRef.current += 1;
+      if (options.durable !== false) {
+        queueRevisionRef.current += 1;
+      }
+      pruneOutboxCooldownMap(next, outboxCooldownMapRef.current);
+      if (isMountedRef.current) {
+        setOfflineOutbox(next);
+      }
+      return next;
+    },
+    []
+  );
+
+  const scheduleOutboxPersistence = useCallback(() => {
+    const ctx = activeOutboxSessionContextRef.current;
+    if (!ctx) return;
+    void outboxPersistExecutorRef.current.scheduleSave({
+      userId: ctx.userId,
+      deviceUuid: ctx.deviceUuid,
+      roomUuid: ctx.roomUuid,
+      capturedGeneration: ctx.keyGen,
+      readLatestState: () => {
+        const isAuthorized =
+          isMountedRef.current &&
+          sessionIdRef.current === ctx.sessionId &&
+          activeRoomUuidRef.current === ctx.roomUuid.toLowerCase().trim() &&
+          Number(userRef.current?.id) === ctx.userId &&
+          onboardingGateRef.current !== 'ERROR' &&
+          onboardingGateRef.current !== 'ONBOARDING';
+        return {
+          items: normalizeOutboxStatusForDurability(offlineOutboxRef.current),
+          revision: queueRevisionRef.current,
+          isAuthorized,
+        };
+      },
+      onError: () => {
+        if (isMountedRef.current && sessionIdRef.current === ctx.sessionId) {
+          setSendError('Gagal menyimpan antrean pesan terenkripsi ke penyimpanan lokal.');
+        }
+      },
+    });
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      resetOutboxPresentationState(true);
       revokeComponentBlobUrls();
     };
-  }, [revokeComponentBlobUrls]);
+  }, [revokeComponentBlobUrls, resetOutboxPresentationState]);
 
   const resetRoomPresentationState = useCallback(() => {
+    resetOutboxPresentationState(true);
     setMessages([]);
     setInputText('');
     setSendError(null);
@@ -383,6 +724,7 @@ export function BchatProposalChat({
     setIncomingTransferRequest(null);
     setInitError(null);
     setRecoveryState(null);
+    setIsSubscriberReadyForFlush(false);
     setIsRetryingRecovery(false);
     setWaitingState(null);
     setIsUnrecoverableActiveRoom(false);
@@ -390,19 +732,137 @@ export function BchatProposalChat({
     setPendingWelcomeRecoveryInfo(null);
     setHasLocalGroupState(false);
     hasLocalGroupStateRef.current = false;
+    setReadOnlyDiagnostics(null);
     setIsRemovedFromGroup(false);
     isRemovedFromGroupRef.current = false;
     setIsTransitioningEpoch(false);
     isTransitioningEpochRef.current = false;
+    setPendingTransitionCommit(null);
+    setIsAbortingTransition(false);
+    setShowAbortTransitionConfirm(false);
+    setAbortTransitionError(null);
     setSessionDivergenceInfo(null);
     setIsInitiatingSession(false);
     setSessionInitError(null);
     setShowNewSessionConfirm(false);
     setShowScrollBottom(false);
+    showScrollBottomRef.current = false;
+    setUnreadNewBelowCount(0);
+    setFirstUnreadSeq(null);
+    setHasMoreOlder(true);
+    setReplyTarget(null);
+    setEditingTarget(null);
+    setDeleteConfirmTarget(null);
+    setIsMultiSelectMode(false);
+    setSelectedMsgUuids(new Set());
+    setPartnerTyping(false);
+    setPartnerOnline(false);
+    setDraftStatusText(null);
+    receiptMaxSentSeqRef.current = 0;
     hasAttemptedRecoveryRef.current = false;
     commitRelayInProgressRef.current = false;
     handshakeInProgressRef.current = false;
-  }, [revokeComponentBlobUrls]);
+  }, [revokeComponentBlobUrls, resetOutboxPresentationState]);
+
+  const teardownActiveRoomTransport = useCallback(() => {
+    sessionIdRef.current += 1;
+    resetOutboxPresentationState(true);
+    if (isMountedRef.current) {
+      setActiveSessionId(sessionIdRef.current);
+    }
+    if (pollingTimerRef.current) {
+      clearInterval(pollingTimerRef.current);
+      pollingTimerRef.current = null;
+    }
+    if (multiDeviceRelayPollingTimerRef.current) {
+      clearInterval(multiDeviceRelayPollingTimerRef.current);
+      multiDeviceRelayPollingTimerRef.current = null;
+    }
+    if (historyTransferPollingTimerRef.current) {
+      clearInterval(historyTransferPollingTimerRef.current);
+      historyTransferPollingTimerRef.current = null;
+    }
+    if (messageSyncFallbackTimerRef.current) {
+      clearInterval(messageSyncFallbackTimerRef.current);
+      messageSyncFallbackTimerRef.current = null;
+    }
+    if (subscriberRef.current) {
+      subscriberRef.current.unsubscribe();
+      subscriberRef.current = null;
+    }
+    if (workerClientRef.current) {
+      workerClientRef.current.terminate();
+      workerClientRef.current = null;
+    }
+  }, [resetOutboxPresentationState]);
+
+  // Jalur tunggal fail-closed saat perangkat/trust terinvalidasi secara deterministik selama sesi aktif/CONNECTED
+  const handleLiveGateInvalidation = useCallback(
+    (
+      failureInput: { status?: number; errorCode?: string; message?: string },
+      expectedSessionId?: number,
+      invalidatedDevUuid?: string | null
+    ) => {
+      if (!isMountedRef.current) return;
+      if (expectedSessionId !== undefined && sessionIdRef.current !== expectedSessionId) {
+        return;
+      }
+      if (onboardingGateRef.current !== 'PASSED') {
+        return;
+      }
+
+      const resolvedInvalidatedUuid = invalidatedDevUuid ?? deviceUuidRef.current;
+      const failureDecision = resolveRoomDiscoveryFailureDecision(failureInput);
+      const nextMsg =
+        failureDecision.errorMessage ||
+        'Kepercayaan atau status perangkat E2EE tidak lagi valid. Sesi dihentikan.';
+
+      teardownActiveRoomTransport();
+      handshakeInProgressRef.current = false;
+      commitRelayInProgressRef.current = false;
+      resetRoomPresentationState();
+
+      setAvailableProposalRooms([]);
+      setRoomSummary(null);
+      setRoomDetail(null);
+      setDeviceUuid(null);
+      setGateError(nextMsg);
+      setInitError(nextMsg);
+      setStatusDetail(nextMsg);
+      setConnectionStatus('ERROR');
+
+      if (!embeddedInInboxRef.current) {
+        onboardingGateRef.current = failureDecision.gate;
+        setOnboardingGate(failureDecision.gate);
+      } else {
+        const nextEmbeddedGate: OnboardingGate =
+          failureDecision.gate === 'ONBOARDING' ? 'PENDING' : 'ERROR';
+        onboardingGateRef.current = nextEmbeddedGate;
+        setOnboardingGate(nextEmbeddedGate);
+        onEmbeddedGateInvalidatedRef.current?.(failureDecision, resolvedInvalidatedUuid);
+      }
+    },
+    [teardownActiveRoomTransport, resetRoomPresentationState]
+  );
+
+  const fetchRoomDetailChecked = useCallback(
+    async (
+      targetRoomUuid: string,
+      targetDevUuid: string,
+      expectedSessionId?: number
+    ) => {
+      try {
+        return await fetchRoomDetail(targetRoomUuid, targetDevUuid);
+      } catch (err: unknown) {
+        const gateErr = extractGateFailureInput(err);
+        if (gateErr) {
+          handleLiveGateInvalidation(gateErr, expectedSessionId, targetDevUuid);
+        }
+        return null;
+      }
+    },
+    [handleLiveGateInvalidation]
+  );
 
   const initializeChatSession = useCallback(async () => {
     const currentUser = userRef.current;
@@ -441,10 +901,20 @@ export function BchatProposalChat({
       // hentikan lebih awal bila belum ada room terpilih agar tidak memanggil API/Worker.
       const effectivePreSelectedUuid = selectedRoomUuid?.trim();
       if (embeddedInInboxRef.current && !effectivePreSelectedUuid) {
-        if (preloadedDeviceUuidRef.current) {
-          setDeviceUuid(preloadedDeviceUuidRef.current);
-          setOnboardingGate('PASSED');
+        const embeddedDecision = resolveEmbeddedGateState({
+          embeddedInInbox: true,
+          preloadedDeviceUuid: preloadedDeviceUuidRef.current,
+        });
+        if (embeddedDecision.gate !== 'PASSED' || !embeddedDecision.deviceUuid) {
+          setDeviceUuid(null);
+          setOnboardingGate('PENDING');
+          setIsSelectingAdvisee(false);
+          setConnectionStatus('INITIALIZING');
+          setStatusDetail('Menunggu verifikasi perangkat dari Inbox...');
+          return;
         }
+        setDeviceUuid(embeddedDecision.deviceUuid);
+        setOnboardingGate('PASSED');
         setIsSelectingAdvisee(false);
         setConnectionStatus('CONNECTED');
         setStatusDetail('Pilih ruang bimbingan mahasiswa.');
@@ -455,8 +925,21 @@ export function BchatProposalChat({
       let activeDevUuid = preloadedDeviceUuidRef.current?.trim() || null;
       let activeList: import('@/lib/bchat/api/bchat-api-types').BchatActiveDeviceInfo[] = [];
       let eligibleSources: import('@/lib/bchat/api/bchat-api-types').BchatActiveDeviceInfo[] = [];
+      let standaloneGateDecision: BchatGateDecision | null = null;
 
-      if (activeDevUuid && embeddedInInboxRef.current) {
+      if (embeddedInInboxRef.current) {
+        const embeddedDecision = resolveEmbeddedGateState({
+          embeddedInInbox: true,
+          preloadedDeviceUuid: activeDevUuid,
+        });
+        if (embeddedDecision.gate !== 'PASSED' || !embeddedDecision.deviceUuid) {
+          setDeviceUuid(null);
+          setOnboardingGate('PENDING');
+          setConnectionStatus('INITIALIZING');
+          setStatusDetail('Menunggu verifikasi perangkat dari Inbox...');
+          return;
+        }
+        activeDevUuid = embeddedDecision.deviceUuid;
         setDeviceUuid(activeDevUuid);
         setOnboardingGate('PASSED');
         try {
@@ -476,50 +959,52 @@ export function BchatProposalChat({
           // Non-fatal: history transfer source check bersifat sekunder saat device sudah terverifikasi Inbox
         }
       } else {
-        let backendStatusAvailable = false;
-        try {
-          const devStatusRes = await getDeviceStatus();
-          if (sessionIdRef.current !== currentSessionId) return;
-          activeList =
-            devStatusRes.data.active_devices ??
-            (devStatusRes.data.active_device ? [devStatusRes.data.active_device] : []);
-          backendStatusAvailable = true;
-        } catch {
-          // Jika backend tidak terjangkau sementara, gunakan fallback resolusi lokal berbasis user_id
-        }
-
-        const localDevice = await resolveActiveLocalDeviceForUser({
-          userId: currentUser.id,
-          backendActiveDeviceUuids: backendStatusAvailable
-            ? activeList.map((d) => d.device_uuid)
-            : undefined,
+        const gateDecision = await runInitialGateCheckFlow({
+          getActiveDevices: async () => {
+            const devStatusRes = await getDeviceStatus();
+            activeList =
+              devStatusRes.data.active_devices ??
+              (devStatusRes.data.active_device ? [devStatusRes.data.active_device] : []);
+            return activeList;
+          },
+          resolveLocalDeviceUuid: async (backendActiveDeviceUuids) => {
+            const localDevice = await resolveActiveLocalDeviceForUser({
+              userId: currentUser.id,
+              backendActiveDeviceUuids,
+            });
+            return localDevice?.deviceUuid ?? null;
+          },
+          reconcileKeyPackages: (devUuid) => reconcileDeviceKeyPackages(devUuid),
+          isStale: () => sessionIdRef.current !== currentSessionId,
         });
-        if (sessionIdRef.current !== currentSessionId) return;
+        if (!gateDecision) return;
 
-        if (!localDevice) {
-          // Perangkat belum terdaftar untuk akun ini — alihkan ke onboarding gate
-          setOnboardingGate('ONBOARDING');
+        if (
+          gateDecision.gate !== 'PASSED' ||
+          !gateDecision.canLoadRoomsMetadata ||
+          !gateDecision.deviceUuid
+        ) {
+          if (gateDecision.gate === 'ONBOARDING' || gateDecision.gate === 'KEY_PACKAGE_REQUIRED') {
+            standaloneProcessedReadyRef.current = null;
+          }
+          setAvailableProposalRooms([]);
+          setDeviceUuid(
+            gateDecision.gate === 'PAIRING' || gateDecision.gate === 'KEY_PACKAGE_REQUIRED'
+              ? gateDecision.deviceUuid
+              : null
+          );
+          setGateError(gateDecision.errorMessage);
+          setOnboardingGate(gateDecision.gate);
+          if (gateDecision.gate === 'ERROR') {
+            setInitError(gateDecision.errorMessage);
+            setConnectionStatus('ERROR');
+          }
           return;
         }
-        activeDevUuid = localDevice.deviceUuid;
+
+        standaloneGateDecision = gateDecision;
+        activeDevUuid = gateDecision.deviceUuid;
         setDeviceUuid(activeDevUuid);
-
-        // 1b. Verifikasi kecocokan eksak & status kepercayaan perangkat aktif di backend (tanpa fallback UUID lain)
-        if (backendStatusAvailable) {
-          const matched = activeList.find(
-            (d) => d.device_uuid.toLowerCase() === activeDevUuid!.toLowerCase()
-          );
-
-          if (!matched) {
-            setOnboardingGate('ONBOARDING');
-            return;
-          }
-
-          if (matched.is_trusted === false) {
-            setOnboardingGate('PAIRING');
-            return;
-          }
-        }
 
         eligibleSources = activeList.filter(
           (d) =>
@@ -532,16 +1017,57 @@ export function BchatProposalChat({
         setOnboardingGate('PASSED');
       }
 
-      // 2. Ambil Daftar Room B-CHAT dari cache Inbox atau REST API
+      // 2. Ambil Daftar Room B-CHAT dari cache Inbox atau REST API (terlindungi gate PASSED)
       let allRooms: BchatRoomSummary[];
       const cachedRooms = preloadedRoomsRef.current;
       if (embeddedInInboxRef.current && Array.isArray(cachedRooms) && cachedRooms.length > 0) {
         allRooms = cachedRooms;
       } else {
         setStatusDetail('Mengambil data ruang bimbingan...');
-        const roomsRes = await fetchRooms(activeDevUuid);
-        if (sessionIdRef.current !== currentSessionId) return;
-        allRooms = roomsRes.data || [];
+        const effectiveGateDecision: BchatGateDecision = embeddedInInboxRef.current
+          ? resolveEmbeddedGateState({
+              embeddedInInbox: true,
+              preloadedDeviceUuid: activeDevUuid,
+            })
+          : standaloneGateDecision ?? {
+              gate: 'ERROR',
+              deviceUuid: null,
+              canLoadRoomsMetadata: false,
+              errorMessage: 'Gate kesiapan perangkat tidak valid.',
+            };
+
+        const discovery = await runGuardedRoomDiscovery({
+          gateDecision: effectiveGateDecision,
+          fetchRooms,
+          isStale: () => sessionIdRef.current !== currentSessionId,
+        });
+        if (discovery.status === 'STALE') {
+          return;
+        }
+        if (discovery.status === 'FAILED') {
+          setAvailableProposalRooms([]);
+          if (!embeddedInInboxRef.current) {
+            setDeviceUuid(discovery.failureDecision.deviceUuid);
+            setGateError(discovery.failureDecision.errorMessage);
+            setOnboardingGate(discovery.failureDecision.gate);
+          } else {
+            setDeviceUuid(null);
+            setGateError(discovery.failureDecision.errorMessage);
+            setOnboardingGate(
+              discovery.failureDecision.gate === 'ONBOARDING' ? 'PENDING' : 'ERROR'
+            );
+            if (isMountedRef.current && sessionIdRef.current === currentSessionId) {
+              onEmbeddedGateInvalidatedRef.current?.(
+                discovery.failureDecision,
+                activeDevUuid
+              );
+            }
+          }
+          setInitError(discovery.failureDecision.errorMessage || 'Gagal memuat daftar ruang bimbingan.');
+          setConnectionStatus('ERROR');
+          return;
+        }
+        allRooms = discovery.data.data || [];
       }
       const supportedRooms = allRooms.filter((r) => {
         const normalizedStage = (r.tahap || '').trim().toLowerCase();
@@ -635,6 +1161,7 @@ export function BchatProposalChat({
         }
       }
 
+      activeRoomUuidRef.current = targetRoom.room_uuid.toLowerCase();
       setRoomSummary(targetRoom);
       const roomUuid = targetRoom.room_uuid;
 
@@ -644,10 +1171,26 @@ export function BchatProposalChat({
       try {
         detailRes = await fetchRoomDetail(roomUuid, activeDevUuid);
       } catch (apiErr: any) {
-        if (sessionIdRef.current !== currentSessionId) return;
+        if (!isMountedRef.current || sessionIdRef.current !== currentSessionId) return;
+        if (isGateInvalidatingError(apiErr)) {
+          const failureDecision = resolveRoomDiscoveryFailureDecision(apiErr);
+          setAvailableProposalRooms([]);
+          setRoomSummary(null);
+          setRoomDetail(null);
+          setDeviceUuid(failureDecision.deviceUuid);
+          setGateError(failureDecision.errorMessage);
+          if (!embeddedInInboxRef.current) {
+            setOnboardingGate(failureDecision.gate);
+          } else {
+            setOnboardingGate(
+              failureDecision.gate === 'ONBOARDING' ? 'PENDING' : 'ERROR'
+            );
+            onEmbeddedGateInvalidatedRef.current?.(failureDecision, activeDevUuid);
+          }
+        }
         setConnectionStatus('ERROR');
         if (apiErr?.status === 403 || apiErr?.errorCode === 'FORBIDDEN' || apiErr?.message?.includes('403')) {
-          setInitError('Akses ditolak. Anda tidak memiliki otorisasi untuk mengakses ruang bimbingan mahasiswa ini.');
+          setInitError(apiErr?.message || 'Akses ditolak. Anda tidak memiliki otorisasi untuk mengakses ruang bimbingan ini.');
         } else if (apiErr?.status === 404 || apiErr?.errorCode === 'NOT_FOUND' || apiErr?.message?.includes('404')) {
           setInitError('Ruang obrolan tidak ditemukan atau telah ditutup.');
         } else {
@@ -764,8 +1307,11 @@ export function BchatProposalChat({
               }
               initializeChatSession();
             }
-          } catch {
-            // Abaikan kegagalan jaringan saat polling background
+          } catch (pollErr: unknown) {
+            const gateErr = extractGateFailureInput(pollErr);
+            if (gateErr) {
+              handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+            }
           }
         }, 5000);
       };
@@ -829,6 +1375,11 @@ export function BchatProposalChat({
             }
           } catch (pubErr: any) {
             if (sessionIdRef.current !== currentSessionId) return;
+            const gateErr = extractGateFailureInput(pubErr);
+            if (gateErr) {
+              handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+              return;
+            }
             let errMsg = 'Gagal mempublikasikan jabat tangan aman.';
             if (pubErr instanceof BchatHandshakeCoordinatorError) {
               if (pubErr.errorCode === 'FETCH_PARTNER_KEY_PACKAGE_FAILED') {
@@ -884,6 +1435,11 @@ export function BchatProposalChat({
             }
           } catch (ackErr: any) {
             if (sessionIdRef.current !== currentSessionId) return;
+            const gateErr = extractGateFailureInput(ackErr);
+            if (gateErr) {
+              handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+              return;
+            }
             let errMsg = 'Gagal memproses konfirmasi jabat tangan aman.';
             if (ackErr instanceof BchatHandshakeCoordinatorError) {
               errMsg = ackErr.message;
@@ -939,14 +1495,57 @@ export function BchatProposalChat({
           }
           return;
         }
-      } else if (currentDetail.status !== 'ACTIVE') {
-        // Status room di luar ACTIVE dan PENDING_WELCOME_ACK (misal ARCHIVED, SUSPENDED)
+      } else if (currentDetail.status !== 'ACTIVE' && currentDetail.status !== 'ARCHIVED_READONLY') {
+        // Status room di luar ACTIVE, ARCHIVED_READONLY, dan PENDING_WELCOME_ACK (misal SUSPENDED/TERMINATED)
         setConnectionStatus('ERROR');
         setInitError(
           `Ruang obrolan berstatus ${currentDetail.status}. Percakapan tidak dapat diakses saat ini.`
         );
         return;
       }
+
+      // 6.4 Muat draf lokal terenkripsi & antrean offline outbox untuk (userId, roomUuid)
+      const outboxStorageKey = buildOfflineOutboxStorageKey(Number(currentUser.id), roomUuid);
+      await outboxPersistExecutorRef.current.waitForKeyIdle(outboxStorageKey);
+      if (sessionIdRef.current !== currentSessionId) return;
+      const outboxKeyGen = outboxPersistExecutorRef.current.bumpGeneration(outboxStorageKey);
+      outboxPersistExecutorRef.current.resetKeyTracking(outboxStorageKey);
+
+      const [restoredDraft, restoredOutbox] = await Promise.all([
+        loadEncryptedLocalDraft(Number(currentUser.id), activeDevUuid, roomUuid).catch(() => null),
+        loadOfflineOutboxList(Number(currentUser.id), activeDevUuid, roomUuid).catch(() => []),
+      ]);
+      if (sessionIdRef.current !== currentSessionId) return;
+      if (restoredDraft) {
+        setInputText(restoredDraft.text);
+        if (restoredDraft.replyTo) setReplyTarget(restoredDraft.replyTo);
+        setDraftStatusText('Draf dipulihkan');
+      } else {
+        setInputText('');
+      }
+      const normalizedRestoredOutbox = normalizeRestoredOutboxItems(restoredOutbox);
+      outboxCooldownMapRef.current = reconstructOutboxCooldownMap(
+        normalizedRestoredOutbox,
+        Date.now()
+      );
+      activeOutboxSessionContextRef.current = {
+        sessionId: currentSessionId,
+        userId: Number(currentUser.id),
+        deviceUuid: activeDevUuid,
+        roomUuid,
+        storageKey: outboxStorageKey,
+        keyGen: outboxKeyGen,
+      };
+      commitOfflineOutboxMutation(() => normalizedRestoredOutbox, { durable: false });
+
+      // 6.4b Ambil status layanan B-CHAT non-blocking
+      fetchBchatServiceStatus()
+        .then((st) => {
+          if (sessionIdRef.current === currentSessionId && st?.data?.service_status) {
+            setServiceStatusBanner(st.data.service_status);
+          }
+        })
+        .catch(() => {});
 
       // 6.5 Muat Riwayat Pesan Terenkripsi dari IndexedDB Lokal (jika ada)
       setStatusDetail('Memeriksa riwayat pesan lokal...');
@@ -1143,12 +1742,13 @@ export function BchatProposalChat({
                 { fencing, activeSessionUuid: currentDetail.active_session?.session_uuid, userId: Number(currentUser.id) }
               );
               if (relayRes.processed) {
-                const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                const refreshed = await fetchRoomDetailChecked(roomUuid, activeDevUuid, currentSessionId);
                 if (refreshed?.data && sessionIdRef.current === currentSessionId) {
                   currentDetail = refreshed.data;
                   setRoomDetail(currentDetail);
                   activeSessionUuid = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
                 }
+                if (sessionIdRef.current !== currentSessionId) return;
                 restoreRes = await workerClient.restoreGroupState({
                   roomUuid,
                   deviceUuid: activeDevUuid,
@@ -1169,12 +1769,13 @@ export function BchatProposalChat({
                 }
               );
               if (recRes.recovered) {
-                const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                const refreshed = await fetchRoomDetailChecked(roomUuid, activeDevUuid, currentSessionId);
                 if (refreshed?.data && sessionIdRef.current === currentSessionId) {
                   currentDetail = refreshed.data;
                   setRoomDetail(currentDetail);
                   activeSessionUuid = currentDetail.active_session?.session_uuid?.toLowerCase() ?? null;
                 }
+                if (sessionIdRef.current !== currentSessionId) return;
                 restoreRes = await workerClient.restoreGroupState({
                   roomUuid,
                   deviceUuid: activeDevUuid,
@@ -1185,6 +1786,11 @@ export function BchatProposalChat({
               }
             }
           } catch (relayCheckErr: any) {
+            const gateErr = extractGateFailureInput(relayCheckErr);
+            if (gateErr) {
+              handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+              return;
+            }
             console.warn('[B-CHAT] Pemeriksaan Welcome Commit Relay lintas sesi:', relayCheckErr?.message);
           }
         }
@@ -1216,11 +1822,12 @@ export function BchatProposalChat({
             );
             if (syncRes.synced && syncRes.finalEpoch === updatedServerEpoch) {
               localEpoch = syncRes.finalEpoch;
-              const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+              const refreshed = await fetchRoomDetailChecked(roomUuid, activeDevUuid, currentSessionId);
               if (refreshed?.data && sessionIdRef.current === currentSessionId) {
                 currentDetail = refreshed.data;
                 setRoomDetail(currentDetail);
               }
+              if (sessionIdRef.current !== currentSessionId) return;
               restoreRes = await workerClient.restoreGroupState({
                 roomUuid,
                 deviceUuid: activeDevUuid,
@@ -1246,8 +1853,36 @@ export function BchatProposalChat({
             setIsTransitioningEpoch(false);
           }
         } else if (!isNaN(localEpoch) && !isNaN(updatedServerEpoch) && localEpoch > updatedServerEpoch) {
-          isDiverged = true;
-          divergenceReason = `Epoch MLS lokal [${localEpoch}] melebihi epoch aktif server [${updatedServerEpoch}] (kemungkinan commit sebelumnya dibatalkan). Diperlukan sesi aman generasi baru.`;
+          // Periksa terlebih dahulu apakah ada transisi Commit PENDING_ACKS menuju localEpoch
+          // (misalnya saat perangkat pengirim Commit ADD atau penerima Welcome reload sebelum kuorum ACK lengkap).
+          let hasActiveTransitionAtLocalEpoch = false;
+          let addedSelfPending = false;
+          try {
+            const pendingCheck = await fetchPendingCommits(roomUuid, activeDevUuid, 0);
+            const matchingPending = (pendingCheck.data || []).find(
+              (c) => c.status === 'PENDING_ACKS' && parseInt(String(c.to_epoch), 10) === localEpoch
+            );
+            if (matchingPending) {
+              hasActiveTransitionAtLocalEpoch = true;
+              addedSelfPending =
+                matchingPending.added_device_uuid?.toLowerCase() === activeDevUuid.toLowerCase();
+            }
+          } catch {
+            // Biarkan fallback ke deteksi divergensi jika pemeriksaan commit gagal
+          }
+
+          if (hasActiveTransitionAtLocalEpoch) {
+            setIsTransitioningEpoch(true);
+            isTransitioningEpochRef.current = true;
+            setStatusDetail(
+              addedSelfPending
+                ? 'Welcome diproses; menunggu konfirmasi ACK perangkat lain...'
+                : 'Menunggu konfirmasi ACK perangkat lain untuk transisi epoch...'
+            );
+          } else {
+            isDiverged = true;
+            divergenceReason = `Epoch MLS lokal [${localEpoch}] melebihi epoch aktif server [${updatedServerEpoch}] (kemungkinan commit sebelumnya dibatalkan). Diperlukan sesi aman generasi baru.`;
+          }
         }
 
         if (isRemovedFromGroupRef.current) {
@@ -1257,6 +1892,30 @@ export function BchatProposalChat({
           setHasLocalGroupState(false);
           hasLocalGroupStateRef.current = false;
           setIsTransitioningEpoch(false);
+          isTransitioningEpochRef.current = false;
+          setPendingTransitionCommit(null);
+
+          // Jika ada eviksi PENDING_REMOVE_COMMIT sementara state lokal sudah divergen (mis. pasca-abort commit),
+          // alihkan eviksi ke FALLBACK_SESSION_REQUIRED agar mahasiswa dapat langsung memulai sesi aman baru.
+          const pendingRemoveWhileDiverged = (currentDetail.pending_evictions ?? []).find(
+            (ev) => ev.resolution_mode === 'PENDING_REMOVE_COMMIT'
+          );
+          if (pendingRemoveWhileDiverged) {
+            try {
+              await markEvictionFallback(roomUuid, pendingRemoveWhileDiverged.eviction_uuid, {
+                device_uuid: activeDevUuid,
+                reason: 'LOCAL_EPOCH_DIVERGED_AFTER_ABORTED_COMMIT',
+              });
+              const updated = await fetchRoomDetailChecked(roomUuid, activeDevUuid, currentSessionId);
+              if (updated?.data && sessionIdRef.current === currentSessionId) {
+                currentDetail = updated.data;
+                setRoomDetail(updated.data);
+              }
+            } catch {
+              // Abaikan jika gagal menandai fallback; pesan divergensi tetap ditampilkan
+            }
+          }
+
           setSessionDivergenceInfo({
             reason: divergenceReason,
             canInitiateNewSession: currentDetail.my_membership?.role === 'mahasiswa',
@@ -1322,17 +1981,26 @@ export function BchatProposalChat({
                       setIsTransitioningEpoch(true);
                       setStatusDetail('Mengeluarkan perangkat yang dicabut (MLS Remove Commit)...');
                     } else if (removeRes.requiresFallback) {
-                      const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                      const refreshed = await fetchRoomDetailChecked(roomUuid, activeDevUuid, currentSessionId);
                       if (refreshed?.data && sessionIdRef.current === currentSessionId) {
                         setRoomDetail(refreshed.data);
                       }
                     }
                   })
-                  .catch(() => {})
+                  .catch((removeErr: unknown) => {
+                    const gateErr = extractGateFailureInput(removeErr);
+                    if (gateErr) {
+                      handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+                    }
+                  })
                   .finally(() => {
                     commitRelayInProgressRef.current = false;
                   });
-              } else if (!currentDetail.eviction_gate?.has_blocking_eviction && !commitRelayInProgressRef.current) {
+              } else if (
+                currentDetail.status === 'ACTIVE' &&
+                !currentDetail.eviction_gate?.has_blocking_eviction &&
+                !commitRelayInProgressRef.current
+              ) {
                 // Jika tidak ada transisi berjalan & tidak ada eviksi memblokir, cek penambahan perangkat multi-device
                 commitRelayInProgressRef.current = true;
                 checkAndInitiateMultiDeviceCommitRelayFlow(
@@ -1341,12 +2009,17 @@ export function BchatProposalChat({
                   activeDevUuid,
                   { fencing, userId: Number(currentUser.id) }
                 ).then((initResult) => {
+                  if (sessionIdRef.current !== currentSessionId) return;
                   if (initResult.initiated) {
                     setIsTransitioningEpoch(true);
+                    isTransitioningEpochRef.current = true;
                     setStatusDetail('Menerbitkan transisi penambahan perangkat multi-device (MLS Commit)...');
                   }
-                }).catch((_initErr) => {
-                  // Abaikan kesalahan inisiasi jika prasyarat belum terpenuhi
+                }).catch((initErr: unknown) => {
+                  const gateErr = extractGateFailureInput(initErr);
+                  if (gateErr) {
+                    handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+                  }
                 }).finally(() => {
                   commitRelayInProgressRef.current = false;
                 });
@@ -1427,12 +2100,25 @@ export function BchatProposalChat({
 
         if (joinedViaCommitRelay) {
           // Berhasil bergabung via Welcome: lanjutkan ke pemuatan riwayat pesan & subscriber
+        } else if (currentDetail.status === 'ARCHIVED_READONLY') {
+          // Ruang arsip read-only tanpa GroupState tetap dapat dibuka & membaca riwayat terenkripsi lokal
+          setConnectionStatus('CONNECTED');
+          setHasLocalGroupState(false);
+          hasLocalGroupStateRef.current = false;
+          setStatusDetail('Ruang arsip bimbingan (hanya-baca)');
         } else if (localHistoryItems.length > 0) {
           // Jika sudah ada riwayat lokal yang diimpor, tampilkan riwayat dan aktifkan mode baca (Read-Only History)
           setConnectionStatus('CONNECTED');
           setHasLocalGroupState(false);
           hasLocalGroupStateRef.current = false;
           setStatusDetail('Riwayat obrolan aman dimuat dari penyimpanan lokal (Read-Only History)');
+          fetchMultiDeviceReadOnlyDiagnostics(roomUuid, activeDevUuid)
+            .then((diag) => {
+              if (sessionIdRef.current === currentSessionId && !hasLocalGroupStateRef.current) {
+                setReadOnlyDiagnostics(diag);
+              }
+            })
+            .catch(() => {});
           // Tetap lanjutkan inisialisasi subscriber agar multi-device realtime sync bekerja
         } else {
           // 7a. Jika ada pending_session untuk perangkat dosen (FETCH_SESSION_CHALLENGE_AND_ACK):
@@ -1481,6 +2167,11 @@ export function BchatProposalChat({
               hasLocalGroupStateRef.current = true;
             } catch (sessionAckErr: any) {
               if (sessionIdRef.current !== currentSessionId) return;
+              const gateErr = extractGateFailureInput(sessionAckErr);
+              if (gateErr) {
+                handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+                return;
+              }
               setConnectionStatus('ERROR');
               setInitError(
                 sessionAckErr?.message || 'Gagal mengonfirmasi sesi aman baru dari mahasiswa.'
@@ -1631,21 +2322,32 @@ export function BchatProposalChat({
         knownUnresolvedSequences: activeSessionTombstones,
         onSubscriptionStatusChange: (status: SubscriptionState, detail?: string) => {
           if (sessionIdRef.current !== currentSessionId) return;
+          const activeSub = subscriberRef.current;
           setConnectionStatus(mapSubscriptionStateToConnectionStatus(status));
+          setIsSubscriberReadyForFlush(Boolean(activeSub?.isReadyForOutboundFlush()));
           if (status === 'SUBSCRIBED') {
-            if (!subscriberRef.current?.getIsRecoveryRequired()) {
-              setStatusDetail(
-                hasLocalGroupStateRef.current
-                  ? 'Terhubung aman via E2EE'
-                  : 'Riwayat obrolan aman dimuat dari penyimpanan lokal (Read-Only History)'
-              );
+            if (activeSub?.getIsRecoveryRequired()) {
+              return;
             }
+            if (activeSub && !activeSub.getHasCompletedInitialReconcile()) {
+              setStatusDetail('Menyelaraskan pesan E2EE dari server...');
+              return;
+            }
+            setStatusDetail(
+              hasLocalGroupStateRef.current
+                ? 'Terhubung aman via E2EE'
+                : 'Riwayat obrolan aman dimuat dari penyimpanan lokal (Read-Only History)'
+            );
           } else if (status === 'CONNECTING') {
-            setStatusDetail(detail || 'Menghubungkan saluran real-time...');
+            setStatusDetail(detail || 'Menghubungkan & menyelaraskan saluran real-time...');
           } else if (status === 'RECONNECTING') {
             setStatusDetail(detail || 'Menghubungkan kembali ke saluran real-time...');
           } else if (status === 'ERROR') {
-            setStatusDetail(detail || 'Gangguan saluran WebSocket');
+            setStatusDetail(
+              detail ||
+                activeSub?.getLastReconcileErrorDetail() ||
+                'Sinkronisasi pesan atau saluran WebSocket terganggu'
+            );
           } else {
             setStatusDetail(detail || 'Saluran real-time terputus');
           }
@@ -1675,19 +2377,62 @@ export function BchatProposalChat({
             if (relayRes.processed) {
               if (relayRes.isComplete || relayRes.status === 'ACTIVE') {
                 setIsTransitioningEpoch(false);
+                isTransitioningEpochRef.current = false;
                 setHasLocalGroupState(true);
                 hasLocalGroupStateRef.current = true;
+                setReadOnlyDiagnostics(null);
                 setSessionDivergenceInfo(null);
-                const refreshed = await fetchRoomDetail(roomUuid, activeDevUuid).catch(() => null);
+                const refreshed = await fetchRoomDetailChecked(roomUuid, activeDevUuid, currentSessionId);
                 if (refreshed?.data && sessionIdRef.current === currentSessionId) {
                   setRoomDetail(refreshed.data);
                 }
-                if (relayRes.type === 'WELCOME_ACK') {
+                if (relayRes.type === 'WELCOME_ACK' && sessionIdRef.current === currentSessionId) {
                   initializeChatSession();
+                } else if (
+                  sessionIdRef.current === currentSessionId &&
+                  !commitRelayInProgressRef.current
+                ) {
+                  // Jika masih ada perangkat tepercaya baru lain yang perlu ditambahkan setelah transisi selesai
+                  commitRelayInProgressRef.current = true;
+                  checkAndInitiateMultiDeviceCommitRelayFlow(workerClient, roomUuid, activeDevUuid, {
+                    fencing,
+                    userId: Number(currentUser.id),
+                  })
+                    .then((nextInit) => {
+                      if (sessionIdRef.current !== currentSessionId) return;
+                      if (nextInit.initiated) {
+                        setIsTransitioningEpoch(true);
+                        isTransitioningEpochRef.current = true;
+                        setStatusDetail(
+                          'Menerbitkan transisi penambahan perangkat multi-device (MLS Commit)...'
+                        );
+                      }
+                    })
+                    .catch(() => {})
+                    .finally(() => {
+                      commitRelayInProgressRef.current = false;
+                    });
                 }
               }
             } else {
-              setIsTransitioningEpoch(false);
+              // Pastikan pengirim commit tidak mematikan status transisi lebih awal selama server masih PENDING_ACKS
+              let pendingCommitRow: BchatCommitItem | null = null;
+              if (relayRes.reason === 'NO_PENDING_COMMITS') {
+                try {
+                  const allCommitsRes = await fetchPendingCommits(roomUuid, activeDevUuid, 0);
+                  pendingCommitRow =
+                    (allCommitsRes.data || []).find((c) => c.status === 'PENDING_ACKS') ?? null;
+                } catch {
+                  pendingCommitRow = null;
+                }
+              }
+              if (pendingCommitRow) {
+                setPendingTransitionCommit(pendingCommitRow);
+              } else {
+                setIsTransitioningEpoch(false);
+                isTransitioningEpochRef.current = false;
+                setPendingTransitionCommit(null);
+              }
               if (relayRes.reason?.startsWith('LOCAL_EPOCH_MISMATCH')) {
                 setHasLocalGroupState(false);
                 hasLocalGroupStateRef.current = false;
@@ -1699,6 +2444,10 @@ export function BchatProposalChat({
             }
           } catch (_err: any) {
             setIsTransitioningEpoch(false);
+            const gateErr = extractGateFailureInput(_err);
+            if (gateErr) {
+              handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+            }
           }
         },
         onMessageDecrypted: (newMsg: DecryptedMessageItem) => {
@@ -1726,11 +2475,194 @@ export function BchatProposalChat({
             );
             return updated;
           });
-          setTimeout(() => scrollToBottom(true), 100);
+          const uiEffects = resolveIncomingMessageUiEffects({
+            contentType: newMsg.content_type,
+            isSelf: newMsg.is_self,
+            isRoomMuted: isRoomCurrentlyMuted(roomSummary?.mute ?? null),
+            showScrollBottom: showScrollBottomRef.current,
+          });
+          if (uiEffects.shouldSendDeliveredReceipt) {
+            submitMessageReceipts(
+              roomUuid,
+              { status: 'DELIVERED', message_uuids: [newMsg.message_uuid] },
+              activeDevUuid
+            ).catch((rcptErr: unknown) => {
+              const gateErr = extractGateFailureInput(rcptErr);
+              if (gateErr) {
+                handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+              }
+            });
+          }
+          if (uiEffects.shouldTriggerNotification && typeof window !== 'undefined') {
+            const notif = buildSafeGenericNotificationBody(
+              currentDetail.partner?.name || 'Mitra Bimbingan',
+              currentDetail.tahap?.toLowerCase() === 'skripsi' ? 'Skripsi' : 'Proposal'
+            );
+            if (uiPrefs.inAppToast && document.hidden === false) {
+              setInAppToastMsg(notif);
+              setTimeout(() => setInAppToastMsg(null), 4000);
+            }
+            if (
+              uiPrefs.browserNotification &&
+              typeof Notification !== 'undefined' &&
+              Notification.permission === 'granted' &&
+              document.hidden
+            ) {
+              try {
+                new Notification(notif.title, { body: notif.body });
+              } catch {
+                // Abaikan
+              }
+            }
+          }
+          if (uiEffects.shouldIncrementUnreadCounter) {
+            setUnreadNewBelowCount((c) => c + 1);
+          } else if (uiEffects.shouldAutoScroll) {
+            setTimeout(() => scrollToBottom(true), 100);
+          }
+        },
+        onReceiptUpdated: (sig) => {
+          if (sessionIdRef.current !== currentSessionId) return;
+          if (sig.reader_user_id === Number(currentUser.id)) return;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (!m.is_self || m.server_sequence > sig.up_to_sequence) return m;
+              if (m.delivery_status === 'READ') return m;
+              if (sig.status === 'READ') return { ...m, delivery_status: 'READ' };
+              if (sig.status === 'DELIVERED' && !m.delivery_status) {
+                return { ...m, delivery_status: 'DELIVERED' };
+              }
+              return m;
+            })
+          );
+        },
+        onRoomStatusUpdated: (sig) => {
+          if (sessionIdRef.current !== currentSessionId) return;
+          if (sig.status === 'ACTIVE' || sig.status === 'ARCHIVED_READONLY') {
+            initializeChatSession();
+          }
+        },
+        onPartnerTyping: (isTyping) => {
+          if (sessionIdRef.current !== currentSessionId) return;
+          setPartnerTyping(isTyping);
+          if (partnerTypingTimerRef.current) {
+            clearTimeout(partnerTypingTimerRef.current);
+            partnerTypingTimerRef.current = null;
+          }
+          if (isTyping) {
+            partnerTypingTimerRef.current = setTimeout(() => {
+              setPartnerTyping(false);
+            }, 3500);
+          }
+        },
+        onPartnerPresence: (online) => {
+          if (sessionIdRef.current !== currentSessionId) return;
+          setPartnerOnline(online);
         },
         onError: (err: Error) => {
           if (sessionIdRef.current !== currentSessionId) return;
-          setStatusDetail(`Error: ${err.message}`);
+          const gateErr = extractGateFailureInput(err);
+          if (gateErr) {
+            handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+            return;
+          }
+          setIsSubscriberReadyForFlush(Boolean(subscriberRef.current?.isReadyForOutboundFlush()));
+          setStatusDetail(`Error sinkronisasi: ${err.message}`);
+        },
+        onGateInvalidated: (failure: BchatRealtimeGateFailure) => {
+          handleLiveGateInvalidation(failure, currentSessionId, activeDevUuid);
+        },
+        verifyAuthorityBeforeReconnect: async () => {
+          if (
+            !isMountedRef.current ||
+            sessionIdRef.current !== currentSessionId ||
+            onboardingGateRef.current !== 'PASSED'
+          ) {
+            return { valid: false, shouldInvalidateGate: false };
+          }
+          try {
+            const devStatusRes = await getDeviceStatus();
+            if (!isMountedRef.current || sessionIdRef.current !== currentSessionId) {
+              return { valid: false, shouldInvalidateGate: false };
+            }
+            const latestList =
+              devStatusRes.data.active_devices ??
+              (devStatusRes.data.active_device ? [devStatusRes.data.active_device] : []);
+            const matchedDev = latestList.find(
+              (d) => d.device_uuid.trim().toLowerCase() === activeDevUuid.toLowerCase()
+            );
+            if (!matchedDev || matchedDev.status?.trim().toUpperCase() !== 'ACTIVE') {
+              return {
+                valid: false,
+                shouldInvalidateGate: true,
+                failure: {
+                  status: 403,
+                  errorCode: 'DEVICE_NOT_ACTIVE',
+                  message: 'Perangkat tidak lagi terdaftar aktif di server.',
+                },
+              };
+            }
+            if (matchedDev.is_trusted !== true) {
+              return {
+                valid: false,
+                shouldInvalidateGate: true,
+                failure: {
+                  status: 403,
+                  errorCode: 'DEVICE_NOT_TRUSTED',
+                  message: 'Kepercayaan perangkat E2EE telah dicabut.',
+                },
+              };
+            }
+            const reconSummary = await reconcileDeviceKeyPackages(activeDevUuid);
+            if (!isMountedRef.current || sessionIdRef.current !== currentSessionId) {
+              return { valid: false, shouldInvalidateGate: false };
+            }
+            const proof = evaluateKeyPackageGateProof({
+              deviceUuid: activeDevUuid,
+              localStorageAvailable: true,
+              reconciliation: reconSummary,
+            });
+            if (proof.gate !== 'PASSED') {
+              return {
+                valid: false,
+                shouldInvalidateGate: reconSummary.error
+                  ? isGateInvalidatingError({
+                      status: reconSummary.error.status,
+                      errorCode: reconSummary.error.errorCode,
+                      message: proof.errorMessage ?? undefined,
+                    })
+                  : false,
+                failure: {
+                  status: reconSummary.error?.status,
+                  errorCode: reconSummary.error?.errorCode,
+                  message:
+                    proof.errorMessage ||
+                    'Kesiapan KeyPackage perangkat gagal diverifikasi setelah reconnect.',
+                },
+              };
+            }
+            return { valid: true };
+          } catch (verifyErr: unknown) {
+            const gateErr = extractGateFailureInput(verifyErr);
+            if (gateErr) {
+              return {
+                valid: false,
+                shouldInvalidateGate: true,
+                failure: {
+                  status: gateErr.status,
+                  errorCode: gateErr.errorCode,
+                  message: gateErr.message || 'Otoritas perangkat E2EE ditolak saat reconnect.',
+                },
+              };
+            }
+            return {
+              valid: false,
+              shouldInvalidateGate: false,
+              failure: {
+                message: 'Gagal memverifikasi ulang otoritas perangkat setelah reconnect.',
+              },
+            };
+          }
         },
         onRecoveryRequired: (failedSeq: number) => {
           if (sessionIdRef.current !== currentSessionId) return;
@@ -1741,6 +2673,19 @@ export function BchatProposalChat({
         onRecoveryStateChange: (state: BchatRecoveryState) => {
           if (sessionIdRef.current !== currentSessionId) return;
           setRecoveryState(state);
+          setIsSubscriberReadyForFlush(Boolean(subscriberRef.current?.isReadyForOutboundFlush()));
+        },
+        onReconcileSettled: () => {
+          if (sessionIdRef.current !== currentSessionId) return;
+          const activeSub = subscriberRef.current;
+          setIsSubscriberReadyForFlush(Boolean(activeSub?.isReadyForOutboundFlush()));
+          if (activeSub?.isReadyForOutboundFlush()) {
+            setStatusDetail(
+              hasLocalGroupStateRef.current
+                ? 'Terhubung aman via E2EE'
+                : 'Riwayat obrolan aman dimuat dari penyimpanan lokal (Read-Only History)'
+            );
+          }
         },
       });
 
@@ -1754,62 +2699,88 @@ export function BchatProposalChat({
       await subscriber.initializeFromPersistence();
       if (sessionIdRef.current !== currentSessionId) return;
 
-      // Berlangganan ke private channel Reverb (status CONNECTED baru muncul setelah channel.subscribed())
+      // Berlangganan ke private channel Reverb (status SUBSCRIBED hanya dipancarkan sesudah initial REST reconcile sukses)
       subscriber.subscribe();
 
       // Rekonsiliasi pesan dari REST API via subscriber (Single Source of Truth) untuk menutup celah saat offline
-      await subscriber.reconcileFromRest();
+      await subscriber.reconcileFromRest({ coalesceInFlight: true });
+      await subscriber.waitForActiveSubscriptionTransition();
       if (sessionIdRef.current !== currentSessionId) return;
+
+      // Tandai DELIVERED untuk pesan partner terbaru yang sudah disinkronkan
+      const maxRemoteSeq = subscriber.getHighestObservedSequence();
+      if (maxRemoteSeq > 0) {
+        submitMessageReceipts(
+          roomUuid,
+          { status: 'DELIVERED', up_to_sequence: maxRemoteSeq },
+          activeDevUuid
+        ).catch((rcptErr: unknown) => {
+          const gateErr = extractGateFailureInput(rcptErr);
+          if (gateErr) {
+            handleLiveGateInvalidation(gateErr, currentSessionId, activeDevUuid);
+          }
+        });
+      }
+
+      // Hitung pesan pertama yang belum dibaca oleh user saat ini berdasarkan unread_count ringkasan
+      const unreadHint = roomSummaryRef?.current?.unread_count ?? 0;
+      if (unreadHint > 0) {
+        const partnerItems = (localHistoryItems.length > 0 ? localHistoryItems : [])
+          .filter((m) => !m.is_self)
+          .sort((a, b) => a.server_sequence - b.server_sequence);
+        if (partnerItems.length >= unreadHint) {
+          setFirstUnreadSeq(partnerItems[partnerItems.length - unreadHint].server_sequence);
+        }
+      }
 
       const currentRecState = subscriber.getRecoveryState();
       setRecoveryState(currentRecState);
       const currentSubState = subscriber.getSubscriptionState();
       setConnectionStatus(mapSubscriptionStateToConnectionStatus(currentSubState));
+      setIsSubscriberReadyForFlush(subscriber.isReadyForOutboundFlush());
+      const reconcileErrDetail = subscriber.getLastReconcileErrorDetail();
       if (currentRecState.isRecoveryRequired && currentRecState.failedSequence) {
         setStatusDetail(
           `Pemulihan dibutuhkan untuk pesan urutan #${currentRecState.failedSequence}. Pesan baru tetap dapat diproses.`
         );
-      } else if (currentSubState === 'SUBSCRIBED') {
+      } else if (reconcileErrDetail || currentSubState === 'ERROR') {
+        setStatusDetail(
+          reconcileErrDetail ||
+            'Sinkronisasi riwayat pesan awal dengan server gagal. Pengiriman antrean ditahan hingga sinkronisasi pulih.'
+        );
+      } else if (currentSubState === 'SUBSCRIBED' && subscriber.getHasCompletedInitialReconcile()) {
         setStatusDetail(
           hasLocalGroupStateRef.current
             ? 'Terhubung aman via E2EE'
+            : currentDetail.status === 'ARCHIVED_READONLY'
+            ? 'Ruang arsip bimbingan (hanya-baca)'
             : 'Riwayat obrolan aman dimuat dari penyimpanan lokal (Read-Only History)'
         );
       } else if (currentSubState === 'CONNECTING' || currentSubState === 'RECONNECTING') {
-        setStatusDetail('Menghubungkan saluran real-time E2EE...');
+        setStatusDetail('Menghubungkan & menyelaraskan saluran real-time E2EE...');
       } else if (currentSubState === 'DISCONNECTED') {
         setStatusDetail('Saluran real-time terputus. Menunggu sambungan kembali...');
       }
-      setTimeout(() => scrollToBottom(false), 200);
+
+      const savedScroll = loadRoomScrollOffset(Number(currentUser.id), roomUuid);
+      setTimeout(() => {
+        if (savedScroll !== null && scrollContainerRef.current && savedScroll > 0) {
+          scrollContainerRef.current.scrollTop = savedScroll;
+        } else {
+          scrollToBottom(false);
+        }
+      }, 200);
     } catch (err: any) {
       if (sessionIdRef.current !== currentSessionId) return;
+      const gateErr = extractGateFailureInput(err);
+      if (gateErr) {
+        handleLiveGateInvalidation(gateErr, currentSessionId, deviceUuidRef.current);
+        return;
+      }
       setConnectionStatus('ERROR');
       setInitError(err?.message || 'Gagal menyiapkan sesi obrolan E2EE.');
     }
-  }, [selectedRoomUuid, scrollToBottom, resetRoomPresentationState]);
-
-  const teardownActiveRoomTransport = useCallback(() => {
-    sessionIdRef.current += 1;
-    if (isMountedRef.current) {
-      setActiveSessionId(sessionIdRef.current);
-    }
-    if (pollingTimerRef.current) {
-      clearInterval(pollingTimerRef.current);
-      pollingTimerRef.current = null;
-    }
-    if (messageSyncFallbackTimerRef.current) {
-      clearInterval(messageSyncFallbackTimerRef.current);
-      messageSyncFallbackTimerRef.current = null;
-    }
-    if (subscriberRef.current) {
-      subscriberRef.current.unsubscribe();
-      subscriberRef.current = null;
-    }
-    if (workerClientRef.current) {
-      workerClientRef.current.terminate();
-      workerClientRef.current = null;
-    }
-  }, []);
+  }, [selectedRoomUuid, scrollToBottom, resetRoomPresentationState, handleLiveGateInvalidation, fetchRoomDetailChecked]);
 
   // Handler Pemilihan Ruang Bimbingan (Proposal & Skripsi)
   const handleSelectAdvisee = (chosenRoomUuid: string) => {
@@ -1878,13 +2849,198 @@ export function BchatProposalChat({
     [initializeChatSession, scrollToBottom]
   );
 
-  // Sinkronkan preloadedDeviceUuid saat Inbox induk menyelesaikan onboarding gate
+  // Sinkronkan preloadedDeviceUuid saat Inbox induk menyelesaikan onboarding gate (tanpa bypass diam-diam)
   useEffect(() => {
-    if (embeddedInInbox && preloadedDeviceUuid) {
-      setDeviceUuid(preloadedDeviceUuid);
+    if (!embeddedInInbox) return;
+    const embeddedDecision = resolveEmbeddedGateState({
+      embeddedInInbox: true,
+      preloadedDeviceUuid,
+    });
+    if (embeddedDecision.gate === 'PASSED' && embeddedDecision.deviceUuid) {
+      setDeviceUuid(embeddedDecision.deviceUuid);
+      setGateError(null);
       setOnboardingGate('PASSED');
+    } else {
+      setDeviceUuid(null);
+      setOnboardingGate('PENDING');
     }
   }, [embeddedInInbox, preloadedDeviceUuid]);
+
+  const runStandaloneInitialGateCheck = useCallback(async () => {
+    const activeUserId = userRef.current?.id;
+    if (embeddedInInboxRef.current || !activeUserId) return;
+    const checkSeq = ++standaloneGateCheckSeqRef.current;
+    setGateError(null);
+
+    const decision = await runInitialGateCheckFlow({
+      getActiveDevices: async () => {
+        const statusRes = await getDeviceStatus();
+        return (
+          statusRes.data.active_devices ??
+          (statusRes.data.active_device ? [statusRes.data.active_device] : [])
+        );
+      },
+      resolveLocalDeviceUuid: async (backendActiveDeviceUuids) => {
+        const localDevice = await resolveActiveLocalDeviceForUser({
+          userId: activeUserId,
+          backendActiveDeviceUuids,
+        });
+        return localDevice?.deviceUuid ?? null;
+      },
+      reconcileKeyPackages: (devUuid) => reconcileDeviceKeyPackages(devUuid),
+      isStale: () => checkSeq !== standaloneGateCheckSeqRef.current,
+    });
+    if (!decision) return;
+
+    if (decision.gate === 'ONBOARDING' || decision.gate === 'KEY_PACKAGE_REQUIRED') {
+      standaloneProcessedReadyRef.current = null;
+    }
+    setDeviceUuid(
+      decision.gate === 'PAIRING' ||
+        decision.gate === 'KEY_PACKAGE_REQUIRED' ||
+        decision.gate === 'PASSED'
+        ? decision.deviceUuid
+        : null
+    );
+    setGateError(decision.errorMessage);
+    setOnboardingGate(decision.gate);
+  }, []);
+
+  useEffect(() => {
+    if (embeddedInInbox || !user?.id || onboardingGate !== 'CHECKING') return;
+    void runStandaloneInitialGateCheck();
+    return () => {
+      standaloneGateCheckSeqRef.current += 1;
+    };
+  }, [embeddedInInbox, user?.id, onboardingGate, runStandaloneInitialGateCheck]);
+
+  const handleRetryStandaloneGate = useCallback(() => {
+    if (embeddedInInboxRef.current) return;
+    standalonePairingLoopCountRef.current = 0;
+    standalonePairingApprovedCountRef.current = 0;
+    standaloneKeyPackageLoopCountRef.current = 0;
+    standaloneProcessedReadyRef.current = null;
+    setInitError(null);
+    setGateError(null);
+    setConnectionStatus('INITIALIZING');
+    setOnboardingGate('CHECKING');
+  }, []);
+
+  const handleStandaloneDeviceReady = useCallback(
+    async (readyDevUuid: string, meta?: BchatDeviceReadyMeta) => {
+      if (embeddedInInboxRef.current || standaloneIsVerifyingReadyRef.current) {
+        return;
+      }
+      const normalizedReady = readyDevUuid.trim().toLowerCase();
+      if (normalizedReady && standaloneProcessedReadyRef.current === normalizedReady) {
+        return;
+      }
+
+      standaloneIsVerifyingReadyRef.current = true;
+      const checkSeq = ++standaloneGateCheckSeqRef.current;
+      setGateError(null);
+
+      try {
+        let activeList: import('@/lib/bchat/api/bchat-api-types').BchatActiveDeviceInfo[] = [];
+        let backendAvailable = false;
+        try {
+          const statusRes = await getDeviceStatus();
+          if (checkSeq !== standaloneGateCheckSeqRef.current) return;
+          activeList =
+            statusRes.data.active_devices ??
+            (statusRes.data.active_device ? [statusRes.data.active_device] : []);
+          backendAvailable = true;
+        } catch {
+          backendAvailable = false;
+        }
+
+        let reconciliation: DeviceKeyPackageReconciliationSummary | null = null;
+        let reconciliationError: string | null = null;
+        let localStorageAvailable = true;
+        const matchedActive = activeList.find(
+          (d) =>
+            d.device_uuid.trim().toLowerCase() === normalizedReady &&
+            typeof d.status === 'string' &&
+            d.status.trim().toUpperCase() === 'ACTIVE'
+        );
+
+        if (backendAvailable && matchedActive?.is_trusted === true && meta?.isTrusted === true) {
+          try {
+            reconciliation = await reconcileDeviceKeyPackages(
+              matchedActive.device_uuid.trim() || readyDevUuid
+            );
+          } catch (err) {
+            localStorageAvailable = false;
+            reconciliationError =
+              err instanceof Error
+                ? `Gagal memverifikasi kesiapan KeyPackage perangkat: ${err.message}`
+                : 'Gagal memverifikasi kesiapan KeyPackage perangkat.';
+          }
+          if (checkSeq !== standaloneGateCheckSeqRef.current) return;
+        }
+
+        const decision = resolveOnDeviceReadyDecision({
+          backendAvailable,
+          readyDeviceUuid: readyDevUuid,
+          meta,
+          activeDevices: activeList,
+          localStorageAvailable,
+          keyPackageReconciliation: reconciliation,
+          keyPackageReconciliationError: reconciliationError,
+          requireKeyPackageReady: true,
+          alreadyProcessedDeviceUuid: standaloneProcessedReadyRef.current,
+          pairingLoopCount: standalonePairingLoopCountRef.current,
+          keyPackageLoopCount: standaloneKeyPackageLoopCountRef.current,
+        });
+
+        if (decision.ignored) {
+          return;
+        }
+        if (decision.shouldIncrementPairingLoop) {
+          standalonePairingLoopCountRef.current += 1;
+        }
+        if (decision.shouldIncrementKeyPackageLoop) {
+          standaloneKeyPackageLoopCountRef.current += 1;
+        }
+
+        if (decision.gate === 'ONBOARDING' || decision.gate === 'KEY_PACKAGE_REQUIRED' || decision.gate === 'ERROR') {
+          standaloneProcessedReadyRef.current = null;
+        } else if (decision.gate === 'PAIRING' || decision.gate === 'PASSED') {
+          standaloneProcessedReadyRef.current = normalizedReady || null;
+        }
+
+        setDeviceUuid(
+          decision.gate === 'PAIRING' ||
+            decision.gate === 'KEY_PACKAGE_REQUIRED' ||
+            decision.gate === 'PASSED'
+            ? decision.deviceUuid
+            : null
+        );
+        setGateError(decision.errorMessage);
+        setOnboardingGate(decision.gate);
+      } finally {
+        standaloneIsVerifyingReadyRef.current = false;
+      }
+    },
+    []
+  );
+
+  const handleStandalonePairingApproved = useCallback(() => {
+    if (embeddedInInboxRef.current) return;
+    const decision = resolveOnPairingApprovedDecision({
+      deviceUuid,
+      pairingApprovedCount: standalonePairingApprovedCountRef.current,
+    });
+    if (decision.gate === 'ERROR') {
+      setGateError(decision.errorMessage);
+      setOnboardingGate('ERROR');
+      return;
+    }
+    standalonePairingApprovedCountRef.current += 1;
+    standaloneProcessedReadyRef.current = null;
+    setGateError(null);
+    setOnboardingGate(decision.gate);
+  }, [deviceUuid]);
 
   // Sinkronkan selectedRoomUuid jika initialRoomUuid berubah dari luar (URL query param / Inbox).
   // Teardown & reset ditangani secara otomatis oleh cleanup/awal initializeChatSession saat
@@ -1927,25 +3083,33 @@ export function BchatProposalChat({
     if (!isTransitioningEpoch || !roomSummary || !deviceUuid) return;
 
     let isMounted = true;
-    const intervalId = setInterval(async () => {
+    const capturedSessionId = sessionIdRef.current;
+    const activeDev = deviceUuid;
+    const activeRoom = roomSummary.room_uuid;
+    const loadPendingCommitMeta = async () => {
       try {
-        const res = await fetchPendingCommits(roomSummary.room_uuid, deviceUuid);
+        const res = await fetchPendingCommits(activeRoom, activeDev, 0);
         const commits = res.data || [];
-        const hasPending = commits.some((c) => c.status === 'PENDING_ACKS');
-        if (!hasPending) {
-          if (!isMounted) return;
+        const activePending = commits.find((c) => c.status === 'PENDING_ACKS') ?? null;
+        if (!isMounted || sessionIdRef.current !== capturedSessionId) return;
+        setPendingTransitionCommit(activePending);
+        if (!activePending) {
           setIsTransitioningEpoch(false);
-          const detailRes = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid);
+          isTransitioningEpochRef.current = false;
+          setShowAbortTransitionConfirm(false);
+          setAbortTransitionError(null);
+          const detailRes = await fetchRoomDetailChecked(activeRoom, activeDev, capturedSessionId);
+          if (!detailRes || !isMounted || sessionIdRef.current !== capturedSessionId) return;
           if (detailRes?.data && isMounted) {
             setRoomDetail(detailRes.data);
           }
           if (workerClientRef.current && fencingRef.current) {
             const restoreRes = await workerClientRef.current.restoreGroupState({
-              deviceUuid,
-              roomUuid: roomSummary.room_uuid,
+              deviceUuid: activeDev,
+              roomUuid: activeRoom,
               fencing: fencingRef.current,
             });
-            if (!isMounted) return;
+            if (!isMounted || sessionIdRef.current !== capturedSessionId) return;
             const serverEp = parseInt(String(detailRes?.data?.current_epoch ?? ''), 10);
             const localEp = restoreRes.status === 'FOUND' ? parseInt(String(restoreRes.epoch), 10) : NaN;
             const activeSess = detailRes?.data?.active_session?.session_uuid?.toLowerCase() ?? null;
@@ -1962,28 +3126,54 @@ export function BchatProposalChat({
             } else if (restoreRes.status === 'FOUND' && sessionMatches && !isNaN(serverEp) && localEp === serverEp) {
               setHasLocalGroupState(true);
               hasLocalGroupStateRef.current = true;
+              setReadOnlyDiagnostics(null);
               setSessionDivergenceInfo(null);
               setStatusDetail('Terhubung aman via E2EE');
             } else {
               setHasLocalGroupState(false);
               hasLocalGroupStateRef.current = false;
+              const pendingEv = (detailRes?.data?.pending_evictions ?? []).find(
+                (ev) => ev.resolution_mode === 'PENDING_REMOVE_COMMIT'
+              );
+              if (pendingEv) {
+                try {
+                  await markEvictionFallback(activeRoom, pendingEv.eviction_uuid, {
+                    device_uuid: activeDev,
+                    reason: 'LOCAL_EPOCH_DIVERGED_AFTER_ABORTED_COMMIT',
+                  });
+                  const updatedDetail = await fetchRoomDetailChecked(activeRoom, activeDev, capturedSessionId);
+                  if (updatedDetail?.data && isMounted && sessionIdRef.current === capturedSessionId) {
+                    setRoomDetail(updatedDetail.data);
+                  }
+                } catch {
+                  // Best effort fallback
+                }
+              }
               setSessionDivergenceInfo({
-                reason: `Transisi commit selesai pada server (Epoch ${detailRes?.data?.current_epoch ?? '?'}), namun GroupState lokal berada pada Epoch ${restoreRes.status === 'FOUND' ? restoreRes.epoch : 'NONE'}.`,
+                reason: `Transisi commit pada server belum disahkan (Epoch server ${detailRes?.data?.current_epoch ?? '?'}, lokal ${restoreRes.status === 'FOUND' ? restoreRes.epoch : 'NONE'}).`,
                 canInitiateNewSession: detailRes?.data?.my_membership?.role === 'mahasiswa',
               });
             }
           }
         }
-      } catch {
-        // Abaikan kegagalan jaringan transien
+      } catch (pollErr: unknown) {
+        const gateErr = extractGateFailureInput(pollErr);
+        if (gateErr) {
+          handleLiveGateInvalidation(gateErr, capturedSessionId, activeDev);
+        }
       }
+    };
+
+    void loadPendingCommitMeta();
+    const intervalId = setInterval(() => {
+      void loadPendingCommitMeta();
     }, 3000);
 
     return () => {
       isMounted = false;
       clearInterval(intervalId);
     };
-  }, [isTransitioningEpoch, roomSummary, deviceUuid]);
+  }, [isTransitioningEpoch, roomSummary, deviceUuid, fetchRoomDetailChecked, handleLiveGateInvalidation]);
 
   // Watcher otomatis ketika room mengalami divergensi atau menunggu sesi baru/Commit Relay Welcome
   useEffect(() => {
@@ -2007,12 +3197,15 @@ export function BchatProposalChat({
     }
 
     let cancelled = false;
+    const capturedSessionId = sessionIdRef.current;
+    const activeDev = deviceUuid;
+    const activeRoom = roomSummary.room_uuid;
     const initialActiveUuid = roomDetail?.active_session?.session_uuid?.toLowerCase() ?? null;
     const pollTimer = setInterval(async () => {
-      if (cancelled || handshakeInProgressRef.current) return;
+      if (cancelled || handshakeInProgressRef.current || sessionIdRef.current !== capturedSessionId) return;
       try {
-        const detailRes = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid);
-        if (cancelled) return;
+        const detailRes = await fetchRoomDetailChecked(activeRoom, activeDev, capturedSessionId);
+        if (cancelled || sessionIdRef.current !== capturedSessionId) return;
         const latest = detailRes?.data;
         if (!latest) return;
 
@@ -2027,18 +3220,28 @@ export function BchatProposalChat({
           return;
         }
 
-        const commitsRes = await fetchPendingCommits(roomSummary.room_uuid, deviceUuid, undefined, true);
-        if (cancelled) return;
+        const commitsRes = await fetchPendingCommits(activeRoom, activeDev, undefined, true);
+        if (cancelled || sessionIdRef.current !== capturedSessionId) return;
         const hasRelayForMe = (commitsRes.data || []).some(
           (c) =>
-            c.added_device_uuid?.toLowerCase() === deviceUuid.toLowerCase() &&
+            c.added_device_uuid?.toLowerCase() === activeDev.toLowerCase() &&
             (c.status === 'PENDING_ACKS' || (c.status === 'ACTIVE' && !!(c as any).welcome_wire_base64))
         );
         if (hasRelayForMe && !hasLocalGroupStateRef.current) {
           initializeChatSession();
+          return;
         }
-      } catch {
-        // Abaikan error polling jaringan sementara
+        if (!hasLocalGroupStateRef.current) {
+          const diag = await fetchMultiDeviceReadOnlyDiagnostics(activeRoom, activeDev);
+          if (!cancelled && sessionIdRef.current === capturedSessionId && !hasLocalGroupStateRef.current) {
+            setReadOnlyDiagnostics(diag);
+          }
+        }
+      } catch (watchErr: unknown) {
+        const gateErr = extractGateFailureInput(watchErr);
+        if (gateErr) {
+          handleLiveGateInvalidation(gateErr, capturedSessionId, activeDev);
+        }
       }
     }, 4000);
 
@@ -2058,6 +3261,8 @@ export function BchatProposalChat({
     waitingState,
     isInitiatingSession,
     initializeChatSession,
+    fetchRoomDetailChecked,
+    handleLiveGateInvalidation,
   ]);
 
   // Perbarui deteksi perangkat sumber tepercaya setelah proses pairing atau perubahan perangkat
@@ -2080,6 +3285,191 @@ export function BchatProposalChat({
     }
   }, [deviceUuid]);
 
+  // Trigger inisiasi Commit ADD multi-device secara aman (dipanggil saat load, berkala, pasca-pairing/history-transfer)
+  const triggerMultiDeviceCommitRelayCheck = useCallback(async () => {
+    const targetRoomUuid = roomSummaryRef.current?.room_uuid;
+    const activeDev = deviceUuidRef.current;
+    const activeUserId = userRef.current?.id;
+    const capturedSessionId = sessionIdRef.current;
+    if (
+      !isMountedRef.current ||
+      !targetRoomUuid ||
+      !activeDev ||
+      !activeUserId ||
+      !workerClientRef.current ||
+      !fencingRef.current ||
+      onboardingGateRef.current !== 'PASSED' ||
+      !hasLocalGroupStateRef.current ||
+      isRemovedFromGroupRef.current ||
+      isTransitioningEpochRef.current ||
+      commitRelayInProgressRef.current
+    ) {
+      return;
+    }
+
+    commitRelayInProgressRef.current = true;
+    try {
+      const initResult = await checkAndInitiateMultiDeviceCommitRelayFlow(
+        workerClientRef.current,
+        targetRoomUuid,
+        activeDev,
+        { fencing: fencingRef.current, userId: Number(activeUserId) }
+      );
+      if (!isMountedRef.current || sessionIdRef.current !== capturedSessionId) return;
+      if (initResult.initiated) {
+        setIsTransitioningEpoch(true);
+        isTransitioningEpochRef.current = true;
+        setStatusDetail('Menerbitkan transisi penambahan perangkat multi-device (MLS Commit)...');
+      }
+    } catch (relayErr: unknown) {
+      const gateErr = extractGateFailureInput(relayErr);
+      if (gateErr) {
+        handleLiveGateInvalidation(gateErr, capturedSessionId, activeDev);
+      }
+    } finally {
+      commitRelayInProgressRef.current = false;
+    }
+  }, [handleLiveGateInvalidation]);
+
+  // Membatalkan transisi Commit PENDING_ACKS yang macet agar perangkat lama dapat dicabut / sesi dapat dirotasi
+  const handleAbortPendingTransition = useCallback(
+    async (explicitCommitUuid?: string) => {
+      const targetRoomUuid = roomSummaryRef.current?.room_uuid;
+      const activeDev = deviceUuidRef.current;
+      const capturedSessionId = sessionIdRef.current;
+      if (!targetRoomUuid || !activeDev || isAbortingTransition) return;
+
+      setIsAbortingTransition(true);
+      setAbortTransitionError(null);
+      try {
+        let targetUuid = explicitCommitUuid ?? pendingTransitionCommit?.commit_uuid;
+        if (!targetUuid) {
+          const commitsRes = await fetchPendingCommits(targetRoomUuid, activeDev, 0);
+          targetUuid = (commitsRes.data || []).find((c) => c.status === 'PENDING_ACKS')?.commit_uuid;
+        }
+        if (!targetUuid) {
+          setIsTransitioningEpoch(false);
+          isTransitioningEpochRef.current = false;
+          setPendingTransitionCommit(null);
+          setShowAbortTransitionConfirm(false);
+          return;
+        }
+
+        await abortPendingCommitRelay(targetRoomUuid, targetUuid, {
+          device_uuid: activeDev,
+          reason: 'Dibatalkan oleh pengguna melalui UI karena transisi PENDING_ACKS macet',
+        });
+
+        if (!isMountedRef.current || sessionIdRef.current !== capturedSessionId) return;
+        setIsTransitioningEpoch(false);
+        isTransitioningEpochRef.current = false;
+        setPendingTransitionCommit(null);
+        setShowAbortTransitionConfirm(false);
+        setReadOnlyDiagnostics(null);
+        initializeChatSession();
+      } catch (abortErr: unknown) {
+        const gateErr = extractGateFailureInput(abortErr);
+        if (gateErr) {
+          handleLiveGateInvalidation(gateErr, capturedSessionId, activeDev);
+          return;
+        }
+        setAbortTransitionError(
+          (abortErr as Error)?.message || 'Gagal membatalkan transisi Commit tertunda.'
+        );
+      } finally {
+        if (isMountedRef.current) {
+          setIsAbortingTransition(false);
+        }
+      }
+    },
+    [pendingTransitionCommit, isAbortingTransition, initializeChatSession, handleLiveGateInvalidation]
+  );
+
+  // Polling berkala + trigger fokus tab/online untuk mendeteksi perangkat baru yang siap menerima Commit ADD
+  useEffect(() => {
+    if (multiDeviceRelayPollingTimerRef.current) {
+      clearInterval(multiDeviceRelayPollingTimerRef.current);
+      multiDeviceRelayPollingTimerRef.current = null;
+    }
+
+    const canCheckRelay =
+      onboardingGate === 'PASSED' &&
+      hasLocalGroupState &&
+      !isRemovedFromGroup &&
+      !isTransitioningEpoch &&
+      !isUnrecoverableActiveRoom &&
+      !waitingState &&
+      !isSelectingAdvisee &&
+      roomDetail?.status === 'ACTIVE' &&
+      !roomDetail?.eviction_gate?.has_blocking_eviction &&
+      !roomDetail?.pending_session &&
+      Boolean(roomSummary?.room_uuid) &&
+      Boolean(deviceUuid);
+
+    if (!canCheckRelay) {
+      return;
+    }
+
+    const capturedSessionId = sessionIdRef.current;
+    const capturedRoomUuid = roomSummary?.room_uuid?.toLowerCase() ?? null;
+
+    const runCheckIfVisible = () => {
+      if (
+        !isMountedRef.current ||
+        sessionIdRef.current !== capturedSessionId ||
+        activeRoomUuidRef.current !== capturedRoomUuid
+      ) {
+        return;
+      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      void triggerMultiDeviceCommitRelayCheck();
+    };
+
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        runCheckIfVisible();
+      }
+    };
+    const handleOnline = () => runCheckIfVisible();
+
+    multiDeviceRelayPollingTimerRef.current = setInterval(runCheckIfVisible, 10000);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnline);
+    }
+
+    return () => {
+      if (multiDeviceRelayPollingTimerRef.current) {
+        clearInterval(multiDeviceRelayPollingTimerRef.current);
+        multiDeviceRelayPollingTimerRef.current = null;
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline);
+      }
+    };
+  }, [
+    onboardingGate,
+    hasLocalGroupState,
+    isRemovedFromGroup,
+    isTransitioningEpoch,
+    isUnrecoverableActiveRoom,
+    waitingState,
+    isSelectingAdvisee,
+    roomDetail?.status,
+    roomDetail?.eviction_gate?.has_blocking_eviction,
+    roomDetail?.pending_session,
+    roomSummary?.room_uuid,
+    deviceUuid,
+    triggerMultiDeviceCommitRelayCheck,
+  ]);
+
   // Polling deteksi transfer riwayat masuk untuk perangkat sumber yang eligible (Tahap 2B)
   // HANYA berjalan bila perangkat sudah lulus onboarding, terhubung dengan GroupState lokal valid,
   // tidak berada pada alur First Device Initialization / recovery / waiting, dan memiliki peer tepercaya lain.
@@ -2091,18 +3481,20 @@ export function BchatProposalChat({
 
     const capturedRoomUuid = roomSummary?.room_uuid ? roomSummary.room_uuid.toLowerCase() : null;
 
-    const canPoll = shouldPollIncomingHistoryTransfers({
-      deviceUuid,
-      userId: user?.id ? Number(user.id) : null,
-      onboardingGate,
-      connectionStatus,
-      hasTransferSourceDevices,
-      hasLocalGroupState,
-      isUnrecoverableActiveRoom,
-      hasWaitingState: Boolean(waitingState),
-      isHistoryTransferModalOpen,
-      hasIncomingTransferRequest: Boolean(incomingTransferRequest),
-    });
+    const canPoll =
+      onboardingGate === 'PASSED' &&
+      shouldPollIncomingHistoryTransfers({
+        deviceUuid,
+        userId: user?.id ? Number(user.id) : null,
+        onboardingGate,
+        connectionStatus,
+        hasTransferSourceDevices,
+        hasLocalGroupState,
+        isUnrecoverableActiveRoom,
+        hasWaitingState: Boolean(waitingState),
+        isHistoryTransferModalOpen,
+        hasIncomingTransferRequest: Boolean(incomingTransferRequest),
+      });
 
     if (!canPoll || !deviceUuid || !capturedRoomUuid || isSelectingAdvisee) {
       return;
@@ -2144,8 +3536,11 @@ export function BchatProposalChat({
             setIncomingTransferRequest(activePending);
           }
         }
-      } catch (_e) {
-        // Abaikan kegagalan jaringan berkala saat polling
+      } catch (_e: unknown) {
+        const gateErr = extractGateFailureInput(_e);
+        if (gateErr) {
+          handleLiveGateInvalidation(gateErr, capturedSessionId, activePollDeviceUuid);
+        }
       } finally {
         historyTransferInFlightRef.current = false;
       }
@@ -2280,10 +3675,650 @@ export function BchatProposalChat({
   ]);
 
   // ---------------------------------------------------------------------------
+  // DRAF LOKAL TERENKRIPSI, OUTBOX OFFLINE, KEHADIRAN, RECEIPTS & TIMELINE
+  // ---------------------------------------------------------------------------
+
+  // 1. Transformasi timeline untuk Reply, Edit (10 menit), Delete, dan Link Preview
+  const transformedMessages = React.useMemo(
+    () => applyMessageTimelineTransform(messages),
+    [messages]
+  );
+
+  // 2. Autosave draf lokal terenkripsi per (user_id, room_uuid)
+  useEffect(() => {
+    if (!user?.id || !deviceUuid || !roomSummary?.room_uuid || editingTarget) return;
+    if (roomDetail?.status === 'ARCHIVED_READONLY') return;
+
+    const cleanRoom = roomSummary.room_uuid;
+    const devUuid = deviceUuid;
+    const uid = Number(user.id);
+
+    if (!inputText.trim() && !replyTarget) {
+      removeEncryptedLocalDraft(uid, cleanRoom);
+      setDraftStatusText(null);
+      window.dispatchEvent(new Event('bchat-drafts-changed'));
+      return;
+    }
+
+    setDraftStatusText('Menyimpan draf...');
+    const timer = setTimeout(() => {
+      saveEncryptedLocalDraft(uid, devUuid, cleanRoom, {
+        text: inputText,
+        replyTo: replyTarget || undefined,
+        updatedAt: new Date().toISOString(),
+      })
+        .then(() => {
+          if (isMountedRef.current) {
+            setDraftStatusText('Draf tersimpan');
+            window.dispatchEvent(new Event('bchat-drafts-changed'));
+          }
+        })
+        .catch(() => {
+          if (isMountedRef.current) setDraftStatusText(null);
+        });
+    }, 450);
+
+    return () => clearTimeout(timer);
+  }, [inputText, replyTarget, editingTarget, user?.id, deviceUuid, roomSummary?.room_uuid, roomDetail?.status]);
+
+  const handleDeleteLocalDraft = () => {
+    if (!user?.id || !roomSummary?.room_uuid) return;
+    if (typeof window !== 'undefined' && !window.confirm('Hapus draf lokal untuk ruang obrolan ini?')) {
+      return;
+    }
+    removeEncryptedLocalDraft(Number(user.id), roomSummary.room_uuid);
+    setInputText('');
+    setReplyTarget(null);
+    setDraftStatusText(null);
+    window.dispatchEvent(new Event('bchat-drafts-changed'));
+  };
+
+  // 3. Peringatan keluar saat pesan masih pending/gagal terkirim (B-CHAT-01 §19.18)
+  const hasUnsentOutbox = offlineOutbox.some((o) => o.status === 'QUEUED' || o.status === 'FAILED');
+  useEffect(() => {
+    if (!hasUnsentOutbox && !isSending) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasUnsentOutbox, isSending]);
+
+  const handleSafeBack = useCallback(() => {
+    if (!onBack) return;
+    if ((hasUnsentOutbox || isSending) && typeof window !== 'undefined') {
+      const ok = window.confirm(
+        'Masih ada pesan yang sedang menunggu atau gagal dikirim. Yakin ingin keluar dari ruang ini?'
+      );
+      if (!ok) return;
+    }
+    onBack();
+  }, [onBack, hasUnsentOutbox, isSending]);
+
+  // 4. Signal Typing Whisper & Presence Heartbeat
+  useEffect(() => {
+    if (connectionStatus !== 'CONNECTED' || !subscriberRef.current) return;
+    subscriberRef.current.sendPresenceWhisper(true);
+    const hb = setInterval(() => {
+      subscriberRef.current?.sendPresenceWhisper(true);
+    }, 20000);
+    return () => {
+      clearInterval(hb);
+      subscriberRef.current?.sendPresenceWhisper(false);
+    };
+  }, [connectionStatus, roomSummary?.room_uuid]);
+
+  // 5. Auto-flush & manual targeted flush offline outbox sesuai STRICT_FIFO + backoff + serialized persistence
+  const flushOfflineOutboxQueue = useCallback(
+    async (
+      options: { mode: 'AUTO' | 'MANUAL'; targetUuids?: ReadonlySet<string> } = { mode: 'AUTO' }
+    ) => {
+      const activeSub = subscriberRef.current;
+      const canFlush = shouldFlushOfflineOutbox({
+        onboardingGate,
+        onboardingGateRefCurrent: onboardingGateRef.current,
+        roomStatus: roomDetail?.status,
+        hasLocalGroupState,
+        isTransitioningEpoch,
+        hasWorkerClient: Boolean(workerClientRef.current),
+        hasFencing: Boolean(fencingRef.current),
+        isSubscriberReadyForFlush: Boolean(activeSub?.isReadyForOutboundFlush()),
+        isOfflineFlushing: offlineFlushingRef.current,
+      });
+
+      const outboxCtx = activeOutboxSessionContextRef.current;
+      if (
+        !canFlush ||
+        !user?.id ||
+        !deviceUuid ||
+        !roomSummary ||
+        !outboxCtx ||
+        connectionStatus !== 'CONNECTED'
+      ) {
+        return;
+      }
+
+      const queueSnapshot = offlineOutboxRef.current;
+      const selectedTargetUuids =
+        options.mode === 'MANUAL'
+          ? selectManualTargetOutboxUuids(
+              queueSnapshot,
+              options.targetUuids ?? new Set<string>()
+            )
+          : selectAutoEligibleOutboxUuids(
+              queueSnapshot,
+              outboxCooldownMapRef.current,
+              Date.now()
+            );
+
+      if (selectedTargetUuids.size === 0) return;
+
+      clearOutboxRetryTimer();
+      offlineFlushingRef.current = true;
+      const uid = Number(user.id);
+      const roomId = roomSummary.room_uuid;
+      const devId = deviceUuid;
+      const capturedSessionId = sessionIdRef.current;
+
+      try {
+        await runOutboxFlushBatch({
+          queue: queueSnapshot,
+          ...(options.mode === 'MANUAL' ? { manualTargetUuids: selectedTargetUuids } : {}),
+          isItemEligible: (item) => selectedTargetUuids.has(item.clientMessageUuid),
+          isAborted: () =>
+            !isMountedRef.current ||
+            sessionIdRef.current !== capturedSessionId ||
+            onboardingGateRef.current !== 'PASSED' ||
+            !subscriberRef.current?.isReadyForOutboundFlush(),
+          onItemSending: (item) => {
+            if (!isMountedRef.current || sessionIdRef.current !== capturedSessionId) return;
+            const res = applyOutboxBatchTransition(offlineOutboxRef.current, {
+              type: 'SENDING',
+              clientMessageUuid: item.clientMessageUuid,
+            });
+            if (res.itemExisted) {
+              // Perubahan status SENDING bersifat UI-only: tidak boleh menaikkan durable revision
+              // maupun membatalkan persistensi enqueue/antrean lain yang masih berjalan.
+              commitOfflineOutboxMutation(() => res.queue, { durable: false });
+            }
+          },
+          sendItem: async (item) => {
+            const workerClient = workerClientRef.current;
+            const fencing = fencingRef.current;
+            if (!workerClient || !fencing) {
+              throw new Error('MLS Worker atau fencing tidak tersedia.');
+            }
+            const innerPayload = encodeChatInnerPayload({
+              text: item.text,
+              replyTo: item.replyTo,
+            });
+            const sendRes = await sendApplicationMessageFlow({
+              roomUuid: roomId,
+              plaintext: innerPayload,
+              deviceUuid: devId,
+              workerRpc: workerClient,
+              fencing,
+              clientMessageUuid: item.clientMessageUuid,
+              contentType: 1,
+              ...(item.replyTo ? { replyToMessageUuid: item.replyTo.messageUuid } : {}),
+            });
+
+            if (!isMountedRef.current || sessionIdRef.current !== capturedSessionId) return;
+            const sentItem: DecryptedMessageItem = {
+              server_sequence: sendRes.messageData.server_sequence,
+              message_uuid: sendRes.clientMessageUuid,
+              sender_id: uid,
+              epoch: parseInt(sendRes.epoch, 10),
+              generation: 0,
+              content_type: 1,
+              is_self: true,
+              plaintext: innerPayload,
+              client_sent_at: sendRes.messageData.client_sent_at,
+              created_at: sendRes.messageData.created_at,
+              delivery_status: 'SENT',
+            };
+            setMessages((prev) =>
+              prev.some((m) => m.server_sequence === sentItem.server_sequence)
+                ? prev
+                : [...prev, sentItem].sort((a, b) => a.server_sequence - b.server_sequence)
+            );
+            subscriberRef.current?.markSequenceProcessed(sentItem.server_sequence);
+          },
+          onItemSent: async (item) => {
+            if (!isMountedRef.current || sessionIdRef.current !== capturedSessionId) return;
+            pendingManualRetryUuidsRef.current.delete(item.clientMessageUuid);
+            const res = applyOutboxBatchTransition(offlineOutboxRef.current, {
+              type: 'SENT',
+              clientMessageUuid: item.clientMessageUuid,
+            });
+            if (res.itemExisted) {
+              commitOfflineOutboxMutation(() => res.queue);
+              scheduleOutboxPersistence();
+            }
+          },
+          onItemFailed: async (_queueSnapshot, item, err: any) => {
+            if (!isMountedRef.current || sessionIdRef.current !== capturedSessionId) {
+              return offlineOutboxRef.current;
+            }
+            pendingManualRetryUuidsRef.current.delete(item.clientMessageUuid);
+            const res = applyOutboxBatchTransition(offlineOutboxRef.current, {
+              type: 'FAILED',
+              clientMessageUuid: item.clientMessageUuid,
+              errorMessage: err?.message || 'Gagal mengirim pesan dari antrean',
+            });
+            if (!res.itemExisted) {
+              return res.queue;
+            }
+            recordOutboxItemCooldown(
+              outboxCooldownMapRef.current,
+              res.updatedItem,
+              Date.now()
+            );
+            const nextQueue = commitOfflineOutboxMutation(() => res.queue);
+            scheduleOutboxPersistence();
+            return nextQueue;
+          },
+          onGateInvalidated: (err) => {
+            const gateErr = extractGateFailureInput(err);
+            if (gateErr) {
+              handleLiveGateInvalidation(gateErr, capturedSessionId, devId);
+            }
+          },
+        });
+      } finally {
+        offlineFlushingRef.current = false;
+        if (
+          isMountedRef.current &&
+          sessionIdRef.current === capturedSessionId &&
+          onboardingGateRef.current === 'PASSED'
+        ) {
+          setOutboxScheduleTick((t) => t + 1);
+        }
+      }
+    },
+    [
+      onboardingGate,
+      user?.id,
+      deviceUuid,
+      roomSummary,
+      roomDetail?.status,
+      connectionStatus,
+      hasLocalGroupState,
+      isTransitioningEpoch,
+      handleLiveGateInvalidation,
+      clearOutboxRetryTimer,
+      commitOfflineOutboxMutation,
+      scheduleOutboxPersistence,
+    ]
+  );
+
+  const requestManualRetryItem = useCallback(
+    (targetUuid: string) => {
+      const outboxCtx = activeOutboxSessionContextRef.current;
+      const activeSub = subscriberRef.current;
+      const canAttemptNow = shouldFlushOfflineOutbox({
+        onboardingGate,
+        onboardingGateRefCurrent: onboardingGateRef.current,
+        roomStatus: roomDetail?.status,
+        hasLocalGroupState,
+        isTransitioningEpoch,
+        hasWorkerClient: Boolean(workerClientRef.current),
+        hasFencing: Boolean(fencingRef.current),
+        isSubscriberReadyForFlush: Boolean(
+          isSubscriberReadyForFlush && activeSub?.isReadyForOutboundFlush()
+        ),
+        isOfflineFlushing: false,
+      });
+      if (
+        !canAttemptNow ||
+        !outboxCtx ||
+        !user?.id ||
+        !deviceUuid ||
+        !roomSummary ||
+        sessionIdRef.current !== outboxCtx.sessionId ||
+        connectionStatus !== 'CONNECTED'
+      ) {
+        return;
+      }
+
+      const targetItem = offlineOutboxRef.current.find(
+        (q) => q.clientMessageUuid === targetUuid
+      );
+      if (
+        !targetItem ||
+        (targetItem.status !== 'FAILED' && targetItem.status !== 'QUEUED')
+      ) {
+        return;
+      }
+
+      outboxCooldownMapRef.current.delete(targetUuid);
+      if (offlineFlushingRef.current) {
+        pendingManualRetryUuidsRef.current.add(targetUuid);
+        return;
+      }
+
+      clearOutboxRetryTimer();
+      void flushOfflineOutboxQueue({
+        mode: 'MANUAL',
+        targetUuids: new Set([targetUuid]),
+      });
+    },
+    [
+      onboardingGate,
+      user?.id,
+      deviceUuid,
+      roomSummary,
+      roomDetail?.status,
+      hasLocalGroupState,
+      isTransitioningEpoch,
+      isSubscriberReadyForFlush,
+      connectionStatus,
+      clearOutboxRetryTimer,
+      flushOfflineOutboxQueue,
+    ]
+  );
+
+  useEffect(() => {
+    clearOutboxRetryTimer();
+    const activeSub = subscriberRef.current;
+    const canScheduleFlush =
+      connectionStatus === 'CONNECTED' &&
+      shouldFlushOfflineOutbox({
+        onboardingGate,
+        onboardingGateRefCurrent: onboardingGateRef.current,
+        roomStatus: roomDetail?.status,
+        hasLocalGroupState,
+        isTransitioningEpoch,
+        hasWorkerClient: Boolean(workerClientRef.current),
+        hasFencing: Boolean(fencingRef.current),
+        isSubscriberReadyForFlush: Boolean(
+          isSubscriberReadyForFlush && activeSub?.isReadyForOutboundFlush()
+        ),
+        isOfflineFlushing: offlineFlushingRef.current,
+      });
+
+    const plan = computeOutboxAutoSchedulePlan({
+      canFlush: canScheduleFlush,
+      queue: offlineOutbox,
+      cooldownMap: outboxCooldownMapRef.current,
+      pendingManualUuids: pendingManualRetryUuidsRef.current,
+      nowMs: Date.now(),
+    });
+
+    if (plan.action === 'FLUSH_MANUAL_PENDING') {
+      plan.targetUuids.forEach((uuid) => pendingManualRetryUuidsRef.current.delete(uuid));
+      void flushOfflineOutboxQueue({ mode: 'MANUAL', targetUuids: plan.targetUuids });
+    } else if (plan.action === 'FLUSH_AUTO_NOW') {
+      void flushOfflineOutboxQueue({ mode: 'AUTO' });
+    } else if (plan.action === 'WAIT_COOLDOWN') {
+      const capturedSessionId = sessionIdRef.current;
+      const capturedRoomUuid = activeRoomUuidRef.current;
+      const capturedToken = ++outboxTimerTokenRef.current;
+      outboxRetryTimerRef.current = setTimeout(() => {
+        outboxRetryTimerRef.current = null;
+        if (
+          !shouldAcceptOutboxTimerFire({
+            isMounted: isMountedRef.current,
+            currentSessionId: sessionIdRef.current,
+            capturedSessionId,
+            currentRoomUuid: activeRoomUuidRef.current,
+            capturedRoomUuid,
+            currentToken: outboxTimerTokenRef.current,
+            capturedToken,
+            onboardingGate: onboardingGateRef.current,
+          })
+        ) {
+          return;
+        }
+        setOutboxScheduleTick((t) => t + 1);
+      }, plan.delayMs);
+    }
+
+    return () => {
+      clearOutboxRetryTimer();
+    };
+  }, [
+    onboardingGate,
+    connectionStatus,
+    isSubscriberReadyForFlush,
+    roomDetail?.status,
+    hasLocalGroupState,
+    isTransitioningEpoch,
+    offlineOutbox,
+    outboxScheduleTick,
+    clearOutboxRetryTimer,
+    flushOfflineOutboxQueue,
+  ]);
+
+  const handleCancelQueuedMessage = (clientMessageUuid: string) => {
+    if (!user?.id || !deviceUuid || !roomSummary) return;
+    pendingManualRetryUuidsRef.current.delete(clientMessageUuid);
+    outboxCooldownMapRef.current.delete(clientMessageUuid);
+    commitOfflineOutboxMutation((latest) =>
+      latest.filter((q) => q.clientMessageUuid !== clientMessageUuid)
+    );
+    scheduleOutboxPersistence();
+  };
+
+  // 6. Viewport Read Receipts via IntersectionObserver (B-CHAT-01 §6.3)
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (
+      !container ||
+      !deviceUuid ||
+      !roomSummary?.room_uuid ||
+      typeof IntersectionObserver === 'undefined'
+    ) {
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        let maxVisiblePartnerSeq = 0;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const el = entry.target as HTMLElement;
+          if (el.dataset.bchatIsSelf === 'true') continue;
+          const seq = Number(el.dataset.bchatSequence || '0');
+          if (Number.isInteger(seq) && seq > maxVisiblePartnerSeq) {
+            maxVisiblePartnerSeq = seq;
+          }
+        }
+
+        if (maxVisiblePartnerSeq > receiptMaxSentSeqRef.current) {
+          receiptMaxSentSeqRef.current = maxVisiblePartnerSeq;
+          submitMessageReceipts(
+            roomSummary.room_uuid,
+            { status: 'READ', up_to_sequence: maxVisiblePartnerSeq },
+            deviceUuid
+          ).catch(() => {});
+        }
+      },
+      { root: container, threshold: 0.6 }
+    );
+
+    const bubbles = container.querySelectorAll('[data-bchat-message-bubble="true"]');
+    bubbles.forEach((b) => observer.observe(b));
+    return () => observer.disconnect();
+  }, [transformedMessages, deviceUuid, roomSummary?.room_uuid]);
+
+  // 7. Infinite Scroll ke Atas (cursor_before / before_sequence)
+  const handleLoadOlderMessages = async () => {
+    if (
+      isLoadingOlder ||
+      !hasMoreOlder ||
+      !roomSummary ||
+      !deviceUuid ||
+      messages.length === 0
+    ) {
+      return;
+    }
+    const minSeq = Math.min(...messages.map((m) => m.server_sequence));
+    if (minSeq <= 1) {
+      setHasMoreOlder(false);
+      return;
+    }
+
+    setIsLoadingOlder(true);
+    const prevScrollHeight = scrollContainerRef.current?.scrollHeight ?? 0;
+    try {
+      const res = await fetchMessages(
+        roomSummary.room_uuid,
+        { before_sequence: minSeq, limit: 30 },
+        deviceUuid
+      );
+      const olderRaw = res.data || [];
+      if (olderRaw.length < 30) {
+        setHasMoreOlder(false);
+      }
+      if (olderRaw.length === 0) return;
+
+      // Periksa cache lokal terenkripsi untuk pesan lampau (menghormati Forward Secrecy MLS)
+      const localHistoryList = await loadEncryptedHistory(deviceUuid, roomSummary.room_uuid).catch(
+        (): DecryptedMessageItem[] => []
+      );
+      const localMap = new Map<number, DecryptedMessageItem>(
+        localHistoryList.map((m): [number, DecryptedMessageItem] => [m.server_sequence, m])
+      );
+      const resolvedOlder: DecryptedMessageItem[] = olderRaw.map((raw) => {
+        const cached = localMap.get(raw.server_sequence);
+        if (cached) {
+          return { ...cached, delivery_status: raw.delivery_status };
+        }
+        return {
+          server_sequence: raw.server_sequence,
+          message_uuid: raw.message_uuid,
+          sender_id: raw.sender_id,
+          epoch: raw.epoch,
+          generation: raw.generation,
+          content_type: raw.content_type,
+          is_self: Number(raw.sender_id) === Number(user?.id),
+          plaintext: '[Dekripsi Gagal]',
+          client_sent_at: raw.client_sent_at,
+          created_at: raw.created_at,
+          delivery_status: raw.delivery_status,
+          error: 'Kunci ratchet lokal pesan lampau tidak tersedia pada sesi ini.',
+        };
+      });
+
+      setMessages((prev) => {
+        const existingSeqs = new Set(prev.map((m) => m.server_sequence));
+        const uniqueOlder = resolvedOlder.filter((m) => !existingSeqs.has(m.server_sequence));
+        if (uniqueOlder.length === 0) return prev;
+        return [...uniqueOlder, ...prev].sort((a, b) => a.server_sequence - b.server_sequence);
+      });
+
+      requestAnimationFrame(() => {
+        if (scrollContainerRef.current) {
+          const nextHeight = scrollContainerRef.current.scrollHeight;
+          scrollContainerRef.current.scrollTop += Math.max(0, nextHeight - prevScrollHeight);
+        }
+      });
+    } catch (olderErr: unknown) {
+      const gateErr = extractGateFailureInput(olderErr);
+      if (gateErr) {
+        handleLiveGateInvalidation(gateErr, undefined, deviceUuid);
+      }
+    } finally {
+      setIsLoadingOlder(false);
+    }
+  };
+
+  // 8. Reopen Ruang Arsip oleh Dosen Pembimbing Sah
+  const handleReopenArchivedRoom = async () => {
+    if (!roomSummary || !deviceUuid || isReopeningRoom || onboardingGateRef.current !== 'PASSED') return;
+    setIsReopeningRoom(true);
+    try {
+      await reopenArchivedRoom(roomSummary.room_uuid, deviceUuid);
+      setShowReopenConfirm(false);
+      initializeChatSession();
+    } catch (err: any) {
+      const gateErr = extractGateFailureInput(err);
+      if (gateErr) {
+        handleLiveGateInvalidation(gateErr, undefined, deviceUuid);
+        return;
+      }
+      setSendError(err?.message || 'Gagal membuka kembali ruang arsip.');
+    } finally {
+      setIsReopeningRoom(false);
+    }
+  };
+
+  // 9. Hapus Pesan & Multi-Select Copy / Hapus
+  const handleConfirmDeleteMessage = async () => {
+    if (
+      !deleteConfirmTarget ||
+      !roomSummary ||
+      !deviceUuid ||
+      !workerClientRef.current ||
+      !fencingRef.current ||
+      onboardingGateRef.current !== 'PASSED'
+    ) {
+      return;
+    }
+    const target = deleteConfirmTarget;
+    const capturedSessionId = sessionIdRef.current;
+    const activeDev = deviceUuid;
+    setDeleteConfirmTarget(null);
+    try {
+      const ctrlPlaintext = encodeDeleteControlPayload(target.message_uuid);
+      const sendRes = await sendApplicationMessageFlow({
+        roomUuid: roomSummary.room_uuid,
+        plaintext: ctrlPlaintext,
+        deviceUuid: activeDev,
+        workerRpc: workerClientRef.current,
+        fencing: fencingRef.current,
+        contentType: 3,
+        controlAction: 'DELETE',
+        targetMessageUuid: target.message_uuid,
+      });
+
+      const ctrlMsg: DecryptedMessageItem = {
+        server_sequence: sendRes.messageData.server_sequence,
+        message_uuid: sendRes.clientMessageUuid,
+        sender_id: Number(user?.id),
+        epoch: parseInt(sendRes.epoch, 10),
+        generation: 0,
+        content_type: 3,
+        is_self: true,
+        plaintext: ctrlPlaintext,
+        client_sent_at: sendRes.messageData.client_sent_at,
+        created_at: sendRes.messageData.created_at,
+      };
+      setMessages((prev) =>
+        [...prev, ctrlMsg].sort((a, b) => a.server_sequence - b.server_sequence)
+      );
+      subscriberRef.current?.markSequenceProcessed(ctrlMsg.server_sequence);
+    } catch (err: any) {
+      const gateErr = extractGateFailureInput(err);
+      if (gateErr) {
+        handleLiveGateInvalidation(gateErr, capturedSessionId, activeDev);
+        return;
+      }
+      setSendError(err?.message || 'Gagal menghapus pesan.');
+    }
+  };
+
+  const handleMultiSelectCopy = async (resolvedPartnerName: string) => {
+    const picked = transformedMessages.filter((m) => selectedMsgUuids.has(m.message_uuid));
+    if (picked.length === 0) return;
+    const text = formatMultiSelectCopyText(picked, (m) => (m.is_self ? 'Anda' : resolvedPartnerName));
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Abaikan
+    }
+    setIsMultiSelectMode(false);
+    setSelectedMsgUuids(new Set());
+  };
+
+  // ---------------------------------------------------------------------------
   // MANAJEMEN LAMPIRAN E2EE (STAGE 4)
   // ---------------------------------------------------------------------------
 
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = Array.from(e.target.files || []);
     if (selectedFiles.length === 0) return;
 
@@ -2299,7 +4334,7 @@ export function BchatProposalChat({
       return;
     }
 
-    // Validasi tiap berkas individual
+    // Validasi tiap berkas individual + format/magic-bytes/makro (.docm/VBA) sebelum enkripsi
     for (const file of selectedFiles) {
       if (file.size === 0) {
         setAttachmentError(`Berkas "${file.name}" berukuran 0 byte. Berkas kosong ditolak mutlak.`);
@@ -2309,6 +4344,16 @@ export function BchatProposalChat({
       if (file.size > ATTACHMENT_CANONICAL.MAX_FILE_SIZE_BYTES) {
         setAttachmentError(
           `Berkas "${file.name}" (${formatAttachmentSize(file.size)}) melebihi batas maksimal 10 MB per berkas.`
+        );
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        return;
+      }
+
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const validation = validateBchatAttachmentBinary(bytes, file.name, file.type);
+      if (!validation.valid) {
+        setAttachmentError(
+          validation.errorMessage || `Berkas "${file.name}" ditolak oleh pemeriksa keamanan.`
         );
         if (fileInputRef.current) fileInputRef.current.value = '';
         return;
@@ -2337,7 +4382,8 @@ export function BchatProposalChat({
 
   const handleDownloadAttachment = async (
     msg: DecryptedMessageItem,
-    att: BchatAttachmentItemManifest
+    att: BchatAttachmentItemManifest,
+    options?: { previewPdfOnly?: boolean }
   ) => {
     if (!roomSummary) return;
     if (!att.cekBase64 && !workerClientRef.current) return;
@@ -2351,6 +4397,23 @@ export function BchatProposalChat({
 
     const key = `${msg.message_uuid}_${att.attachmentUuid}`;
 
+    const triggerActionOnReadyBlob = (blobUrl: string) => {
+      if (options?.previewPdfOnly) {
+        setPdfPreviewState({
+          attachmentUuid: att.attachmentUuid,
+          fileName: att.fileName,
+          blobUrl,
+        });
+        return;
+      }
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = att.fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    };
+
     // Jika sudah ready dengan blobUrl yang masih dimiliki sesi ini, buka / simpan langsung
     const currentStatus = downloadStateMap[key];
     if (
@@ -2358,12 +4421,7 @@ export function BchatProposalChat({
       currentStatus.blobUrl &&
       activeBlobUrlsRef.current.has(currentStatus.blobUrl)
     ) {
-      const link = document.createElement('a');
-      link.href = currentStatus.blobUrl;
-      link.download = att.fileName;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      triggerActionOnReadyBlob(currentStatus.blobUrl);
       return;
     }
 
@@ -2402,10 +4460,25 @@ export function BchatProposalChat({
 
       if (!isCurrentDownloadSession()) return;
 
+      setIsVerifyingDownloadFile(true);
       setDownloadStateMap((prev) => ({
         ...prev,
         [key]: { status: 'VERIFYING', percent: 100 },
       }));
+
+      // Verifikasi keamanan & struktur berkas pasca-dekripsi (fail-closed)
+      const binaryCheck = validateBchatAttachmentBinary(
+        assembledBytes,
+        att.fileName,
+        att.mimeType
+      );
+      setIsVerifyingDownloadFile(false);
+
+      if (!binaryCheck.valid) {
+        throw new Error(
+          'File tidak dapat dibuka karena verifikasi keamanan atau struktur berkas gagal.'
+        );
+      }
 
       const blob = new Blob([assembledBytes as unknown as BlobPart], {
         type: att.mimeType || 'application/octet-stream',
@@ -2424,15 +4497,15 @@ export function BchatProposalChat({
         [key]: { status: 'READY', blobUrl },
       }));
 
-      // Otomatis picu download
-      const link = document.createElement('a');
-      link.href = blobUrl;
-      link.download = att.fileName;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      triggerActionOnReadyBlob(blobUrl);
     } catch (err: any) {
+      setIsVerifyingDownloadFile(false);
       if (!isCurrentDownloadSession()) return;
+      const gateErr = extractGateFailureInput(err);
+      if (gateErr) {
+        handleLiveGateInvalidation(gateErr, undefined, deviceUuid);
+        return;
+      }
       setDownloadStateMap((prev) => ({
         ...prev,
         [key]: {
@@ -2441,6 +4514,20 @@ export function BchatProposalChat({
         },
       }));
     }
+  };
+
+  const handleDownloadAllAttachments = async (
+    msg: DecryptedMessageItem,
+    attachments: BchatAttachmentItemManifest[]
+  ) => {
+    const queue = attachments.map((att) => ({
+      id: att.attachmentUuid,
+      label: att.fileName,
+      payload: att,
+    }));
+    await runSequentialDownloadQueue(queue, async (item) => {
+      await handleDownloadAttachment(msg, item.payload);
+    });
   };
 
   // ---------------------------------------------------------------------------
@@ -2460,20 +4547,15 @@ export function BchatProposalChat({
     if (
       isSending ||
       isTransitioningEpoch ||
+      onboardingGateRef.current !== 'PASSED' ||
+      onboardingGate !== 'PASSED' ||
       !roomSummary ||
-      !deviceUuid ||
-      !workerClientRef.current ||
-      !fencingRef.current ||
-      roomDetail?.status !== 'ACTIVE' ||
-      connectionStatus !== 'CONNECTED'
+      !deviceUuid
     ) {
       return;
     }
 
-    if (isTransitioningEpoch) {
-      setSendError(
-        'Ruang obrolan sedang menyinkronkan transisi kunci multi-device (MLS Commit Relay). Pengiriman pesan ditahan sementara.'
-      );
+    if (roomDetail?.status !== 'ACTIVE') {
       return;
     }
 
@@ -2498,6 +4580,88 @@ export function BchatProposalChat({
       return;
     }
 
+    // Jika sedang mode Sunting Pesan (maks. 10 menit)
+    if (editingTarget) {
+      if (!isWithinEditWindow(editingTarget.created_at || editingTarget.client_sent_at)) {
+        setSendError('Batas waktu sunting pesan (10 menit) sudah berakhir.');
+        setEditingTarget(null);
+        return;
+      }
+      if (!workerClientRef.current || !fencingRef.current || connectionStatus !== 'CONNECTED') {
+        setSendError('Penyuntingan pesan membutuhkan koneksi aktif.');
+        return;
+      }
+      const sendSess = sessionIdRef.current;
+      setSendingSessionMap((prev) => ({ ...prev, [sendSess]: true }));
+      try {
+        const ctrlText = encodeEditControlPayload(editingTarget.message_uuid, text);
+        const editRes = await sendApplicationMessageFlow({
+          roomUuid: roomSummary.room_uuid,
+          plaintext: ctrlText,
+          deviceUuid,
+          workerRpc: workerClientRef.current,
+          fencing: fencingRef.current,
+          contentType: 3,
+          controlAction: 'EDIT',
+          targetMessageUuid: editingTarget.message_uuid,
+        });
+        const ctrlMsg: DecryptedMessageItem = {
+          server_sequence: editRes.messageData.server_sequence,
+          message_uuid: editRes.clientMessageUuid,
+          sender_id: Number(user?.id),
+          epoch: parseInt(editRes.epoch, 10),
+          generation: 0,
+          content_type: 3,
+          is_self: true,
+          plaintext: ctrlText,
+          client_sent_at: editRes.messageData.client_sent_at,
+          created_at: editRes.messageData.created_at,
+        };
+        setMessages((prev) => [...prev, ctrlMsg].sort((a, b) => a.server_sequence - b.server_sequence));
+        subscriberRef.current?.markSequenceProcessed(ctrlMsg.server_sequence);
+        setEditingTarget(null);
+        setInputText('');
+      } catch (err: any) {
+        const gateErr = extractGateFailureInput(err);
+        if (gateErr) {
+          handleLiveGateInvalidation(gateErr, sendSess, deviceUuid);
+          return;
+        }
+        setSendError(err?.message || 'Gagal menyunting pesan.');
+      } finally {
+        setSendingSessionMap((prev) => {
+          const next = { ...prev };
+          delete next[sendSess];
+          return next;
+        });
+      }
+      return;
+    }
+
+    // Jika offline dan hanya teks: antrekan ke Offline Outbox terenkripsi lokal (Menunggu dikirim)
+    const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if ((connectionStatus !== 'CONNECTED' || isBrowserOffline) && !hasPendingFiles && user?.id) {
+      const queued = createOfflineOutboxEntry({
+        userId: Number(user.id),
+        deviceUuid,
+        roomUuid: roomSummary.room_uuid,
+        text,
+        replyTo: replyTarget || undefined,
+      });
+      commitOfflineOutboxMutation((latest) => [...latest, queued]);
+      scheduleOutboxPersistence();
+      removeEncryptedLocalDraft(Number(user.id), roomSummary.room_uuid);
+      window.dispatchEvent(new Event('bchat-drafts-changed'));
+      setInputText('');
+      setReplyTarget(null);
+      setDraftStatusText(null);
+      return;
+    }
+
+    if (!workerClientRef.current || !fencingRef.current || connectionStatus !== 'CONNECTED') {
+      return;
+    }
+
     const sendSessionId = sessionIdRef.current;
     const sendRoomUuid = roomSummary.room_uuid;
     const sendNormalizedRoomUuid = sendRoomUuid.toLowerCase();
@@ -2506,6 +4670,7 @@ export function BchatProposalChat({
     const sendFencing = fencingRef.current;
     const sendRole = roomDetail?.my_membership?.role;
     const filesToSend = [...pendingFiles];
+    const currentReplyTarget = replyTarget;
 
     const isCurrentSendSession = () =>
       isMountedRef.current &&
@@ -2518,6 +4683,7 @@ export function BchatProposalChat({
     }));
     setSendError(null);
     setAttachmentError(null);
+    subscriberRef.current?.sendTypingWhisper(false);
 
     try {
       const clientMessageUuid =
@@ -2532,6 +4698,8 @@ export function BchatProposalChat({
       if (filesToSend.length > 0) {
         messageContentType = 2; // ATTACHMENT_MANIFEST
         const manifestAttachments: BchatAttachmentItemManifest[] = [];
+        const controller = new AbortController();
+        uploadAbortRef.current = controller;
 
         for (let i = 0; i < filesToSend.length; i++) {
           const file = filesToSend[i];
@@ -2559,6 +4727,7 @@ export function BchatProposalChat({
             fileName: file.name,
             deviceUuid: sendDeviceUuid,
             workerClient: sendWorkerClient,
+            signal: controller.signal,
             onProgress: (p) => {
               if (!isCurrentSendSession()) return;
               setUploadProgress({
@@ -2590,6 +4759,7 @@ export function BchatProposalChat({
             ...(cekBase64 ? { cekBase64 } : {}),
           });
         }
+        uploadAbortRef.current = null;
 
         attachmentUuids = manifestAttachments.map((a) => a.attachmentUuid);
 
@@ -2601,6 +4771,14 @@ export function BchatProposalChat({
         };
 
         finalPlaintext = JSON.stringify(manifest);
+      } else {
+        const firstUrl = extractFirstSafeUrl(text);
+        const linkPreview = firstUrl ? await fetchClientLinkPreviewBestEffort(firstUrl) : undefined;
+        finalPlaintext = encodeChatInnerPayload({
+          text,
+          replyTo: currentReplyTarget || undefined,
+          linkPreview,
+        });
       }
 
       const sendResult = await sendApplicationMessageFlow({
@@ -2612,6 +4790,7 @@ export function BchatProposalChat({
         clientMessageUuid,
         contentType: messageContentType,
         ...(messageContentType === 2 ? { attachmentUuids } : {}),
+        ...(currentReplyTarget ? { replyToMessageUuid: currentReplyTarget.messageUuid } : {}),
       });
 
       if (!isCurrentSendSession()) {
@@ -2629,6 +4808,7 @@ export function BchatProposalChat({
         plaintext: finalPlaintext,
         client_sent_at: sendResult.messageData.client_sent_at,
         created_at: sendResult.messageData.created_at,
+        delivery_status: sendResult.messageData.delivery_status || 'SENT',
       };
 
       setMessages((prev) => {
@@ -2644,7 +4824,13 @@ export function BchatProposalChat({
         subscriberRef.current.markSequenceProcessed(newMsgItem.server_sequence);
       }
 
+      if (user?.id) {
+        removeEncryptedLocalDraft(Number(user.id), sendRoomUuid);
+        window.dispatchEvent(new Event('bchat-drafts-changed'));
+      }
       setInputText('');
+      setReplyTarget(null);
+      setDraftStatusText(null);
       setPendingFiles([]);
       setUploadProgress(null);
       setTimeout(() => {
@@ -2653,7 +4839,13 @@ export function BchatProposalChat({
         }
       }, 50);
     } catch (err: any) {
+      uploadAbortRef.current = null;
       if (!isCurrentSendSession()) {
+        return;
+      }
+      const gateErr = extractGateFailureInput(err);
+      if (gateErr) {
+        handleLiveGateInvalidation(gateErr, sendSessionId, sendDeviceUuid);
         return;
       }
       if (
@@ -2677,7 +4869,7 @@ export function BchatProposalChat({
           err.errorCode === 'ROOM_REQUIRES_DEVICE_ONBOARDING' ||
           err.errorCode === 'ROOM_TRANSITIONING_EPOCH')
       ) {
-        fetchRoomDetail(sendRoomUuid, sendDeviceUuid)
+        fetchRoomDetailChecked(sendRoomUuid, sendDeviceUuid, sendSessionId)
           .then((res) => {
             if (res?.data && isCurrentSendSession()) {
               setRoomDetail(res.data);
@@ -2704,6 +4896,9 @@ export function BchatProposalChat({
   // Handler eksplisit pengguna untuk menginisiasi sesi aman generasi baru (Multi-Generation Session)
   const handleInitiateNewSession = async () => {
     if (
+      !isMountedRef.current ||
+      onboardingGateRef.current !== 'PASSED' ||
+      onboardingGate !== 'PASSED' ||
       isInitiatingSession ||
       handshakeInProgressRef.current ||
       !workerClientRef.current ||
@@ -2714,6 +4909,10 @@ export function BchatProposalChat({
       return;
     }
 
+    const capturedSessionId = sessionIdRef.current;
+    const activeDev = deviceUuid;
+    const activeRoom = roomSummary.room_uuid;
+
     setIsInitiatingSession(true);
     setSessionInitError(null);
     handshakeInProgressRef.current = true;
@@ -2721,10 +4920,18 @@ export function BchatProposalChat({
     try {
       await initiateNextSessionHandshakeFlow(
         workerClientRef.current,
-        roomSummary.room_uuid,
-        deviceUuid,
+        activeRoom,
+        activeDev,
         { fencing: fencingRef.current, allowSessionRotation: true }
       );
+
+      if (
+        !isMountedRef.current ||
+        sessionIdRef.current !== capturedSessionId ||
+        onboardingGateRef.current !== 'PASSED'
+      ) {
+        return;
+      }
 
       setIsUnrecoverableActiveRoom(false);
       setUnrecoverableMode('NONE');
@@ -2732,7 +4939,17 @@ export function BchatProposalChat({
       setSessionDivergenceInfo(null);
       setShowNewSessionConfirm(false);
       initializeChatSession();
-    } catch (err: any) {
+    } catch (err: unknown) {
+      if (!isMountedRef.current || sessionIdRef.current !== capturedSessionId) {
+        return;
+      }
+
+      const gateErr = extractGateFailureInput(err);
+      if (gateErr) {
+        handleLiveGateInvalidation(gateErr, capturedSessionId, activeDev);
+        return;
+      }
+
       let msg = 'Gagal menginisiasi sesi aman baru.';
       if (err instanceof BchatHandshakeCoordinatorError) {
         if (err.errorCode === 'FETCH_PARTNER_KEY_PACKAGE_FAILED') {
@@ -2745,24 +4962,49 @@ export function BchatProposalChat({
         } else {
           msg = err.message;
         }
-      } else if (err?.message) {
-        msg = err.message;
+      } else if (
+        err &&
+        typeof err === 'object' &&
+        'message' in err &&
+        typeof (err as { message?: unknown }).message === 'string' &&
+        (err as { message: string }).message
+      ) {
+        msg = (err as { message: string }).message;
       }
       setSessionInitError(msg);
     } finally {
-      setIsInitiatingSession(false);
-      handshakeInProgressRef.current = false;
+      if (sessionIdRef.current === capturedSessionId) {
+        handshakeInProgressRef.current = false;
+        if (isMountedRef.current) {
+          setIsInitiatingSession(false);
+        }
+      }
     }
   };
 
   const handleRetryRecovery = async () => {
-    if (!subscriberRef.current || isRetryingRecovery) return;
+    if (!subscriberRef.current || isRetryingRecovery || onboardingGateRef.current !== 'PASSED') return;
     setIsRetryingRecovery(true);
     try {
       await subscriberRef.current.retryRecovery();
       const updatedState = subscriberRef.current.getRecoveryState();
       setRecoveryState(updatedState);
-      if (!updatedState.isRecoveryRequired) {
+      const subState = subscriberRef.current.getSubscriptionState();
+      setConnectionStatus(mapSubscriptionStateToConnectionStatus(subState));
+      setIsSubscriberReadyForFlush(subscriberRef.current.isReadyForOutboundFlush());
+      const errDetail = subscriberRef.current.getLastReconcileErrorDetail();
+      if (updatedState.isRecoveryRequired && updatedState.failedSequence) {
+        setStatusDetail(
+          `Pemulihan dibutuhkan untuk pesan urutan #${updatedState.failedSequence}. Pesan baru tetap dapat diproses.`
+        );
+      } else if (subState === 'ERROR' || errDetail) {
+        setStatusDetail(
+          errDetail || 'Pemulihan sinkronisasi pesan dengan server gagal. Coba lagi nanti.'
+        );
+      } else if (
+        subState === 'SUBSCRIBED' &&
+        subscriberRef.current.getHasCompletedInitialReconcile()
+      ) {
         setStatusDetail(
           hasLocalGroupStateRef.current
             ? 'Terhubung aman via E2EE'
@@ -2785,14 +5027,91 @@ export function BchatProposalChat({
   // RENDER: ERROR / LOADING AWAL
   // ---------------------------------------------------------------------------
 
-  // Gate: Tampilkan onboarding jika perangkat belum terdaftar / perlu registrasi
-  if (onboardingGate === 'PENDING' || onboardingGate === 'ONBOARDING') {
+  // Mode embedded mengandalkan gate Inbox induk sepenuhnya tanpa fallback mandiri
+  if (embeddedInInbox && onboardingGate !== 'PASSED') {
+    if (onboardingGate === 'ERROR') {
+      return (
+        <div className="p-8 text-center bg-white rounded-3xl border border-rose-100 shadow-sm space-y-4 max-w-lg mx-auto my-12 font-sans">
+          <div className="w-14 h-14 mx-auto rounded-3xl bg-rose-50 border border-rose-100 flex items-center justify-center text-rose-600">
+            <AlertCircle className="w-7 h-7" />
+          </div>
+          <div>
+            <h3 className="font-bold text-slate-800 text-base">Verifikasi Perangkat E2EE Tertahan</h3>
+            <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+              {gateError || initError || 'Perangkat belum terverifikasi tepercaya oleh Inbox induk.'}
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[420px] p-8 text-center bg-white rounded-3xl border border-slate-100 shadow-sm space-y-3 max-w-lg mx-auto my-12 font-sans">
+        <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+        <p className="text-xs font-medium text-slate-500">
+          Menunggu verifikasi perangkat tepercaya dari Inbox...
+        </p>
+      </div>
+    );
+  }
+
+  // Gate standalone: memeriksa status perangkat di server (fail-closed)
+  if (!embeddedInInbox && onboardingGate === 'CHECKING') {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[460px] p-8 text-center bg-white rounded-3xl border border-slate-100 shadow-sm space-y-3 max-w-lg mx-auto my-12 font-sans">
+        <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+        <p className="text-xs font-medium text-slate-500">
+          Memeriksa kesiapan perangkat E2EE dengan server...
+        </p>
+      </div>
+    );
+  }
+
+  // Gate standalone: error verifikasi perangkat atau KeyPackage (fail-closed + tombol retry)
+  if (!embeddedInInbox && onboardingGate === 'ERROR') {
+    return (
+      <div className="p-8 text-center bg-white rounded-3xl border border-rose-100 shadow-sm space-y-4 max-w-lg mx-auto my-12 font-sans">
+        <div className="w-14 h-14 mx-auto rounded-3xl bg-rose-50 border border-rose-100 flex items-center justify-center text-rose-600">
+          <AlertCircle className="w-7 h-7" />
+        </div>
+        <div>
+          <h3 className="font-bold text-slate-800 text-base">Verifikasi Perangkat E2EE Tertahan</h3>
+          <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+            {gateError || initError || 'Gagal memverifikasi status perangkat E2EE dengan server.'}
+          </p>
+        </div>
+        <div className="pt-2 flex justify-center gap-3">
+          {onBack && (
+            <button
+              onClick={onBack}
+              className="px-4 py-2 border border-slate-200 text-slate-700 text-xs font-bold rounded-xl hover:bg-slate-50 transition"
+            >
+              Kembali
+            </button>
+          )}
+          <button
+            onClick={handleRetryStandaloneGate}
+            className="px-4 py-2 bg-emerald-600 text-white text-xs font-bold rounded-xl hover:bg-emerald-700 transition flex items-center gap-1.5 shadow-sm"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Coba Lagi
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Gate: Tampilkan onboarding jika perangkat belum terdaftar / perlu publikasi KeyPackage
+  if (
+    onboardingGate === 'PENDING' ||
+    onboardingGate === 'ONBOARDING' ||
+    onboardingGate === 'KEY_PACKAGE_REQUIRED'
+  ) {
     return (
       <BchatDeviceOnboarding
         currentUser={user ? { id: user.id, email: user.email, role: user.role } : null}
-        onDeviceReady={(devUuid) => {
-          setDeviceUuid(devUuid);
-          setOnboardingGate('PASSED');
+        initialPurpose={onboardingGate === 'KEY_PACKAGE_REQUIRED' ? 'keypackage' : 'onboarding'}
+        onDeviceReady={(devUuid, meta) => {
+          void handleStandaloneDeviceReady(devUuid, meta);
         }}
         onCancel={onBack}
         workerRpc={workerClientRef.current}
@@ -2805,10 +5124,7 @@ export function BchatProposalChat({
     return (
       <BchatDevicePairingGate
         deviceUuid={deviceUuid}
-        onPairingApproved={() => {
-          // Kembali ke ONBOARDING agar KeyPackage langsung dipublikasikan setelah perangkat tepercaya
-          setOnboardingGate('ONBOARDING');
-        }}
+        onPairingApproved={handleStandalonePairingApproved}
         onCancel={onBack}
       />
     );
@@ -3009,7 +5325,7 @@ export function BchatProposalChat({
           <button
             type="button"
             onClick={handleInitiateNewSession}
-            disabled={isInitiatingSession}
+            disabled={isInitiatingSession || onboardingGate !== 'PASSED'}
             className="px-5 py-2.5 bg-amber-600 text-white text-xs font-bold rounded-xl hover:bg-amber-700 disabled:opacity-60 transition shadow-sm flex items-center justify-center gap-2 cursor-pointer"
           >
             {isInitiatingSession ? (
@@ -3085,7 +5401,7 @@ export function BchatProposalChat({
           <button
             type="button"
             onClick={handleInitiateNewSession}
-            disabled={isInitiatingSession}
+            disabled={isInitiatingSession || onboardingGate !== 'PASSED'}
             className="px-5 py-2.5 bg-emerald-600 text-white text-xs font-bold rounded-xl hover:bg-emerald-700 disabled:opacity-60 transition shadow-sm flex items-center justify-center gap-2 cursor-pointer"
           >
             {isInitiatingSession ? (
@@ -3183,6 +5499,7 @@ export function BchatProposalChat({
             {!showNewSessionConfirm ? (
               <button
                 type="button"
+                disabled={isInitiatingSession || onboardingGate !== 'PASSED'}
                 onClick={() => setShowNewSessionConfirm(true)}
                 className="text-[11px] font-semibold text-amber-700 hover:text-amber-800 underline cursor-pointer"
               >
@@ -3210,7 +5527,7 @@ export function BchatProposalChat({
                   <button
                     type="button"
                     onClick={handleInitiateNewSession}
-                    disabled={isInitiatingSession}
+                    disabled={isInitiatingSession || onboardingGate !== 'PASSED'}
                     className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold rounded-lg transition flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
                   >
                     {isInitiatingSession ? (
@@ -3245,7 +5562,10 @@ export function BchatProposalChat({
               currentDeviceUuid={modalDeviceUuid}
               userId={Number(user.id)}
               incomingTransfer={incomingTransferRequest}
-              onIncomingHandled={() => setIncomingTransferRequest(null)}
+              onIncomingHandled={() => {
+              setIncomingTransferRequest(null);
+              void triggerMultiDeviceCommitRelayCheck();
+            }}
               onTransferSuccess={() =>
                 handleHistoryTransferSuccess(modalRoomUuid, modalSessionId, modalDeviceUuid, false)
               }
@@ -3372,15 +5692,62 @@ export function BchatProposalChat({
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/60 shrink-0">
                 <ShieldCheck className="w-3 h-3 text-emerald-600" /> E2EE MLS
               </span>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                  partnerOnline ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'
+                }`}
+                title="Status koneksi aktif mitra di ruang obrolan"
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${partnerOnline ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+                {partnerOnline ? 'Online' : 'Offline'}
+              </span>
+              {isRoomCurrentlyMuted(roomMuteOverride !== undefined ? roomMuteOverride : roomSummary?.mute) && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200 shrink-0" title="Notifikasi ruang dibisukan">
+                  <VolumeX className="w-3 h-3" />
+                </span>
+              )}
             </div>
             <p className="text-[11px] text-slate-500 truncate mt-0.5" title={judulSkripsi}>
-              {partnerRole} • <span className="text-slate-400">{judulSkripsi}</span>
+              {partnerTyping ? (
+                <span className="text-emerald-600 font-semibold italic">Sedang mengetik...</span>
+              ) : (
+                <>
+                  {partnerRole} • <span className="text-slate-400">{judulSkripsi}</span>
+                </>
+              )}
             </p>
           </div>
         </div>
 
         {/* Status Pill & Aksi Header */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Pencarian Lokal */}
+          <button
+            type="button"
+            onClick={() => {
+              setExtrasInitialTab('search');
+              setExtrasModalOpen(true);
+            }}
+            className="p-1.5 sm:px-2.5 sm:py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold rounded-full transition cursor-pointer inline-flex items-center gap-1"
+            title="Cari Pesan Lokal Terenkripsi"
+          >
+            <Search className="w-3.5 h-3.5 text-slate-600" />
+            <span className="hidden md:inline">Cari</span>
+          </button>
+
+          {/* Preferensi, Ekspor PDF, Keamanan */}
+          <button
+            type="button"
+            onClick={() => {
+              setExtrasInitialTab('preferences');
+              setExtrasModalOpen(true);
+            }}
+            className="p-1.5 sm:px-2.5 sm:py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold rounded-full transition cursor-pointer inline-flex items-center gap-1"
+            title="Preferensi, Bisukan Ruang, Ekspor PDF & Log Keamanan"
+          >
+            <Settings className="w-3.5 h-3.5 text-slate-600" />
+          </button>
+
           {/* Tombol Sinkronisasi Riwayat Chat (Tahap 2B) */}
           <button
             onClick={() => setIsHistoryTransferModalOpen(true)}
@@ -3454,8 +5821,8 @@ export function BchatProposalChat({
 
           {onBack && (
             <button
-              onClick={onBack}
-              className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl transition text-xs font-semibold"
+              onClick={handleSafeBack}
+              className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl transition text-xs font-semibold cursor-pointer"
               title="Kembali ke Riwayat"
             >
               Tutup
@@ -3463,6 +5830,110 @@ export function BchatProposalChat({
           )}
         </div>
       </div>
+
+      {/* Strip Status Layanan B-CHAT (jika MAINTENANCE / DEGRADED) */}
+      {serviceStatusBanner !== 'NORMAL' && (
+        <div className={`px-4 py-1.5 text-[11px] font-semibold flex items-center justify-center gap-2 border-b ${
+          serviceStatusBanner === 'MAINTENANCE'
+            ? 'bg-amber-50 text-amber-800 border-amber-200'
+            : 'bg-rose-50 text-rose-800 border-rose-200'
+        }`}>
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            {serviceStatusBanner === 'MAINTENANCE'
+              ? 'Layanan B-CHAT sedang dalam pemeliharaan terjadwal.'
+              : 'Sebagian layanan B-CHAT mengalami gangguan koneksi sementara.'}
+          </span>
+        </div>
+      )}
+
+      {/* In-App Toast Notification Generik */}
+      {inAppToastMsg && (
+        <div className="mx-4 mt-2 px-3.5 py-2 rounded-2xl bg-emerald-900 text-white text-xs flex items-center justify-between shadow-md animate-in fade-in">
+          <div>
+            <span className="font-bold">{inAppToastMsg.title}: </span>
+            <span>{inAppToastMsg.body}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setInAppToastMsg(null)}
+            className="text-emerald-200 hover:text-white ml-2 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Toolbar Multi-Select Salin / Tutup */}
+      {isMultiSelectMode && (
+        <div className="px-4 py-2 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between text-xs">
+          <span className="font-bold text-emerald-900">
+            {selectedMsgUuids.size} pesan dipilih
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={selectedMsgUuids.size === 0}
+              onClick={() => handleMultiSelectCopy(partnerName)}
+              className="inline-flex items-center gap-1 px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold disabled:opacity-40 cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" /> Salin
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsMultiSelectMode(false);
+                setSelectedMsgUuids(new Set());
+              }}
+              className="px-2.5 py-1 bg-white border border-slate-200 text-slate-700 rounded-lg font-semibold cursor-pointer"
+            >
+              Batal
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Banner Arsip Bimbingan Read-Only + Opsi Buka Kembali bagi Dosen */}
+      {isArchivedRoomDetail && (
+        <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-slate-700">
+            <Lock className="w-4 h-4 text-slate-500 shrink-0" />
+            <span>
+              <strong>Arsip (Hanya-Baca):</strong> Ruang bimbingan telah selesai/diarsipkan. Riwayat pesan dan berkas tetap dapat dibaca.
+            </span>
+          </div>
+          {roomDetail?.capabilities?.can_reopen && (
+            !showReopenConfirm ? (
+              <button
+                type="button"
+                onClick={() => setShowReopenConfirm(true)}
+                className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl cursor-pointer transition text-[11px]"
+              >
+                Buka Kembali Ruang
+              </button>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-800">Aktifkan kembali ruang ini?</span>
+                <button
+                  type="button"
+                  disabled={isReopeningRoom}
+                  onClick={handleReopenArchivedRoom}
+                  className="px-2.5 py-1 bg-emerald-700 text-white rounded-lg font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                >
+                  {isReopeningRoom ? 'Membuka...' : 'Ya, Buka'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowReopenConfirm(false)}
+                  className="px-2 py-1 bg-white border border-slate-300 text-slate-700 rounded-lg text-[11px] cursor-pointer"
+                >
+                  Batal
+                </button>
+              </div>
+            )
+          )}
+        </div>
+      )}
 
       {/* --------------------------------------------------------------------- */}
       {/* DAFTAR PESAN (MESSAGE CONTAINER) */}
@@ -3532,7 +6003,7 @@ export function BchatProposalChat({
                   roomDetail.my_membership?.role === 'mahasiswa' && (
                     <button
                       type="button"
-                      disabled={isInitiatingSession}
+                      disabled={isInitiatingSession || onboardingGate !== 'PASSED'}
                       onClick={handleInitiateNewSession}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold rounded-lg transition disabled:opacity-50 cursor-pointer"
                     >
@@ -3576,7 +6047,7 @@ export function BchatProposalChat({
                     {!showNewSessionConfirm ? (
                       <button
                         type="button"
-                        disabled={isInitiatingSession}
+                        disabled={isInitiatingSession || onboardingGate !== 'PASSED'}
                         onClick={() => setShowNewSessionConfirm(true)}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold rounded-lg transition disabled:opacity-50 cursor-pointer"
                       >
@@ -3589,7 +6060,7 @@ export function BchatProposalChat({
                         </span>
                         <button
                           type="button"
-                          disabled={isInitiatingSession}
+                          disabled={isInitiatingSession || onboardingGate !== 'PASSED'}
                           onClick={handleInitiateNewSession}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-semibold rounded-lg transition disabled:opacity-50 cursor-pointer"
                         >
@@ -3677,19 +6148,44 @@ export function BchatProposalChat({
           </div>
         )}
 
-        {/* State Kosong */}
-        {messages.length === 0 && (
-          <div className="flex flex-col items-center justify-center h-48 text-center text-slate-400 space-y-2">
-            <div className="w-12 h-12 rounded-2xl bg-white border border-slate-200/70 flex items-center justify-center text-slate-400 shadow-2xs">
+        {/* Tombol Infinite Scroll Muat Pesan Lebih Lama */}
+        {transformedMessages.length > 0 && hasMoreOlder && (
+          <div className="flex justify-center pb-1">
+            <button
+              type="button"
+              disabled={isLoadingOlder}
+              onClick={handleLoadOlderMessages}
+              className="px-3 py-1 bg-white hover:bg-slate-100 border border-slate-200 rounded-full text-[11px] font-semibold text-slate-600 shadow-2xs transition cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+            >
+              {isLoadingOlder && <Loader2 className="w-3 h-3 animate-spin" />}
+              <span>{isLoadingOlder ? 'Memuat pesan lama...' : 'Muat pesan lebih lama'}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Indikator Verifikasi Keamanan File Saat Download */}
+        {isVerifyingDownloadFile && (
+          <div className="sticky top-2 z-20 mx-auto max-w-md px-3.5 py-2 rounded-2xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold flex items-center justify-center gap-2 shadow-sm">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>Memverifikasi keamanan dan struktur file...</span>
+          </div>
+        )}
+
+        {/* State Kosong — Kartu Sambutan Tahap Bimbingan */}
+        {transformedMessages.length === 0 && offlineOutbox.length === 0 && (
+          <div className="flex flex-col items-center justify-center h-52 text-center text-slate-500 space-y-2.5">
+            <div className="w-12 h-12 rounded-2xl bg-white border border-slate-200/70 flex items-center justify-center text-emerald-600 shadow-2xs">
               <User className="w-6 h-6" />
             </div>
-            <p className="text-xs font-medium">Belum ada pesan dalam ruang konsultasi ini.</p>
+            <p className="text-xs font-bold text-slate-700">
+              {formatWelcomeStageNotice(effectiveStageRaw, isLecturerViewer)}
+            </p>
             <p className="text-[11px] text-slate-400 max-w-xs">
-              Mulai komunikasi mengenai revisi proposal, rumusan masalah, atau jadwal bimbingan.
+              Seluruh pesan dan berkas bimbingan dilindungi enkripsi End-to-End (MLS).
             </p>
             <button
               onClick={() => setIsHistoryTransferModalOpen(true)}
-              className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-teal-700 hover:text-teal-800 text-xs font-semibold rounded-xl shadow-2xs transition cursor-pointer"
+              className="mt-1 inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-teal-700 hover:text-teal-800 text-xs font-semibold rounded-xl shadow-2xs transition cursor-pointer"
             >
               <History className="w-3.5 h-3.5 text-teal-600" />
               <span>Sinkronkan Riwayat dari Perangkat Lain</span>
@@ -3697,11 +6193,21 @@ export function BchatProposalChat({
           </div>
         )}
 
-        {/* Daftar Bubble Pesan */}
-        {messages.map((msg) => {
+        {/* Daftar Bubble Pesan (Terkelompok per Tanggal & Pengirim + Reply/Edit/Delete/Read) */}
+        {transformedMessages.map((msg, idx) => {
           const isSelf = msg.is_self;
           const timeStr = formatMessageTime(msg.created_at || msg.client_sent_at);
           const hasError = !!msg.error || isHistoryTombstonePlaintext(msg.plaintext);
+
+          const prevMsg = idx > 0 ? transformedMessages[idx - 1] : undefined;
+          const currDayKey = getCalendarDayKey(msg.created_at || msg.client_sent_at);
+          const prevDayKey = prevMsg
+            ? getCalendarDayKey(prevMsg.created_at || prevMsg.client_sent_at)
+            : null;
+          const showDateDivider = idx === 0 || currDayKey !== prevDayKey;
+          const isGrouped = !showDateDivider && shouldGroupConsecutiveMessages(prevMsg, msg);
+          const showUnreadDivider =
+            firstUnreadSeq !== null && msg.server_sequence === firstUnreadSeq && !isSelf;
 
           // Klasifikasi status pesan kriptografis (termasuk tombstone yang dimuat ulang dari IndexedDB)
           const isIntegrityError =
@@ -3811,205 +6317,518 @@ export function BchatProposalChat({
             );
           }
 
-          // Kasus 3: Pesan Terdekripsi (Teks atau Lampiran Manifest)
+          // Kasus 3: Pesan Terdekripsi (Teks, Reply/Edit/Delete, Link Preview, atau Lampiran Manifest)
           const isManifestCandidate =
-            msg.content_type === 2 ||
-            (typeof msg.plaintext === 'string' &&
-              msg.plaintext.trim().startsWith('{') &&
-              msg.plaintext.includes('"ATTACHMENT_MANIFEST"'));
-          const manifest = isManifestCandidate ? parseAttachmentManifest(msg.plaintext) : null;
+            !msg.isDeleted &&
+            (msg.content_type === 2 ||
+              (typeof msg.displayPlaintext === 'string' &&
+                msg.displayPlaintext.trim().startsWith('{') &&
+                msg.displayPlaintext.includes('"ATTACHMENT_MANIFEST"')));
+          const manifest = isManifestCandidate ? parseAttachmentManifest(msg.displayPlaintext) : null;
           const isCorruptManifest = isManifestCandidate && !manifest && !hasError;
+          const textCss = getTextSizeCssClass(uiPrefs.textSize);
+          const canEditThisMsg =
+            isSelf &&
+            !msg.isDeleted &&
+            !hasError &&
+            msg.content_type === 1 &&
+            roomDetail?.status === 'ACTIVE' &&
+            hasLocalGroupState &&
+            isWithinEditWindow(msg.created_at || msg.client_sent_at);
+          const canDeleteThisMsg =
+            isSelf &&
+            !msg.isDeleted &&
+            !hasError &&
+            roomDetail?.status === 'ACTIVE' &&
+            hasLocalGroupState;
+          const isLongBody = !msg.isDeleted && msg.displayPlaintext.length > 420;
+          const isExpandedBody = expandedLongMsgUuids.has(msg.message_uuid);
+          const shownBodyText =
+            isLongBody && !isExpandedBody
+              ? `${msg.displayPlaintext.slice(0, 420)}...`
+              : msg.displayPlaintext;
+          const textSegments = !isManifestCandidate ? splitTextIntoSegments(shownBodyText) : [];
+          const isSelectedForMulti = selectedMsgUuids.has(msg.message_uuid);
+          const isHighlighted = highlightedMsgUuid === msg.message_uuid;
 
           return (
-            <div
-              key={`${msg.server_sequence}_${msg.message_uuid}`}
-              data-bchat-message-bubble="true"
-              data-bchat-sequence={msg.server_sequence}
-              data-bchat-status={hasError || isCorruptManifest ? 'error' : manifest ? 'attachment' : 'normal'}
-              className={`flex flex-col ${isSelf ? 'items-end' : 'items-start'}`}
-            >
+            <React.Fragment key={`${msg.server_sequence}_${msg.message_uuid}`}>
+              {showDateDivider && (
+                <div className="flex justify-center py-2">
+                  <span className="px-3 py-0.5 rounded-full bg-slate-200/80 text-slate-600 text-[10px] font-bold shadow-2xs">
+                    {formatChatDateDivider(msg.created_at || msg.client_sent_at)}
+                  </span>
+                </div>
+              )}
+
+              {showUnreadDivider && (
+                <div className="flex items-center gap-2 py-1.5">
+                  <div className="flex-1 h-px bg-emerald-300" />
+                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold tracking-wide uppercase">
+                    Pesan Belum Dibaca
+                  </span>
+                  <div className="flex-1 h-px bg-emerald-300" />
+                </div>
+              )}
+
               <div
-                className={`max-w-[85%] sm:max-w-[70%] px-4 py-2.5 rounded-2xl text-xs leading-relaxed transition-all shadow-xs ${
-                  isSelf
-                    ? 'bg-emerald-600 text-white rounded-br-xs'
-                    : 'bg-white text-slate-800 border border-slate-200/80 rounded-bl-xs'
-                } ${hasError || isCorruptManifest ? 'border-rose-400 bg-rose-50 text-rose-800' : ''}`}
+                id={`bchat-msg-${msg.message_uuid}`}
+                data-bchat-message-bubble="true"
+                data-bchat-sequence={msg.server_sequence}
+                data-bchat-is-self={isSelf ? 'true' : 'false'}
+                data-bchat-status={
+                  msg.isDeleted
+                    ? 'deleted'
+                    : hasError || isCorruptManifest
+                    ? 'error'
+                    : manifest
+                    ? 'attachment'
+                    : 'normal'
+                }
+                className={`group flex flex-col ${isSelf ? 'items-end' : 'items-start'} ${
+                  isGrouped ? '!mt-1' : 'mt-2'
+                }`}
               >
-                {/* Sender Tag untuk Pengirim Peer */}
-                {!isSelf && (
-                  <p className="text-[10px] font-bold text-emerald-700 mb-1">
-                    {partnerName}
-                  </p>
-                )}
+                <div className="flex items-end gap-1.5 max-w-[90%] sm:max-w-[74%]">
+                  {isMultiSelectMode && (
+                    <input
+                      type="checkbox"
+                      checked={isSelectedForMulti}
+                      onChange={(e) => {
+                        setSelectedMsgUuids((prev) => {
+                          const next = new Set(prev);
+                          if (e.target.checked) next.add(msg.message_uuid);
+                          else next.delete(msg.message_uuid);
+                          return next;
+                        });
+                      }}
+                      className="mb-2 rounded border-slate-300 text-emerald-600 shrink-0 cursor-pointer"
+                    />
+                  )}
 
-                {/* Kasus 3A: Manifest Rusak */}
-                {isCorruptManifest && (
-                  <div className="space-y-1">
-                    <p className="text-rose-700 font-semibold flex items-center gap-1 text-[11px]">
-                      <AlertCircle className="w-3.5 h-3.5" />
-                      <span>Manifest Lampiran Rusak</span>
-                    </p>
-                    <p className="text-[11px] text-rose-600">
-                      Struktur manifest lampiran terenkripsi tidak valid atau tidak sesuai spesifikasi kanonikal.
-                    </p>
-                  </div>
-                )}
-
-                {/* Kasus 3B: Manifest Lampiran Valid */}
-                {manifest && (
-                  <div className="space-y-2">
-                    {/* Teks Pesan / Keterangan Pendamping Jika Ada */}
-                    {manifest.text && (
-                      <p data-bchat-message-text="true" className="whitespace-pre-wrap break-words">
-                        {manifest.text}
+                  <div
+                    className={`px-4 py-2.5 rounded-2xl ${textCss} transition-all shadow-xs ${
+                      msg.isDeleted
+                        ? 'bg-slate-100 text-slate-500 border border-slate-200 italic'
+                        : isSelf
+                        ? 'bg-emerald-600 text-white rounded-br-xs'
+                        : 'bg-white text-slate-800 border border-slate-200/80 rounded-bl-xs'
+                    } ${hasError || isCorruptManifest ? 'border-rose-400 bg-rose-50 text-rose-800' : ''} ${
+                      isHighlighted ? 'ring-2 ring-amber-400 ring-offset-2' : ''
+                    }`}
+                  >
+                    {/* Sender Tag untuk Pengirim Peer */}
+                    {!isSelf && !isGrouped && (
+                      <p className="text-[10px] font-bold text-emerald-700 mb-1">
+                        {partnerName}
                       </p>
                     )}
 
-                    {/* Kartu Daftar Lampiran Terenkripsi */}
-                    <div className="space-y-1.5 pt-1">
-                      {manifest.attachments.map((att) => {
-                        const key = `${msg.message_uuid}_${att.attachmentUuid}`;
-                        const dl = downloadStateMap[key] || { status: 'IDLE' };
+                    {/* Kutipan Reply */}
+                    {!msg.isDeleted && msg.replyTo && (
+                      <div
+                        className={`mb-2 px-2.5 py-1.5 rounded-xl border-l-2 text-[11px] ${
+                          isSelf
+                            ? 'bg-emerald-700/70 border-emerald-200 text-emerald-50'
+                            : 'bg-slate-100 border-emerald-500 text-slate-600'
+                        }`}
+                      >
+                        <p className="font-bold text-[10px]">
+                          {msg.replyTo.senderId === Number(user?.id) ? 'Anda' : partnerName}
+                        </p>
+                        <p className="truncate max-w-xs">{msg.replyTo.excerpt}</p>
+                      </div>
+                    )}
 
-                        return (
-                          <div
-                            key={att.attachmentUuid}
-                            data-bchat-attachment-item={att.attachmentUuid}
-                            className={`p-2.5 rounded-xl border flex items-center justify-between gap-3 transition ${
-                              isSelf
-                                ? 'bg-emerald-700/60 border-emerald-500/50 text-white'
-                                : 'bg-slate-50 border-slate-200/90 text-slate-800'
-                            }`}
-                          >
-                            <div className="min-w-0 flex items-center gap-2.5">
+                    {/* Kasus 3A: Manifest Rusak */}
+                    {isCorruptManifest && (
+                      <div className="space-y-1">
+                        <p className="text-rose-700 font-semibold flex items-center gap-1 text-[11px]">
+                          <AlertCircle className="w-3.5 h-3.5" />
+                          <span>Manifest Lampiran Rusak</span>
+                        </p>
+                        <p className="text-[11px] text-rose-600">
+                          Struktur manifest lampiran terenkripsi tidak valid atau tidak sesuai spesifikasi kanonikal.
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Kasus 3B: Manifest Lampiran Valid */}
+                    {manifest && (
+                      <div className="space-y-2">
+                        {manifest.text && (
+                          <p data-bchat-message-text="true" className="whitespace-pre-wrap break-words">
+                            {manifest.text}
+                          </p>
+                        )}
+
+                        {manifest.attachments.length > 1 && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadAllAttachments(msg, manifest.attachments)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                                isSelf
+                                  ? 'bg-white/20 hover:bg-white/30 text-white'
+                                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200'
+                              }`}
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Unduh Semua ({manifest.attachments.length})</span>
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="space-y-1.5 pt-1">
+                          {manifest.attachments.map((att) => {
+                            const key = `${msg.message_uuid}_${att.attachmentUuid}`;
+                            const dl = downloadStateMap[key] || { status: 'IDLE' };
+                            const isPdfAttachment =
+                              att.fileName.toLowerCase().endsWith('.pdf') ||
+                              att.mimeType.toLowerCase() === 'application/pdf';
+
+                            return (
                               <div
-                                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                                key={att.attachmentUuid}
+                                data-bchat-attachment-item={att.attachmentUuid}
+                                className={`p-2.5 rounded-xl border flex items-center justify-between gap-3 transition ${
                                   isSelf
-                                    ? 'bg-emerald-800/80 text-emerald-200'
-                                    : 'bg-white border border-slate-200 text-emerald-600'
+                                    ? 'bg-emerald-700/60 border-emerald-500/50 text-white'
+                                    : 'bg-slate-50 border-slate-200/90 text-slate-800'
                                 }`}
                               >
-                                <FileText className="w-4 h-4" />
+                                <div className="min-w-0 flex items-center gap-2.5">
+                                  <div
+                                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                                      isSelf
+                                        ? 'bg-emerald-800/80 text-emerald-200'
+                                        : 'bg-white border border-slate-200 text-emerald-600'
+                                    }`}
+                                  >
+                                    <FileText className="w-4 h-4" />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <p
+                                      className="font-semibold text-xs truncate max-w-[160px] sm:max-w-[230px]"
+                                      title={att.fileName}
+                                    >
+                                      {att.fileName}
+                                    </p>
+                                    <p
+                                      className={`text-[10px] mt-0.5 ${
+                                        isSelf ? 'text-emerald-200' : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {formatAttachmentSize(att.fileSizeBytes)} • {att.totalChunks} chunk
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <div className="shrink-0 flex items-center gap-1">
+                                  {isPdfAttachment && (dl.status === 'IDLE' || dl.status === 'READY') && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleDownloadAttachment(msg, att, { previewPdfOnly: true })
+                                      }
+                                      className={`px-2 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                                        isSelf
+                                          ? 'bg-white/15 hover:bg-white/25 text-white'
+                                          : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
+                                      }`}
+                                      title="Pratinjau PDF (Sandboxed)"
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                      <span className="hidden sm:inline">Pratinjau</span>
+                                    </button>
+                                  )}
+
+                                  {dl.status === 'IDLE' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadAttachment(msg, att)}
+                                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shadow-xs ${
+                                        isSelf
+                                          ? 'bg-white/20 hover:bg-white/30 text-white'
+                                          : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                      }`}
+                                      title="Unduh & Verifikasi Integritas E2EE"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                      <span className="hidden sm:inline">Unduh</span>
+                                    </button>
+                                  )}
+
+                                  {dl.status === 'DOWNLOADING' && (
+                                    <div className="flex items-center gap-1.5 text-xs font-medium px-2 py-1">
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-300" />
+                                      <span className="text-[11px]">{dl.percent ?? 0}%</span>
+                                    </div>
+                                  )}
+
+                                  {dl.status === 'VERIFYING' && (
+                                    <div className="flex items-center gap-1.5 text-xs font-medium px-2 py-1">
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                                      <span className="text-[11px]">Verifikasi...</span>
+                                    </div>
+                                  )}
+
+                                  {dl.status === 'READY' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadAttachment(msg, att)}
+                                      className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-100 hover:bg-emerald-200 text-emerald-800 flex items-center gap-1.5 transition cursor-pointer shadow-xs"
+                                      title="Buka / Simpan Kembali Berkas"
+                                    >
+                                      <FileCheck className="w-3.5 h-3.5 text-emerald-700" />
+                                      <span className="hidden sm:inline">Buka</span>
+                                    </button>
+                                  )}
+
+                                  {dl.status === 'ERROR' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadAttachment(msg, att)}
+                                      className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-rose-100 hover:bg-rose-200 text-rose-800 flex items-center gap-1 transition cursor-pointer"
+                                      title={dl.error || 'Gagal verifikasi. Klik untuk coba lagi.'}
+                                    >
+                                      <FileX className="w-3.5 h-3.5 text-rose-600" />
+                                      <span>Ulangi</span>
+                                    </button>
+                                  )}
+                                </div>
                               </div>
-                              <div className="min-w-0">
-                                <p
-                                  className="font-semibold text-xs truncate max-w-[180px] sm:max-w-[260px]"
-                                  title={att.fileName}
-                                >
-                                  {att.fileName}
-                                </p>
-                                <p
-                                  className={`text-[10px] mt-0.5 ${
-                                    isSelf ? 'text-emerald-200' : 'text-slate-400'
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Kasus 3C: Pesan Teks Normal + Tautan Tervalidasi + Expand */}
+                    {!isManifestCandidate && (
+                      <div className="space-y-1.5">
+                        <p data-bchat-message-text="true" className="whitespace-pre-wrap break-words">
+                          {msg.isDeleted ? (
+                            'Pesan ini telah dihapus'
+                          ) : (
+                            textSegments.map((seg, sIdx) =>
+                              seg.type === 'link' ? (
+                                <button
+                                  key={sIdx}
+                                  type="button"
+                                  onClick={() => setExternalLinkConfirmUrl(seg.value)}
+                                  className={`underline font-medium inline-flex items-center gap-0.5 cursor-pointer ${
+                                    isSelf ? 'text-emerald-100 hover:text-white' : 'text-emerald-700 hover:text-emerald-900'
                                   }`}
                                 >
-                                  {formatAttachmentSize(att.fileSizeBytes)} • {att.totalChunks} chunk
-                                </p>
-                              </div>
-                            </div>
-
-                            <div className="shrink-0 flex items-center gap-1.5">
-                              {dl.status === 'IDLE' && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleDownloadAttachment(msg, att)}
-                                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shadow-xs ${
-                                    isSelf
-                                      ? 'bg-white/20 hover:bg-white/30 text-white'
-                                      : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                                  }`}
-                                  title="Unduh & Verifikasi Integritas E2EE"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span className="hidden sm:inline">Unduh</span>
+                                  <span>{seg.value}</span>
+                                  <ExternalLink className="w-3 h-3 inline shrink-0" />
                                 </button>
-                              )}
+                              ) : (
+                                <React.Fragment key={sIdx}>{seg.value}</React.Fragment>
+                              )
+                            )
+                          )}
+                          {hasError ? ` [Detail: ${msg.error}]` : ''}
+                        </p>
 
-                              {dl.status === 'DOWNLOADING' && (
-                                <div className="flex items-center gap-1.5 text-xs font-medium px-2 py-1">
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-300" />
-                                  <span className="text-[11px]">{dl.percent ?? 0}%</span>
-                                </div>
-                              )}
+                        {isLongBody && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedLongMsgUuids((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(msg.message_uuid)) next.delete(msg.message_uuid);
+                                else next.add(msg.message_uuid);
+                                return next;
+                              })
+                            }
+                            className={`text-[11px] font-bold underline cursor-pointer ${
+                              isSelf ? 'text-emerald-100' : 'text-emerald-700'
+                            }`}
+                          >
+                            {isExpandedBody ? 'Tampilkan lebih sedikit' : 'Lihat selengkapnya'}
+                          </button>
+                        )}
 
-                              {dl.status === 'VERIFYING' && (
-                                <div className="flex items-center gap-1.5 text-xs font-medium px-2 py-1">
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
-                                  <span className="text-[11px]">Verifikasi...</span>
-                                </div>
-                              )}
+                        {/* Kartu Pratinjau Tautan Sisi Klien */}
+                        {!msg.isDeleted && msg.linkPreview && (
+                          <button
+                            type="button"
+                            onClick={() => setExternalLinkConfirmUrl(msg.linkPreview!.url)}
+                            className={`w-full text-left p-2.5 rounded-xl border text-[11px] transition cursor-pointer ${
+                              isSelf
+                                ? 'bg-emerald-700/60 border-emerald-500/50 text-emerald-50 hover:bg-emerald-700'
+                                : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <p className="font-bold truncate">{msg.linkPreview.title || msg.linkPreview.domain}</p>
+                            {msg.linkPreview.description && (
+                              <p className="text-[10px] opacity-85 line-clamp-2 mt-0.5">
+                                {msg.linkPreview.description}
+                              </p>
+                            )}
+                            <p className="text-[10px] opacity-75 truncate mt-1 flex items-center gap-1">
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                              {msg.linkPreview.domain}
+                            </p>
+                          </button>
+                        )}
+                      </div>
+                    )}
 
-                              {dl.status === 'READY' && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleDownloadAttachment(msg, att)}
-                                  className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-100 hover:bg-emerald-200 text-emerald-800 flex items-center gap-1.5 transition cursor-pointer shadow-xs"
-                                  title="Buka / Simpan Kembali Berkas"
-                                >
-                                  <FileCheck className="w-3.5 h-3.5 text-emerald-700" />
-                                  <span className="hidden sm:inline">Buka</span>
-                                </button>
-                              )}
-
-                              {dl.status === 'ERROR' && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleDownloadAttachment(msg, att)}
-                                  className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-rose-100 hover:bg-rose-200 text-rose-800 flex items-center gap-1 transition cursor-pointer"
-                                  title={dl.error || 'Gagal verifikasi. Klik untuk coba lagi.'}
-                                >
-                                  <FileX className="w-3.5 h-3.5 text-rose-600" />
-                                  <span>Ulangi</span>
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
+                    {/* Metadata Bawah (Diedit, Waktu & 3-Status Tanda Terima) */}
+                    <div
+                      className={`flex items-center justify-end gap-1 mt-1 text-[10px] ${
+                        msg.isDeleted
+                          ? 'text-slate-400'
+                          : isSelf
+                          ? 'text-emerald-100/90'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {msg.isEdited && !msg.isDeleted && <span>Diedit •</span>}
+                      <span>{timeStr}</span>
+                      {isSelf && !msg.isDeleted && (
+                        <span
+                          title={
+                            msg.delivery_status === 'READ'
+                              ? 'Dibaca'
+                              : msg.delivery_status === 'DELIVERED'
+                              ? 'Diterima di perangkat mitra'
+                              : 'Terkirim ke server'
+                          }
+                        >
+                          {msg.delivery_status === 'READ' ? (
+                            <CheckCheck className="w-3.5 h-3.5 text-sky-200" />
+                          ) : msg.delivery_status === 'DELIVERED' ? (
+                            <CheckCheck className="w-3.5 h-3.5 text-emerald-200/75" />
+                          ) : (
+                            <Check className="w-3.5 h-3.5 text-emerald-200/80" />
+                          )}
+                        </span>
+                      )}
+                      {hasError && (
+                        <span title={msg.error} className="text-rose-600 font-bold">
+                          <AlertCircle className="w-3 h-3 inline" />
+                        </span>
+                      )}
                     </div>
                   </div>
-                )}
-
-                {/* Kasus 3C: Pesan Teks Normal */}
-                {!isManifestCandidate && (
-                  <p data-bchat-message-text="true" className="whitespace-pre-wrap break-words">
-                    {msg.plaintext}
-                    {hasError ? ` [Detail: ${msg.error}]` : ''}
-                  </p>
-                )}
-
-                {/* Metadata Bawah (Waktu & Indikator Transmisi) */}
-                <div
-                  className={`flex items-center justify-end gap-1 mt-1 text-[10px] ${
-                    isSelf ? 'text-emerald-100/90' : 'text-slate-400'
-                  }`}
-                >
-                  <span>{timeStr}</span>
-                  {isSelf && (
-                    <span title="Pesan terkirim via MLS">
-                      <CheckCheck className="w-3.5 h-3.5 text-emerald-200" />
-                    </span>
-                  )}
-                  {hasError && (
-                    <span title={msg.error} className="text-rose-600 font-bold">
-                      <AlertCircle className="w-3 h-3 inline" />
-                    </span>
-                  )}
                 </div>
+
+                {/* Tombol Aksi Cepat Pesan (Balas, Sunting <= 10m, Hapus, Multi-Pilih) */}
+                {!msg.isDeleted && !hasError && (
+                  <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-1 mt-0.5 px-1 text-[10px] text-slate-500">
+                    {roomDetail?.status === 'ACTIVE' && hasLocalGroupState && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingTarget(null);
+                          setReplyTarget({
+                            messageUuid: msg.message_uuid,
+                            senderId: msg.sender_id,
+                            excerpt: (msg.displayPlaintext || '[Lampiran Terenkripsi]').slice(0, 120),
+                          });
+                        }}
+                        className="p-1 hover:text-emerald-700 rounded cursor-pointer inline-flex items-center gap-0.5"
+                        title="Balas pesan"
+                      >
+                        <Reply className="w-3 h-3" /> Balas
+                      </button>
+                    )}
+                    {canEditThisMsg && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplyTarget(null);
+                          setEditingTarget(msg);
+                          setInputText(msg.displayPlaintext);
+                        }}
+                        className="p-1 hover:text-amber-700 rounded cursor-pointer inline-flex items-center gap-0.5"
+                        title="Sunting pesan (batas 10 menit)"
+                      >
+                        <Pencil className="w-3 h-3" /> Sunting
+                      </button>
+                    )}
+                    {canDeleteThisMsg && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteConfirmTarget(msg)}
+                        className="p-1 hover:text-rose-700 rounded cursor-pointer inline-flex items-center gap-0.5"
+                        title="Hapus pesan"
+                      >
+                        <Trash2 className="w-3 h-3" /> Hapus
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMultiSelectMode(true);
+                        setSelectedMsgUuids((prev) => new Set(prev).add(msg.message_uuid));
+                      }}
+                      className="p-1 hover:text-slate-800 rounded cursor-pointer inline-flex items-center gap-0.5"
+                      title="Pilih pesan untuk salin massal"
+                    >
+                      <CheckSquare className="w-3 h-3" /> Pilih
+                    </button>
+                  </div>
+                )}
               </div>
-            </div>
+            </React.Fragment>
           );
         })}
 
+        {/* Gelembung Offline Outbox (Menunggu dikirim / Gagal + Coba lagi / Batalkan) */}
+        {offlineOutbox.map((q) => (
+          <div key={q.clientMessageUuid} className="flex flex-col items-end mt-2">
+            <div className="max-w-[85%] sm:max-w-[70%] px-4 py-2.5 rounded-2xl rounded-br-xs text-xs bg-emerald-50 border border-emerald-200 text-emerald-950 shadow-2xs space-y-1.5">
+              <p className="whitespace-pre-wrap break-words">{q.text}</p>
+              <div className="flex flex-wrap items-center justify-end gap-2 text-[10px]">
+                <span className={`font-semibold inline-flex items-center gap-1 ${q.status === 'FAILED' ? 'text-rose-700' : 'text-amber-700'}`}>
+                  <Clock className="w-3 h-3" />
+                  {q.status === 'FAILED' ? 'Gagal dikirim' : q.status === 'SENDING' ? 'Mengirim...' : 'Menunggu dikirim'}
+                </span>
+                {q.status === 'FAILED' && (
+                  <button
+                    type="button"
+                    onClick={() => requestManualRetryItem(q.clientMessageUuid)}
+                    className="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold cursor-pointer"
+                  >
+                    Coba lagi
+                  </button>
+                )}
+                {q.status !== 'SENDING' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelQueuedMessage(q.clientMessageUuid)}
+                    className="px-2 py-0.5 rounded bg-rose-100 text-rose-700 font-bold cursor-pointer"
+                  >
+                    Batalkan
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        ))}
+
         <div ref={messagesEndRef} />
 
-        {/* Floating Scroll to Bottom Button */}
-        {showScrollBottom && (
+        {/* Floating Scroll to Bottom / X Pesan Baru Button */}
+        {(showScrollBottom || unreadNewBelowCount > 0) && (
           <button
-            onClick={() => scrollToBottom(true)}
-            className="fixed bottom-24 right-8 p-2.5 bg-white text-slate-700 border border-slate-200 rounded-full shadow-lg hover:bg-slate-50 transition z-20 flex items-center justify-center"
+            onClick={() => {
+              setUnreadNewBelowCount(0);
+              scrollToBottom(true);
+            }}
+            className="fixed bottom-24 right-8 px-3 py-2 bg-white text-slate-700 border border-slate-200 rounded-full shadow-lg hover:bg-slate-50 transition z-20 flex items-center gap-1.5 cursor-pointer text-xs font-bold"
             title="Scroll ke pesan terbaru"
           >
+            {unreadNewBelowCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px]">
+                {unreadNewBelowCount} pesan baru
+              </span>
+            )}
             <ArrowDown className="w-4 h-4" />
           </button>
         )}
@@ -4045,15 +6864,31 @@ export function BchatProposalChat({
           </div>
         )}
 
-        {/* Progress Bar Unggah Ciphertext Chunk */}
+        {/* Progress Bar Unggah Ciphertext Chunk + Pembatalan */}
         {uploadProgress && (
           <div className="mb-2.5 p-2.5 bg-emerald-50 border border-emerald-200 rounded-2xl text-xs space-y-1.5 text-emerald-800">
-            <div className="flex items-center justify-between font-semibold">
-              <span className="flex items-center gap-1.5">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+            <div className="flex items-center justify-between font-semibold gap-2">
+              <span className="flex items-center gap-1.5 truncate">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
                 {uploadProgress.status}
               </span>
-              <span>{uploadProgress.percent}%</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span>{uploadProgress.percent}%</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (
+                      typeof window === 'undefined' ||
+                      window.confirm('Batalkan unggahan berkas yang sedang berjalan?')
+                    ) {
+                      uploadAbortRef.current?.abort();
+                    }
+                  }}
+                  className="px-2 py-0.5 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-700 text-[10px] font-bold cursor-pointer"
+                >
+                  Batalkan
+                </button>
+              </div>
             </div>
             <div className="w-full bg-emerald-200/60 rounded-full h-1.5 overflow-hidden">
               <div
@@ -4061,6 +6896,59 @@ export function BchatProposalChat({
                 style={{ width: `${uploadProgress.percent}%` }}
               />
             </div>
+          </div>
+        )}
+
+        {/* Banner Mode Balas (Reply) / Sunting (Edit) + Indikator Draf Lokal */}
+        {(replyTarget || editingTarget || draftStatusText) && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
+            {replyTarget ? (
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <Reply className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span className="font-bold text-slate-700 shrink-0">Membalas:</span>
+                <span className="truncate text-slate-500">{replyTarget.excerpt}</span>
+                <button
+                  type="button"
+                  onClick={() => setReplyTarget(null)}
+                  className="text-slate-400 hover:text-rose-600 ml-auto cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : editingTarget ? (
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <Pencil className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span className="font-bold text-amber-800 shrink-0">Menyunting pesan</span>
+                <span className="truncate text-slate-500">{editingTarget.displayPlaintext}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingTarget(null);
+                    setInputText('');
+                  }}
+                  className="text-slate-400 hover:text-rose-600 ml-auto cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <span className="text-slate-400" />
+            )}
+
+            {draftStatusText && !editingTarget && (
+              <div className="flex items-center gap-2 text-[10px] text-slate-500 shrink-0">
+                <span>{draftStatusText}</span>
+                {inputText.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleDeleteLocalDraft}
+                    className="text-rose-600 hover:underline font-semibold cursor-pointer"
+                  >
+                    Hapus draf
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -4101,19 +6989,79 @@ export function BchatProposalChat({
           </div>
         )}
 
-        {/* Banner Transisi Epoch Multi-Device (Opsi B) */}
+        {/* Banner Transisi Epoch Multi-Device (Opsi B) + Aksi Pembatalan Bila Macet */}
         {isTransitioningEpoch && (
           <div
             data-bchat-transitioning-banner="true"
-            className="mb-2.5 p-3 bg-blue-50/90 border border-blue-200 rounded-2xl text-xs space-y-1 text-blue-900"
+            className="mb-2.5 p-3 bg-blue-50/90 border border-blue-200 rounded-2xl text-xs space-y-2 text-blue-900"
           >
-            <div className="flex items-center gap-1.5 font-semibold text-blue-800">
-              <RefreshCw className="w-3.5 h-3.5 text-blue-600 shrink-0 animate-spin" />
-              <span>Sinkronisasi Transisi Kunci (MLS Commit Relay)</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-blue-800">
+                <RefreshCw className="w-3.5 h-3.5 text-blue-600 shrink-0 animate-spin" />
+                <span>
+                  Sinkronisasi Transisi Kunci (MLS Commit Relay
+                  {pendingTransitionCommit
+                    ? ` • Epoch ${pendingTransitionCommit.from_epoch} → ${pendingTransitionCommit.to_epoch}`
+                    : ''}
+                  )
+                </span>
+              </div>
+              {!showAbortTransitionConfirm && (
+                <button
+                  type="button"
+                  disabled={isAbortingTransition}
+                  onClick={() => {
+                    setAbortTransitionError(null);
+                    setShowAbortTransitionConfirm(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-rose-50 border border-blue-300 hover:border-rose-300 text-blue-900 hover:text-rose-700 text-[11px] font-semibold rounded-lg transition cursor-pointer disabled:opacity-50"
+                >
+                  <X className="w-3 h-3" />
+                  <span>Batalkan Transisi</span>
+                </button>
+              )}
             </div>
             <p className="text-[11px] text-blue-700 leading-relaxed">
-              Ruang obrolan sedang menyinkronkan penambahan perangkat baru secara aman. Pengiriman pesan ditahan sementara hingga seluruh perangkat mengonfirmasi transisi epoch.
+              Ruang obrolan sedang menyinkronkan transisi keanggotaan perangkat secara aman. Pengiriman pesan ditahan sementara hingga seluruh perangkat aktif mengonfirmasi transisi epoch. Jika ada perangkat lama yang sudah hilang dan tidak dapat mengirim ACK, batalkan transisi ini agar perangkat lama dapat dicabut.
             </p>
+            {showAbortTransitionConfirm && (
+              <div className="p-2.5 bg-white/90 border border-rose-200 rounded-xl space-y-2 text-[11px] text-rose-900">
+                <p className="leading-relaxed">
+                  <strong>Batalkan transisi PENDING_ACKS ini?</strong> Setelah dibatalkan, Anda dapat mencabut perangkat lama yang hilang di menu <strong>Perangkat</strong> lalu memulai sesi generasi baru bersama lawan bicara.
+                </p>
+                {abortTransitionError && (
+                  <p className="text-rose-700 font-medium">{abortTransitionError}</p>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isAbortingTransition}
+                    onClick={() => void handleAbortPendingTransition()}
+                    className="inline-flex items-center gap-1 px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg transition cursor-pointer disabled:opacity-50"
+                  >
+                    {isAbortingTransition ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>Membatalkan...</span>
+                      </>
+                    ) : (
+                      <span>Ya, Batalkan Transisi</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isAbortingTransition}
+                    onClick={() => {
+                      setShowAbortTransitionConfirm(false);
+                      setAbortTransitionError(null);
+                    }}
+                    className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg transition cursor-pointer"
+                  >
+                    Tutup
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -4121,15 +7069,77 @@ export function BchatProposalChat({
         {!isRemovedFromGroup && !hasLocalGroupState && !isTransitioningEpoch && connectionStatus === 'CONNECTED' && roomDetail?.status === 'ACTIVE' && (
           <div
             data-bchat-readonly-banner="true"
-            className="mb-2.5 p-3 bg-amber-50/90 border border-amber-200 rounded-2xl text-xs space-y-1 text-amber-900"
+            className="mb-2.5 p-3 bg-amber-50/90 border border-amber-200 rounded-2xl text-xs space-y-2 text-amber-900"
           >
-            <div className="flex items-center gap-1.5 font-semibold text-amber-800">
-              <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-              <span>Mode Baca Riwayat (Read-Only History)</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-amber-800">
+                <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>Mode Baca Riwayat (Read-Only History)</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {readOnlyDiagnostics?.code === 'AWAITING_COMMIT_ACKS' &&
+                  readOnlyDiagnostics.pendingCommitUuid && (
+                    <button
+                      type="button"
+                      disabled={isAbortingTransition}
+                      onClick={() =>
+                        void handleAbortPendingTransition(readOnlyDiagnostics.pendingCommitUuid)
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-rose-50 border border-rose-300 text-rose-700 text-[11px] font-semibold rounded-lg transition cursor-pointer disabled:opacity-50"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>
+                        {isAbortingTransition ? 'Membatalkan...' : 'Batalkan Transisi Tertunda'}
+                      </span>
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => initializeChatSession()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-amber-100/70 border border-amber-300 text-amber-900 text-[11px] font-semibold rounded-lg transition cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Periksa Ulang Sesi</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsDeviceModalOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold rounded-lg transition cursor-pointer"
+                >
+                  <Smartphone className="w-3 h-3" />
+                  <span>Kelola Perangkat</span>
+                </button>
+              </div>
             </div>
-            <p className="text-[11px] text-amber-700 leading-relaxed">
-              Perangkat ini hanya dapat membaca riwayat obrolan yang telah disinkronkan. Pengiriman dan dekripsi pesan baru dinonaktifkan karena perangkat belum terdaftar dalam sesi MLS aktif.
+            {abortTransitionError && (
+              <p className="text-[11px] font-medium text-rose-700">{abortTransitionError}</p>
+            )}
+            <p className="text-[11px] text-amber-800 leading-relaxed">
+              {readOnlyDiagnostics?.summary ||
+                'Perangkat ini hanya dapat membaca riwayat obrolan yang telah disinkronkan. Pengiriman dan dekripsi pesan baru dinonaktifkan karena perangkat belum terdaftar dalam sesi MLS aktif.'}
             </p>
+            {readOnlyDiagnostics && readOnlyDiagnostics.activePeerDevices.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[10px] font-semibold text-amber-800">Perangkat Aktif Terkait:</span>
+                {readOnlyDiagnostics.activePeerDevices.map((peer) => (
+                  <span
+                    key={peer.device_uuid}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/90 border border-amber-300/80 text-[10px] font-medium text-amber-900"
+                  >
+                    <Smartphone className="w-2.5 h-2.5 text-amber-600" />
+                    <span>
+                      {peer.device_name}
+                      {peer.is_primary_candidate ? ' (Primer)' : ''}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+            {readOnlyDiagnostics?.guidance && (
+              <p className="text-[10px] text-amber-700/95 leading-relaxed bg-white/70 border border-amber-200/80 rounded-xl px-2.5 py-1.5">
+                {readOnlyDiagnostics.guidance}
+              </p>
+            )}
           </div>
         )}
 
@@ -4148,6 +7158,7 @@ export function BchatProposalChat({
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={
+              onboardingGate !== 'PASSED' ||
               isSending ||
               isTransitioningEpoch ||
               isRemovedFromGroup ||
@@ -4176,14 +7187,29 @@ export function BchatProposalChat({
           <div className="flex-1 relative">
             <textarea
               value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setInputText(nextVal);
+                const nowMs = Date.now();
+                if (
+                  onboardingGate === 'PASSED' &&
+                  connectionStatus === 'CONNECTED' &&
+                  nextVal.trim().length > 0 &&
+                  nowMs - typingThrottleRef.current > 1800
+                ) {
+                  typingThrottleRef.current = nowMs;
+                  subscriberRef.current?.sendTypingWhisper(true);
+                } else if (nextVal.trim().length === 0) {
+                  subscriberRef.current?.sendTypingWhisper(false);
+                }
+              }}
               onKeyDown={handleKeyDown}
               disabled={
+                onboardingGate !== 'PASSED' ||
                 isSending ||
                 isTransitioningEpoch ||
                 isRemovedFromGroup ||
                 Boolean(roomDetail?.eviction_gate?.has_blocking_eviction) ||
-                connectionStatus !== 'CONNECTED' ||
                 roomDetail?.status !== 'ACTIVE' ||
                 !hasLocalGroupState
               }
@@ -4194,14 +7220,14 @@ export function BchatProposalChat({
                   ? 'Menyelesaikan pengeluaran perangkat dicabut / rotasi sesi aman...'
                   : isTransitioningEpoch
                   ? 'Menyinkronkan transisi kunci perangkat baru (pengiriman ditahan sementara)...'
-                  : connectionStatus === 'OFFLINE'
-                  ? 'Koneksi terputus. Menunggu jaringan...'
                   : isArchivedRoomDetail
                   ? 'Ruang obrolan berstatus arsip (hanya-baca)...'
                   : roomDetail?.status !== 'ACTIVE'
                   ? 'Ruang obrolan belum aktif...'
                   : !hasLocalGroupState
                   ? 'Perangkat dalam mode baca riwayat (belum memiliki sesi MLS aktif)...'
+                  : connectionStatus !== 'CONNECTED'
+                  ? 'Sedang offline — ketik pesan untuk masuk antrean kirim otomatis...'
                   : pendingFiles.length > 0
                   ? 'Tambahkan pesan pendamping lampiran (opsional)...'
                   : `Ketik pesan konsultasi ${effectiveStageLabel.toLowerCase()}... (Enter untuk kirim, Shift+Enter untuk baris baru)`
@@ -4214,12 +7240,13 @@ export function BchatProposalChat({
           <button
             type="submit"
             disabled={
+              onboardingGate !== 'PASSED' ||
               (!inputText.trim() && pendingFiles.length === 0) ||
               isSending ||
               isTransitioningEpoch ||
               isRemovedFromGroup ||
               Boolean(roomDetail?.eviction_gate?.has_blocking_eviction) ||
-              connectionStatus !== 'CONNECTED' ||
+              (pendingFiles.length > 0 && connectionStatus !== 'CONNECTED') ||
               roomDetail?.status !== 'ACTIVE' ||
               !hasLocalGroupState
             }
@@ -4252,15 +7279,26 @@ export function BchatProposalChat({
         }}
         onDeviceRevoked={async (_revokedUuid, evictions) => {
           refreshTransferSourceDevices();
-          if (!roomSummary || !deviceUuid) return;
-          const refreshed = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid).catch(() => null);
+          if (!roomSummary || !deviceUuid || onboardingGateRef.current !== 'PASSED') return;
+          const capturedSessionId = sessionIdRef.current;
+          const activeDev = deviceUuid;
+          const refreshed = await fetchRoomDetailChecked(
+            roomSummary.room_uuid,
+            activeDev,
+            capturedSessionId
+          );
+          if (sessionIdRef.current !== capturedSessionId || onboardingGateRef.current !== 'PASSED') {
+            return;
+          }
           const nextDetail = refreshed?.data;
           if (nextDetail) {
             setRoomDetail(nextDetail);
           }
-          const pendingRemove = (nextDetail?.pending_evictions ?? evictions ?? []).find(
-            (ev) => ev.resolution_mode === 'PENDING_REMOVE_COMMIT'
-          );
+          const pendingRemove =
+            nextDetail?.pending_evictions?.find(
+              (ev) => ev.resolution_mode === 'PENDING_REMOVE_COMMIT'
+            ) ??
+            evictions?.find((ev) => ev.resolution_mode === 'PENDING_REMOVE_COMMIT');
           if (
             pendingRemove &&
             workerClientRef.current &&
@@ -4273,7 +7311,7 @@ export function BchatProposalChat({
               const res = await initiateRemoveDeviceCommitRelayFlow(
                 workerClientRef.current,
                 roomSummary.room_uuid,
-                deviceUuid,
+                activeDev,
                 {
                   eviction_uuid: pendingRemove.eviction_uuid,
                   target_device_uuid: pendingRemove.target_device_uuid,
@@ -4285,23 +7323,164 @@ export function BchatProposalChat({
                 setIsTransitioningEpoch(true);
                 setStatusDetail('Mengeluarkan perangkat yang dicabut (MLS Remove Commit)...');
               } else if (res.requiresFallback) {
-                const updated = await fetchRoomDetail(roomSummary.room_uuid, deviceUuid).catch(() => null);
-                if (updated?.data) setRoomDetail(updated.data);
+                const updated = await fetchRoomDetailChecked(
+                  roomSummary.room_uuid,
+                  activeDev,
+                  capturedSessionId
+                );
+                if (updated?.data && sessionIdRef.current === capturedSessionId) setRoomDetail(updated.data);
               }
-            } catch {
-              // Abaikan bila ditangani di siklus inisialisasi berikutnya
+            } catch (removeErr: unknown) {
+              const gateErr = extractGateFailureInput(removeErr);
+              if (gateErr) {
+                handleLiveGateInvalidation(gateErr, capturedSessionId, activeDev);
+              }
             } finally {
               commitRelayInProgressRef.current = false;
             }
           }
         }}
-        onDevicesChanged={refreshTransferSourceDevices}
+        onDevicesChanged={() => {
+          refreshTransferSourceDevices();
+          void triggerMultiDeviceCommitRelayCheck();
+        }}
         currentDeviceUuid={deviceUuid}
+        roomUuid={roomSummary?.room_uuid ?? null}
+        onCommitAborted={() => {
+          setIsTransitioningEpoch(false);
+          isTransitioningEpochRef.current = false;
+          setPendingTransitionCommit(null);
+          setShowAbortTransitionConfirm(false);
+          initializeChatSession();
+        }}
         onRequestHistoryTransfer={() => {
           setIsDeviceModalOpen(false);
           setIsHistoryTransferModalOpen(true);
         }}
       />
+
+      {/* MODAL PRATINJAU PDF SANDBOXED */}
+      <BchatPdfPreviewModal
+        isOpen={Boolean(pdfPreviewState)}
+        onClose={() => setPdfPreviewState(null)}
+        attachmentUuid={pdfPreviewState?.attachmentUuid ?? null}
+        fileName={pdfPreviewState?.fileName ?? 'Dokumen.pdf'}
+        blobUrl={pdfPreviewState?.blobUrl ?? null}
+        onDownload={() => {
+          if (!pdfPreviewState) return;
+          const a = document.createElement('a');
+          a.href = pdfPreviewState.blobUrl;
+          a.download = pdfPreviewState.fileName;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        }}
+      />
+
+      {/* MODAL PENCARIAN LOKAL, PREFERENSI, EKSPOR PDF & KEAMANAN */}
+      {roomSummary && (
+        <BchatExtrasPanelModal
+          isOpen={extrasModalOpen}
+          initialTab={extrasInitialTab}
+          onClose={() => setExtrasModalOpen(false)}
+          roomUuid={roomSummary.room_uuid}
+          deviceUuid={deviceUuid}
+          tahapLabel={effectiveStageLabel}
+          pembimbingKe={effectivePembimbingKe}
+          dosenName={isLecturerViewer ? user?.name || 'Dosen Pembimbing' : partnerName}
+          mahasiswaName={isLecturerViewer ? partnerName : user?.name || 'Mahasiswa'}
+          partnerName={partnerName}
+          judulSkripsi={judulSkripsi}
+          messages={transformedMessages}
+          onJumpToMessage={(msgUuid) => {
+            setHighlightedMsgUuid(msgUuid);
+            const el = document.getElementById(`bchat-msg-${msgUuid}`);
+            el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            setTimeout(() => setHighlightedMsgUuid(null), 2600);
+          }}
+          uiPrefs={uiPrefs}
+          onUpdateUiPrefs={(next) => {
+            setUiPrefs(next);
+            saveBchatUiPreferences(next);
+          }}
+          roomMuteState={roomMuteOverride !== undefined ? roomMuteOverride : roomSummary.mute}
+          onRoomMuteChanged={(next) => setRoomMuteOverride(next)}
+        />
+      )}
+
+      {/* KONFIRMASI HAPUS PESAN */}
+      {deleteConfirmTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-sm bg-white rounded-2xl border border-slate-200 p-5 shadow-2xl space-y-3">
+            <h4 className="font-bold text-sm text-slate-900">Hapus Pesan ini?</h4>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Pesan akan diganti menjadi penanda <em>&ldquo;Pesan ini telah dihapus&rdquo;</em> untuk kedua pihak.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmTarget(null)}
+                className="px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteMessage()}
+                className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Hapus Pesan
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* KONFIRMASI BUKA TAUTAN EKSTERNAL */}
+      {externalLinkConfirmUrl && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 p-5 shadow-2xl space-y-3">
+            <h4 className="font-bold text-sm text-slate-900 flex items-center gap-2">
+              <ExternalLink className="w-4 h-4 text-amber-600" />
+              Konfirmasi Tautan Eksternal
+            </h4>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Anda akan membuka situs eksternal. Pastikan tautan ini aman sebelum melanjutkan.
+            </p>
+            <p className="text-[11px] font-mono bg-slate-50 p-2 rounded-lg border border-slate-200 break-all text-slate-700">
+              {externalLinkConfirmUrl}
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setExternalLinkConfirmUrl(null)}
+                className="px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = externalLinkConfirmUrl;
+                  setExternalLinkConfirmUrl(null);
+                  window.open(target, '_blank', 'noopener,noreferrer');
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Lanjutkan
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MODAL TRANSFER RIWAYAT CHAT E2EE (TAHAP 2B) */}
       {roomSummary && deviceUuid && user && (() => {
@@ -4320,7 +7499,10 @@ export function BchatProposalChat({
             currentDeviceUuid={modalDeviceUuid}
             userId={Number(user.id)}
             incomingTransfer={incomingTransferRequest}
-            onIncomingHandled={() => setIncomingTransferRequest(null)}
+            onIncomingHandled={() => {
+              setIncomingTransferRequest(null);
+              void triggerMultiDeviceCommitRelayCheck();
+            }}
             onTransferSuccess={() =>
               handleHistoryTransferSuccess(modalRoomUuid, modalSessionId, modalDeviceUuid, true)
             }

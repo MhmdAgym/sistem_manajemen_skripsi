@@ -3,6 +3,7 @@ import axios from '@/lib/axios'
 import { useEffect } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { destroyEcho } from '@/lib/echo'
+import { cleanupBchatOnLogoutIfPublic } from '@/lib/bchat/device/bchat-device-mode'
 
 /**
  * @param {{ middleware?: string, redirectIfAuthenticated?: string }} [options]
@@ -130,6 +131,12 @@ export const useAuth = ({ middleware, redirectIfAuthenticated } = {}) => {
             destroyEcho()
         } catch (e) {
             console.error('[AUTH] Gagal mendiskoneksi Echo saat logout:', e)
+        }
+
+        try {
+            await cleanupBchatOnLogoutIfPublic()
+        } catch (e) {
+            console.error('[AUTH] Gagal membersihkan cache publik B-CHAT saat logout:', e)
         }
 
         if (!error) {

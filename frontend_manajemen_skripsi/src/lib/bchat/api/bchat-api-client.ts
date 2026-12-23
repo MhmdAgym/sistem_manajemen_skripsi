@@ -16,6 +16,7 @@
 
 import axios from '@/lib/axios'
 import { normalizeCanonicalUuid } from '@/lib/bchat/storage/bchat-storage-aad'
+import { sanitizePublicApiErrorMessage } from './bchat-api-error-sanitizer'
 import type {
     BchatSuccessResponse,
     BchatStepUpRequest,
@@ -30,6 +31,8 @@ import type {
     BchatDeviceStatusData,
     BchatKeyPackageUploadRequest,
     BchatKeyPackageUploadResponseData,
+    BchatKeyPackageStatusQuery,
+    BchatKeyPackageStatusData,
     BchatRoomSummary,
     BchatRoomDetail,
     BchatPartnerKeyPackageResponseData,
@@ -55,6 +58,14 @@ import type {
     BchatDeviceKeyPackageResponseData,
     BchatMarkEvictionFallbackRequest,
     BchatMarkEvictionFallbackResponseData,
+    BchatAbortCommitRequest,
+    BchatAbortCommitResponseData,
+    BchatSubmitReceiptsRequest,
+    BchatSubmitReceiptsResponseData,
+    BchatRoomReopenResponseData,
+    BchatUploadSessionStatusData,
+    BchatSecurityLogItem,
+    BchatServiceStatusData,
 } from './bchat-api-types'
 
 function buildDeviceHeaders(deviceUuid?: string): Record<string, string> | undefined {
@@ -135,10 +146,11 @@ export function parseBchatApiError(error: unknown): BchatApiError {
                 }
             }
         }
-        const message =
-            resData?.message ||
-            axiosErr.message ||
+        const message = sanitizePublicApiErrorMessage(
+            resData?.message || axiosErr.message,
+            httpStatus,
             'Terjadi kesalahan pada permintaan API B-CHAT.'
+        )
         const errorCode = resData?.error_code
         const errors = resData?.errors
 
@@ -146,7 +158,7 @@ export function parseBchatApiError(error: unknown): BchatApiError {
     }
 
     if (error instanceof Error) {
-        return new BchatApiError(error.message, 0)
+        return new BchatApiError(sanitizePublicApiErrorMessage(error.message, 0), 0)
     }
 
     return new BchatApiError('Terjadi kesalahan jaringan atau sistem internal.', 0)
@@ -273,6 +285,79 @@ export async function uploadKeyPackages(
         >(
             '/api/bchat/key-packages',
             payload
+        )
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
+const SHA256_LOWERCASE_HEX_REGEX = /^[0-9a-f]{64}$/
+const MAX_KEY_PACKAGE_STATUS_HASHES = 25
+
+/**
+ * 4b. Read-only KeyPackage availability & hash reconciliation status for an authenticated device.
+ * Endpoint: GET /api/bchat/key-packages/status
+ */
+export async function getKeyPackageStatus(
+    query: BchatKeyPackageStatusQuery
+): Promise<BchatSuccessResponse<BchatKeyPackageStatusData>> {
+    let cleanDeviceUuid: string
+    try {
+        cleanDeviceUuid = normalizeCanonicalUuid(query?.device_uuid, 'device_uuid')
+    } catch (validationErr) {
+        throw new BchatApiError(
+            validationErr instanceof Error ? validationErr.message : 'Format device_uuid tidak valid.',
+            422,
+            'INVALID_DEVICE_UUID'
+        )
+    }
+
+    let cleanHashes: string[] = []
+    if (query?.hashes !== undefined) {
+        if (!Array.isArray(query.hashes)) {
+            throw new BchatApiError(
+                'Parameter hashes harus berupa array string SHA-256 hex.',
+                422,
+                'INVALID_HASH_FORMAT'
+            )
+        }
+
+        if (query.hashes.length > MAX_KEY_PACKAGE_STATUS_HASHES) {
+            throw new BchatApiError(
+                `Maksimal hanya dapat memeriksa ${MAX_KEY_PACKAGE_STATUS_HASHES} hash KeyPackage per permintaan.`,
+                422,
+                'HASH_COUNT_EXCEEDED'
+            )
+        }
+
+        for (let i = 0; i < query.hashes.length; i++) {
+            const hash = query.hashes[i]
+            if (typeof hash !== 'string' || !SHA256_LOWERCASE_HEX_REGEX.test(hash)) {
+                throw new BchatApiError(
+                    `Hash pada indeks ${i} harus berupa 64 karakter lowercase hexadecimal.`,
+                    422,
+                    'INVALID_HASH_FORMAT'
+                )
+            }
+        }
+
+        cleanHashes = Array.from(new Set(query.hashes))
+    }
+
+    const headers = buildDeviceHeaders(cleanDeviceUuid)
+    const params: { device_uuid: string; hashes?: string[] } =
+        cleanHashes.length > 0
+            ? { device_uuid: cleanDeviceUuid, hashes: cleanHashes }
+            : { device_uuid: cleanDeviceUuid }
+
+    try {
+        const res = await axios.get<BchatSuccessResponse<BchatKeyPackageStatusData>>(
+            '/api/bchat/key-packages/status',
+            {
+                params,
+                ...(headers ? { headers } : {}),
+            }
         )
         return res.data
     } catch (err) {
@@ -694,6 +779,137 @@ export async function markEvictionFallback(
     }
 }
 
+export async function abortPendingCommitRelay(
+    roomUuid: string,
+    commitUuid: string,
+    payload: BchatAbortCommitRequest
+): Promise<BchatSuccessResponse<BchatAbortCommitResponseData>> {
+    const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid')
+    const cleanCommitUuid = normalizeCanonicalUuid(commitUuid, 'commitUuid')
+    try {
+        const res = await axios.post<BchatSuccessResponse<BchatAbortCommitResponseData>>(
+            `/api/bchat/rooms/${cleanRoomUuid}/commits/${cleanCommitUuid}/abort`,
+            payload,
+            { headers: buildDeviceHeaders(payload.device_uuid) }
+        )
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
+export async function reopenArchivedRoom(
+    roomUuid: string,
+    deviceUuid: string
+): Promise<BchatSuccessResponse<BchatRoomReopenResponseData>> {
+    const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid')
+    const headers = buildDeviceHeaders(deviceUuid)
+    try {
+        const res = await axios.post<BchatSuccessResponse<BchatRoomReopenResponseData>>(
+            `/api/bchat/rooms/${cleanRoomUuid}/reopen`,
+            {},
+            headers ? { headers } : undefined
+        )
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
+export async function submitMessageReceipts(
+    roomUuid: string,
+    payload: BchatSubmitReceiptsRequest,
+    deviceUuid: string
+): Promise<BchatSuccessResponse<BchatSubmitReceiptsResponseData>> {
+    const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid')
+    const headers = buildDeviceHeaders(deviceUuid)
+    try {
+        const res = await axios.post<BchatSuccessResponse<BchatSubmitReceiptsResponseData>>(
+            `/api/bchat/rooms/${cleanRoomUuid}/receipts`,
+            payload,
+            headers ? { headers } : undefined
+        )
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
+export async function fetchUploadSessionStatus(
+    roomUuid: string,
+    sessionUuid: string,
+    deviceUuid: string
+): Promise<BchatSuccessResponse<BchatUploadSessionStatusData>> {
+    const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid')
+    const cleanSessionUuid = normalizeCanonicalUuid(sessionUuid, 'sessionUuid')
+    const headers = buildDeviceHeaders(deviceUuid)
+    try {
+        const res = await axios.get<BchatSuccessResponse<BchatUploadSessionStatusData>>(
+            `/api/bchat/rooms/${cleanRoomUuid}/attachments/upload-session/${cleanSessionUuid}`,
+            headers ? { headers } : undefined
+        )
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
+export async function updateRoomMutePreference(
+    roomUuid: string,
+    duration: 'off' | '1h' | '8h' | '1w' | 'forever'
+): Promise<BchatSuccessResponse<{ room_uuid: string; duration: string; is_permanent: boolean; muted_until: string | null }>> {
+    const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid')
+    try {
+        const res = await axios.post(
+            `/api/bchat/rooms/${cleanRoomUuid}/mute`,
+            { duration }
+        )
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
+export async function recordRoomExportLog(
+    roomUuid: string,
+    messageCount: number,
+    deviceUuid: string
+): Promise<BchatSuccessResponse<{ room_uuid: string; message_count: number; exported_at: string }>> {
+    const cleanRoomUuid = normalizeCanonicalUuid(roomUuid, 'roomUuid')
+    const headers = buildDeviceHeaders(deviceUuid)
+    try {
+        const res = await axios.post(
+            `/api/bchat/rooms/${cleanRoomUuid}/export-logs`,
+            { message_count: messageCount },
+            headers ? { headers } : undefined
+        )
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
+export async function fetchSecurityLogs(limit = 50): Promise<BchatSuccessResponse<BchatSecurityLogItem[]>> {
+    try {
+        const res = await axios.get<BchatSuccessResponse<BchatSecurityLogItem[]>>(
+            '/api/bchat/security-logs',
+            { params: { limit } }
+        )
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
+export async function fetchBchatServiceStatus(): Promise<BchatSuccessResponse<BchatServiceStatusData>> {
+    try {
+        const res = await axios.get<BchatSuccessResponse<BchatServiceStatusData>>('/api/bchat/service-status')
+        return res.data
+    } catch (err) {
+        throw parseBchatApiError(err)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // UNIFIED CLIENT EXPORT
 // -----------------------------------------------------------------------------
@@ -705,8 +921,10 @@ export const bchatApiClient = {
     getDeviceStatus,
     revokeDevice,
     uploadKeyPackages,
+    getKeyPackageStatus,
     fetchRooms,
     fetchRoomDetail,
+    reopenArchivedRoom,
     fetchPartnerKeyPackage,
     fetchDeviceKeyPackage,
     publishWelcome,
@@ -719,11 +937,18 @@ export const bchatApiClient = {
     submitSessionWelcomeAck,
     sendMessage,
     fetchMessages,
+    submitMessageReceipts,
+    fetchUploadSessionStatus,
+    updateRoomMutePreference,
+    recordRoomExportLog,
+    fetchSecurityLogs,
+    fetchBchatServiceStatus,
     publishCommitRelay,
     fetchPendingCommits,
     submitCommitAck,
     submitCommitWelcomeAck,
     markEvictionFallback,
+    abortPendingCommitRelay,
 }
 
 export default bchatApiClient

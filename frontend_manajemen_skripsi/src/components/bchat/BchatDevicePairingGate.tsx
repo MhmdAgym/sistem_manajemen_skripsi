@@ -34,6 +34,7 @@ import {
   checkTrustBootstrapEligibility,
   executeTrustBootstrapFlow,
 } from '@/lib/bchat/device/bchat-trust-bootstrap-client';
+import { BchatQrCodeSvg } from './BchatQrCodeSvg';
 import type {
   BchatPairingRequestData,
   BchatPairingStatus,
@@ -334,6 +335,16 @@ export function BchatDevicePairingGate({
                 </span>
               </div>
             </div>
+
+            {/* QR Code Visual untuk Otorisasi Perangkat Baru */}
+            {pairingData.qr_payload && (
+              <div className="flex flex-col items-center gap-2 py-2">
+                <BchatQrCodeSvg value={JSON.stringify(pairingData.qr_payload)} sizePx={156} />
+                <span className="text-[10px] text-slate-500">
+                  Pindai QR atau masukkan kode pairing di perangkat tepercaya Anda
+                </span>
+              </div>
+            )}
 
             {/* Fingerprint Kunci Publik untuk Pencocokan Manual */}
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-left space-y-1">
