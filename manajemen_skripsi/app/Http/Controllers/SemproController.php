@@ -4,7 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Models\Sempro;
 use App\Models\Skripsi;
+use App\Services\BchatRoomLifecycleService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class SemproController extends Controller
 {
@@ -126,7 +128,19 @@ class SemproController extends Controller
             ], 422);
         }
 
-        $sempro = Sempro::create($validatedData);
+        $sempro = DB::transaction(function () use ($validatedData) {
+            $created = Sempro::create($validatedData);
+
+            if (($created->status_sempro ?? null) === 'lulus') {
+                app(BchatRoomLifecycleService::class)->archiveRoomsForAcademicMilestone(
+                    (int) $created->id_skripsi,
+                    'proposal',
+                    'SEMPRO_LULUS'
+                );
+            }
+
+            return $created;
+        });
 
         return response()->json([
             'message' => 'Data pendaftaran sempro berhasil ditambahkan',
@@ -217,7 +231,19 @@ class SemproController extends Controller
             }
         }
 
-        $sempro->update($validatedData);
+        DB::transaction(function () use ($sempro, $validatedData) {
+            $sempro->update($validatedData);
+
+            // B-CHAT-01 §12.1: Jika dinyatakan lulus Sempro, arsipkan room proposal.
+            // Koreksi balik ke 'tidak lulus' TIDAK otomatis membuka arsip.
+            if ($sempro->status_sempro === 'lulus') {
+                app(BchatRoomLifecycleService::class)->archiveRoomsForAcademicMilestone(
+                    (int) $sempro->id_skripsi,
+                    'proposal',
+                    'SEMPRO_LULUS'
+                );
+            }
+        });
 
         return response()->json([
             'message' => 'Data sempro berhasil diperbarui',

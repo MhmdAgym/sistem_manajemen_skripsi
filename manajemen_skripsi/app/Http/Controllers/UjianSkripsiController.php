@@ -4,7 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Models\Sempro;
 use App\Models\UjianSkripsi;
+use App\Services\BchatRoomLifecycleService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class UjianSkripsiController extends Controller
 {
@@ -107,7 +109,19 @@ class UjianSkripsiController extends Controller
             ], 422);
         }
 
-        $ujian = UjianSkripsi::create($validatedData);
+        $ujian = DB::transaction(function () use ($validatedData, $sempro) {
+            $created = UjianSkripsi::create($validatedData);
+
+            if (($created->status_ujian ?? null) === 'lulus' && $sempro) {
+                app(BchatRoomLifecycleService::class)->archiveRoomsForAcademicMilestone(
+                    (int) $sempro->id_skripsi,
+                    'skripsi',
+                    'UJIAN_SKRIPSI_LULUS'
+                );
+            }
+
+            return $created;
+        });
 
         return response()->json([
             'message' => 'Data ujian skripsi berhasil ditambahkan',
@@ -208,7 +222,20 @@ class UjianSkripsiController extends Controller
             }
         }
 
-        $ujian->update($validatedData);
+        DB::transaction(function () use ($ujian, $validatedData) {
+            $ujian->update($validatedData);
+            $ujian->loadMissing('sempro');
+
+            // B-CHAT-01 §12.1: Jika dinyatakan lulus Ujian Skripsi, arsipkan room skripsi.
+            // Koreksi balik ke 'tidak lulus' TIDAK otomatis membuka arsip.
+            if ($ujian->status_ujian === 'lulus' && $ujian->sempro) {
+                app(BchatRoomLifecycleService::class)->archiveRoomsForAcademicMilestone(
+                    (int) $ujian->sempro->id_skripsi,
+                    'skripsi',
+                    'UJIAN_SKRIPSI_LULUS'
+                );
+            }
+        });
 
         return response()->json([
             'message' => 'Data ujian skripsi berhasil diperbarui',
