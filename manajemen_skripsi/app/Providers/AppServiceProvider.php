@@ -14,8 +14,10 @@ use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\ServiceProvider;
 use App\Models\SkSkripsiDokumen;
 use App\Models\PenugasanPembimbing;
+use App\Models\PermohonanPenggantianPembimbing;
 use App\Policies\SkSkripsiDokumenPolicy;
 use App\Policies\PenugasanPembimbingPolicy;
+use App\Policies\PermohonanPenggantianPembimbingPolicy;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -396,6 +398,7 @@ class AppServiceProvider extends ServiceProvider
         // Registrasi eksplisit Policy Modul Akademik B-CHAT
         Gate::policy(SkSkripsiDokumen::class, SkSkripsiDokumenPolicy::class);
         Gate::policy(PenugasanPembimbing::class, PenugasanPembimbingPolicy::class);
+        Gate::policy(PermohonanPenggantianPembimbing::class, PermohonanPenggantianPembimbingPolicy::class);
         Gate::policy(\App\Models\BchatRoom::class, \App\Policies\BchatRoomPolicy::class);
 
         // Hardening Isolasi Storage Root pada Lingkungan Testing (Fail-Closed)

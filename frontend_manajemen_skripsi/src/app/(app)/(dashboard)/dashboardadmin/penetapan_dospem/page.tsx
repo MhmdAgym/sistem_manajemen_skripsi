@@ -23,6 +23,7 @@ import {
 import axios from "@/lib/axios";
 import { AxiosError } from "axios";
 import { useAuth } from "@/hooks/auth";
+import { PenggantianPembimbingAdminPanel } from "@/components/pembimbing/PenggantianPembimbingAdminPanel";
 
 interface DosenOption {
   id_dosen: number;
@@ -104,6 +105,7 @@ export default function PenetapanDospemAdminPage() {
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState<string>("");
   const [filterStatus, setFilterStatus] = useState<string>("all");
   const [filterTahap, setFilterTahap] = useState<string>("proposal");
+  const [activeAdminTab, setActiveAdminTab] = useState<"proposal" | "penggantian">("proposal");
 
   // Monotonic Request Sequence ID untuk perlindungan respons out-of-order
   const latestRequestIdRef = useRef<number>(0);
@@ -419,9 +421,9 @@ export default function PenetapanDospemAdminPage() {
           <span className="px-3 py-1 bg-white/20 backdrop-blur-md rounded-full text-[11px] font-semibold uppercase tracking-wider text-emerald-50 border border-white/10">
             Panel Administrator Prodi
           </span>
-          <h1 className="text-2xl font-bold mt-2 tracking-tight">Penetapan Dosen Pembimbing Proposal</h1>
+          <h1 className="text-2xl font-bold mt-2 tracking-tight">Penetapan &amp; Penggantian Pembimbing</h1>
           <p className="text-xs text-emerald-100 mt-1 max-w-xl leading-relaxed">
-            Kelola antrean permohonan pembimbing proposal, pantau indikator beban bimbingan dosen, dan tetapkan satu dosen pembimbing secara objektif.
+            Kelola antrean permohonan pembimbing proposal, tinjau permohonan penggantian pembimbing skripsi, serta validasi SK pengganti secara atomik.
           </p>
         </div>
         <button
@@ -433,6 +435,37 @@ export default function PenetapanDospemAdminPage() {
           Segarkan Antrean
         </button>
       </div>
+
+      {/* Tab Navigasi Panel */}
+      <div className="inline-flex p-1 rounded-2xl bg-white border border-slate-200 shadow-xs gap-1">
+        <button
+          type="button"
+          onClick={() => setActiveAdminTab("proposal")}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
+            activeAdminTab === "proposal"
+              ? "bg-[#15803D] text-white shadow-xs"
+              : "text-slate-600 hover:bg-slate-100"
+          }`}
+        >
+          Penetapan Pembimbing Proposal
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveAdminTab("penggantian")}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
+            activeAdminTab === "penggantian"
+              ? "bg-[#15803D] text-white shadow-xs"
+              : "text-slate-600 hover:bg-slate-100"
+          }`}
+        >
+          Penggantian Pembimbing Skripsi
+        </button>
+      </div>
+
+      {activeAdminTab === "penggantian" ? (
+        <PenggantianPembimbingAdminPanel />
+      ) : (
+        <>
 
       {/* FEEDBACK SUCCESS BANNER */}
       {feedbackSuccess && (
@@ -1033,6 +1066,8 @@ export default function PenetapanDospemAdminPage() {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

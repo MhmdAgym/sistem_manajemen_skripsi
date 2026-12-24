@@ -3,6 +3,7 @@
 import React from "react";
 import { useRouter } from "next/navigation";
 import { Plus, FileText, MessageSquare, ShieldCheck, ArrowRight } from "lucide-react";
+import { PenggantianPembimbingMahasiswaSection } from "@/components/pembimbing/PenggantianPembimbingMahasiswaSection";
 
 export default function BimbinganPage() {
   const router = useRouter();
@@ -84,6 +85,9 @@ export default function BimbinganPage() {
           ))}
         </div>
       </div>
+
+      {/* Fitur Penggantian Pembimbing Skripsi (OPEN-17) */}
+      <PenggantianPembimbingMahasiswaSection />
     </div>
   );
 }

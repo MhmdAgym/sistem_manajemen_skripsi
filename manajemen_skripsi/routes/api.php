@@ -24,8 +24,10 @@ use App\Http\Controllers\Mahasiswa\PengajuanDospemMahasiswaController;
 use App\Http\Controllers\Admin\PengajuanDospemAdminController;
 use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\Mahasiswa\SkSkripsiDokumenMahasiswaController;
+use App\Http\Controllers\Mahasiswa\PenggantianPembimbingMahasiswaController;
 use App\Http\Controllers\Admin\SkSkripsiDokumenAdminController;
 use App\Http\Controllers\Admin\PenugasanPembimbingAdminController;
+use App\Http\Controllers\Admin\PenggantianPembimbingAdminController;
 use App\Http\Controllers\Api\Bchat\BchatDeviceController;
 use App\Http\Controllers\Api\Bchat\BchatPairingController;
 use App\Http\Controllers\Api\Bchat\BchatTrustBootstrapController;
@@ -233,6 +235,11 @@ Route::middleware(['auth:sanctum', 'role:mahasiswa'])->group(function () {
     Route::get('/mahasiswa/sk-dokumen/{id}', [SkSkripsiDokumenMahasiswaController::class, 'show']);
     Route::post('/mahasiswa/sk-dokumen/{id}/revisi', [SkSkripsiDokumenMahasiswaController::class, 'update']);
     Route::get('/mahasiswa/sk-dokumen/{id}/download', [SkSkripsiDokumenMahasiswaController::class, 'download']);
+
+    // [MAHASISWA] Permohonan & Unggah SK Penggantian Pembimbing (OPEN-17)
+    Route::get('/mahasiswa/penggantian-pembimbing', [PenggantianPembimbingMahasiswaController::class, 'index']);
+    Route::post('/mahasiswa/penggantian-pembimbing', [PenggantianPembimbingMahasiswaController::class, 'store']);
+    Route::post('/mahasiswa/penggantian-pembimbing/{id}/unggah-sk', [PenggantianPembimbingMahasiswaController::class, 'unggahSk']);
 });
 
 // [DOSEN PA] Lihat daftar & verifikasi pengajuan
@@ -285,6 +292,13 @@ Route::middleware(['auth:sanctum', 'admin'])->group(function () {
     Route::get('/admin/penugasan-pembimbing/{id}', [PenugasanPembimbingAdminController::class, 'show']);
     Route::patch('/admin/penugasan-pembimbing/{id}/status', [PenugasanPembimbingAdminController::class, 'update']);
     Route::post('/admin/penugasan-pembimbing/{id}/ganti', [PenugasanPembimbingAdminController::class, 'ganti']);
+
+    // [ADMIN] Permohonan & Pemrosesan Penggantian Pembimbing Skripsi (OPEN-17)
+    Route::get('/admin/penggantian-pembimbing', [PenggantianPembimbingAdminController::class, 'index']);
+    Route::get('/admin/penggantian-pembimbing/{id}', [PenggantianPembimbingAdminController::class, 'show']);
+    Route::patch('/admin/penggantian-pembimbing/{id}/tinjau', [PenggantianPembimbingAdminController::class, 'tinjau']);
+    Route::post('/admin/penggantian-pembimbing/{id}/proses', [PenggantianPembimbingAdminController::class, 'proses']);
+    Route::get('/admin/penggantian-pembimbing/{id}/download-sk', [PenggantianPembimbingAdminController::class, 'downloadSk']);
 
     // Admin & Penetapan Dosen PA
     Route::apiResource('admin', AdminController::class);
