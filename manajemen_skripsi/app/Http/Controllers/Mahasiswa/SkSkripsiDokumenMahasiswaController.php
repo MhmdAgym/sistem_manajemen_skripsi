@@ -11,6 +11,7 @@ use App\Models\SkSkripsiDokumen;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -23,7 +24,7 @@ class SkSkripsiDokumenMahasiswaController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $this->authorize('viewAny', SkSkripsiDokumen::class);
+        Gate::authorize('viewAny', SkSkripsiDokumen::class);
 
         $user = $request->user();
         $mahasiswa = Mahasiswa::where('user_id', $user->id)->first();
@@ -52,7 +53,7 @@ class SkSkripsiDokumenMahasiswaController extends Controller
      */
     public function store(StoreSkDokumenMahasiswaRequest $request): JsonResponse
     {
-        $this->authorize('create', SkSkripsiDokumen::class);
+        Gate::authorize('create', SkSkripsiDokumen::class);
 
         $user = $request->user();
         $mahasiswa = Mahasiswa::where('user_id', $user->id)->first();
@@ -178,7 +179,7 @@ class SkSkripsiDokumenMahasiswaController extends Controller
         $dokumen = SkSkripsiDokumen::with(['skripsi', 'dosen1Usulan', 'dosen2Usulan', 'admin', 'indukDokumen'])
             ->findOrFail($id);
 
-        $this->authorize('view', $dokumen);
+        Gate::authorize('view', $dokumen);
 
         return response()->json([
             'status' => 'success',
@@ -194,7 +195,7 @@ class SkSkripsiDokumenMahasiswaController extends Controller
     public function update(UpdateSkDokumenMahasiswaRequest $request, int|string $id): JsonResponse
     {
         $dokumen = SkSkripsiDokumen::findOrFail($id);
-        $this->authorize('update', $dokumen);
+        Gate::authorize('update', $dokumen);
 
         // 1. Verifikasi kelayakan dokumen sebelum menyentuh filesystem:
         //    Revisi hanya sah jika diajukan dari dokumen versi aktif terkini
@@ -332,7 +333,7 @@ class SkSkripsiDokumenMahasiswaController extends Controller
     public function download(Request $request, int|string $id): StreamedResponse
     {
         $dokumen = SkSkripsiDokumen::findOrFail($id);
-        $this->authorize('view', $dokumen);
+        Gate::authorize('view', $dokumen);
 
         if (!Storage::disk('local')->exists($dokumen->file_path)) {
             abort(404, 'Berkas fisik SK tidak ditemukan di storage privat.');

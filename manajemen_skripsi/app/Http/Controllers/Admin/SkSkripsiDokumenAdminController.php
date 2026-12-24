@@ -8,6 +8,7 @@ use App\Models\SkSkripsiDokumen;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Storage;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
@@ -19,7 +20,7 @@ class SkSkripsiDokumenAdminController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $this->authorize('viewAny', SkSkripsiDokumen::class);
+        Gate::authorize('viewAny', SkSkripsiDokumen::class);
 
         $query = SkSkripsiDokumen::with([
             'mahasiswa.user',
@@ -74,7 +75,7 @@ class SkSkripsiDokumenAdminController extends Controller
             'penugasanPembimbing.dosen',
         ])->findOrFail($id);
 
-        $this->authorize('view', $dokumen);
+        Gate::authorize('view', $dokumen);
 
         return response()->json([
             'status' => 'success',
@@ -97,7 +98,7 @@ class SkSkripsiDokumenAdminController extends Controller
                 ->firstOrFail();
 
             // Evaluasi Policy verify secara spesifik
-            $this->authorize('verify', $lockedDokumen);
+            Gate::authorize('verify', $lockedDokumen);
 
             $lockedDokumen->update([
                 'status_dokumen' => $validated['status_dokumen'],
@@ -128,7 +129,7 @@ class SkSkripsiDokumenAdminController extends Controller
     public function download(Request $request, int|string $id): StreamedResponse
     {
         $dokumen = SkSkripsiDokumen::findOrFail($id);
-        $this->authorize('view', $dokumen);
+        Gate::authorize('view', $dokumen);
 
         if (!Storage::disk('local')->exists($dokumen->file_path)) {
             abort(404, 'Berkas fisik SK tidak ditemukan di storage privat.');
