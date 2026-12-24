@@ -1,0 +1,249 @@
+import { sanitizePublicApiErrorMessage } from '../../lib/api-error-sanitizer';
+
+export type SemproPendaftaranStatus =
+  | 'MENUNGGU_VERIFIKASI'
+  | 'REVISI_BERKAS'
+  | 'TERJADWAL'
+  | 'DITOLAK'
+  | 'SELESAI';
+
+export type SemproDokumenStatus =
+  | 'MENUNGGU_PEMERIKSAAN'
+  | 'TERVERIFIKASI'
+  | 'PERLU_PERBAIKAN'
+  | 'DITOLAK';
+
+export interface SemproAlternatifOption {
+  kode: string;
+  label: string;
+}
+
+export interface SemproSlotDefinition {
+  kode: string;
+  urutan: number;
+  nama: string;
+  aturan: string;
+  mimes: string[];
+  alternatif: SemproAlternatifOption[] | null;
+}
+
+export interface SemproDokumenItem {
+  id: number;
+  sempro_id: number;
+  slot_kode: string;
+  jenis_alternatif?: string | null;
+  versi_ke: number;
+  is_terkini: boolean;
+  file_mime: string;
+  file_ext: string;
+  file_size_bytes: number;
+  status_dokumen: SemproDokumenStatus;
+  catatan_admin?: string | null;
+  diperiksa_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface SemproLogItem {
+  id: number;
+  sempro_id: number;
+  aktor_nama: string;
+  aktor_role: string;
+  tindakan: string;
+  status_sebelum?: string | null;
+  status_sesudah: string;
+  catatan?: string | null;
+  metadata?: Record<string, unknown> | null;
+  created_at?: string | null;
+}
+
+export interface SemproDosenSummary {
+  id_dosen: number;
+  nama_dosen: string;
+  NIDN: string;
+}
+
+export interface SemproPengujiItem {
+  id_penguji_sempro: number;
+  id_dosen: number;
+  id_sempro: number;
+  peran: 'penguji 1' | 'penguji 2';
+  dosen?: SemproDosenSummary | null;
+}
+
+export interface SemproPembimbingItem {
+  id: number;
+  pembimbing_ke: 1 | 2;
+  tahap: string;
+  status_penugasan: string;
+  dosen_id?: number;
+  dosen?: SemproDosenSummary | null;
+}
+
+export interface SemproItem {
+  id_sempro: number;
+  id_skripsi: number;
+  tanggal_sempro?: string | null;
+  waktu_sempro?: string | null;
+  ruangan?: string | null;
+  status_sempro: 'lulus' | 'tidak lulus';
+  status_pendaftaran: SemproPendaftaranStatus;
+  catatan_mahasiswa?: string | null;
+  catatan_admin?: string | null;
+  diajukan_at?: string | null;
+  revisi_dikirim_at?: string | null;
+  diverifikasi_at?: string | null;
+  dijadwalkan_at?: string | null;
+  selesai_at?: string | null;
+  created_at?: string | null;
+  skripsi?: {
+    id_skripsi: number;
+    judul: string;
+    status_judul: string;
+    mahasiswa?: {
+      id_mahasiswa: number;
+      NIM: string;
+      nama_mahasiswa: string;
+      prodi?: string | null;
+    } | null;
+  } | null;
+  dokumen_terkini?: SemproDokumenItem[];
+  dokumen?: SemproDokumenItem[];
+  penguji_sempro?: SemproPengujiItem[];
+  logs?: SemproLogItem[];
+  pembimbing_proposal?: SemproPembimbingItem[];
+}
+
+export interface MahasiswaSemproStatusData {
+  skripsi: {
+    id_skripsi: number;
+    judul: string;
+    status_judul: string;
+  } | null;
+  layak_mendaftar: boolean;
+  alasan_ketidaklayakan: string | null;
+  checklist_kelayakan: {
+    judul_disetujui: boolean;
+    pembimbing_proposal_aktif: boolean;
+    tidak_sedang_terdaftar: boolean;
+  };
+  pembimbing_proposal: SemproPembimbingItem[];
+  sempro_aktif: SemproItem | null;
+  riwayat_sempro: SemproItem[];
+  slot_dokumen_definisi: SemproSlotDefinition[];
+}
+
+export interface AdminSemproDetailData {
+  sempro: SemproItem;
+  pembimbing_proposal: SemproPembimbingItem[];
+  kelayakan_akademik: {
+    judul_disetujui: boolean;
+    pembimbing_proposal_aktif: boolean;
+    layak: boolean;
+  };
+  slot_dokumen_definisi: SemproSlotDefinition[];
+}
+
+export const PENDAFTARAN_STATUS_META: Record<
+  SemproPendaftaranStatus,
+  { label: string; badgeClass: string }
+> = {
+  MENUNGGU_VERIFIKASI: {
+    label: 'Menunggu Verifikasi Admin',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
+  REVISI_BERKAS: {
+    label: 'Perlu Revisi Berkas',
+    badgeClass: 'bg-rose-50 text-rose-800 border-rose-200',
+  },
+  TERJADWAL: {
+    label: 'Disetujui & Terjadwal',
+    badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
+  },
+  DITOLAK: {
+    label: 'Ditolak',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-300',
+  },
+  SELESAI: {
+    label: 'Selesai',
+    badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  },
+};
+
+export const DOKUMEN_STATUS_META: Record<
+  SemproDokumenStatus,
+  { label: string; badgeClass: string }
+> = {
+  MENUNGGU_PEMERIKSAAN: {
+    label: 'Menunggu Pemeriksaan',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
+  TERVERIFIKASI: {
+    label: 'Terverifikasi',
+    badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  },
+  PERLU_PERBAIKAN: {
+    label: 'Perlu Perbaikan',
+    badgeClass: 'bg-rose-50 text-rose-800 border-rose-200',
+  },
+  DITOLAK: {
+    label: 'Ditolak',
+    badgeClass: 'bg-rose-100 text-rose-900 border-rose-300',
+  },
+};
+
+export function formatTanggalIndonesia(dateStr?: string | null): string {
+  if (!dateStr) return '-';
+  try {
+    return new Date(dateStr).toLocaleDateString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  } catch {
+    return dateStr;
+  }
+}
+
+export function formatFileSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '-';
+  if (bytes >= 1_000_000) {
+    return `${(bytes / 1_000_000).toFixed(2)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1000))} KB`;
+}
+
+export function extractSemproApiErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === 'object' && err !== null && 'response' in err) {
+    const resp = (
+      err as {
+        response?: {
+          status?: number;
+          data?: { message?: string; errors?: Record<string, string[]> };
+        };
+      }
+    ).response;
+    const httpStatus = typeof resp?.status === 'number' ? resp.status : 0;
+    if (httpStatus >= 500) {
+      return sanitizePublicApiErrorMessage(resp?.data?.message, httpStatus, fallback);
+    }
+
+    const errors = resp?.data?.errors;
+    if (errors && typeof errors === 'object') {
+      const firstKey = Object.keys(errors)[0];
+      if (firstKey && Array.isArray(errors[firstKey]) && errors[firstKey][0]) {
+        return sanitizePublicApiErrorMessage(errors[firstKey][0], httpStatus, fallback);
+      }
+    }
+
+    if (resp?.data?.message) {
+      return sanitizePublicApiErrorMessage(resp.data.message, httpStatus, fallback);
+    }
+  }
+
+  if (err instanceof Error && err.message) {
+    return sanitizePublicApiErrorMessage(err.message, 0, fallback);
+  }
+
+  return fallback;
+}
+

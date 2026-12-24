@@ -25,9 +25,11 @@ use App\Http\Controllers\Admin\PengajuanDospemAdminController;
 use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\Mahasiswa\SkSkripsiDokumenMahasiswaController;
 use App\Http\Controllers\Mahasiswa\PenggantianPembimbingMahasiswaController;
+use App\Http\Controllers\Mahasiswa\SemproPendaftaranMahasiswaController;
 use App\Http\Controllers\Admin\SkSkripsiDokumenAdminController;
 use App\Http\Controllers\Admin\PenugasanPembimbingAdminController;
 use App\Http\Controllers\Admin\PenggantianPembimbingAdminController;
+use App\Http\Controllers\Admin\SemproAdminController;
 use App\Http\Controllers\Api\Bchat\BchatDeviceController;
 use App\Http\Controllers\Api\Bchat\BchatPairingController;
 use App\Http\Controllers\Api\Bchat\BchatTrustBootstrapController;
@@ -240,6 +242,12 @@ Route::middleware(['auth:sanctum', 'role:mahasiswa'])->group(function () {
     Route::get('/mahasiswa/penggantian-pembimbing', [PenggantianPembimbingMahasiswaController::class, 'index']);
     Route::post('/mahasiswa/penggantian-pembimbing', [PenggantianPembimbingMahasiswaController::class, 'store']);
     Route::post('/mahasiswa/penggantian-pembimbing/{id}/unggah-sk', [PenggantianPembimbingMahasiswaController::class, 'unggahSk']);
+
+    // [MAHASISWA] Pendaftaran Seminar Proposal & 9 Berkas Privat (SEMPRO-02)
+    Route::get('/mahasiswa/sempro', [SemproPendaftaranMahasiswaController::class, 'index']);
+    Route::post('/mahasiswa/sempro', [SemproPendaftaranMahasiswaController::class, 'store']);
+    Route::post('/mahasiswa/sempro/{id}/revisi', [SemproPendaftaranMahasiswaController::class, 'revisi']);
+    Route::get('/mahasiswa/sempro/{id}/dokumen/{dokumenId}/download', [SemproPendaftaranMahasiswaController::class, 'downloadDokumen']);
 });
 
 // [DOSEN PA] Lihat daftar & verifikasi pengajuan
@@ -299,6 +307,15 @@ Route::middleware(['auth:sanctum', 'admin'])->group(function () {
     Route::patch('/admin/penggantian-pembimbing/{id}/tinjau', [PenggantianPembimbingAdminController::class, 'tinjau']);
     Route::post('/admin/penggantian-pembimbing/{id}/proses', [PenggantianPembimbingAdminController::class, 'proses']);
     Route::get('/admin/penggantian-pembimbing/{id}/download-sk', [PenggantianPembimbingAdminController::class, 'downloadSk']);
+
+    // [ADMIN] Verifikasi, Penjadwalan, & Penetapan Penguji Sempro (SEMPRO-02)
+    Route::get('/admin/sempro', [SemproAdminController::class, 'index']);
+    Route::get('/admin/sempro/{id}', [SemproAdminController::class, 'show']);
+    Route::patch('/admin/sempro/{id}/verifikasi-dokumen', [SemproAdminController::class, 'verifikasiDokumen']);
+    Route::patch('/admin/sempro/{id}/keputusan', [SemproAdminController::class, 'keputusan']);
+    Route::patch('/admin/sempro/{id}/jadwal-penguji', [SemproAdminController::class, 'perbaruiJadwalDanPenguji']);
+    Route::patch('/admin/sempro/{id}/hasil', [SemproAdminController::class, 'hasil']);
+    Route::get('/admin/sempro/{id}/dokumen/{dokumenId}/download', [SemproAdminController::class, 'downloadDokumen']);
 
     // Admin & Penetapan Dosen PA
     Route::apiResource('admin', AdminController::class);
