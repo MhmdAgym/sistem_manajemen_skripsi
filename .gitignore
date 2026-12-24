@@ -1,0 +1,26 @@
+# Artefak eksperimen, profil browser sementara, & skrip UAT lokal di root
+/scratch/
+/package/
+/storage/
+
+# Backup database lokal & harness testing UAT backend (:8001)
+/manajemen_skripsi/database/backups/
+/manajemen_skripsi/index_testing.php
+/manajemen_skripsi/index_testing.php.pre_stage_a.bak
+/manajemen_skripsi/server_testing.php
+
+# Skrip PoC, benchmark, inspeksi, & fixture lokal di frontend_manajemen_skripsi/scripts/
+# (7 skrip test-bchat resmi yang sudah tracked tetap tidak terabaikan oleh pola di bawah)
+/frontend_manajemen_skripsi/scripts/benchmark-bchat-scale.ts
+/frontend_manajemen_skripsi/scripts/dev-test.js
+/frontend_manajemen_skripsi/scripts/dev-test.js.pre_stage_a.bak
+/frontend_manajemen_skripsi/scripts/dosen_pkgs.json
+/frontend_manajemen_skripsi/scripts/welcome_msg_challenge1.b64
+/frontend_manajemen_skripsi/scripts/experiment-*.mjs
+/frontend_manajemen_skripsi/scripts/inspect_*.mjs
+/frontend_manajemen_skripsi/scripts/poc-*.mjs
+/frontend_manajemen_skripsi/scripts/test-bchat-opsi-b-e2e-integration.mjs
+/frontend_manajemen_skripsi/scripts/test-can-chrome-add-edge.mjs
+/frontend_manajemen_skripsi/scripts/test-inspect-process-message.mjs
+/frontend_manajemen_skripsi/scripts/test-p0b-tahap3-mls-remove-worker.mjs
+
