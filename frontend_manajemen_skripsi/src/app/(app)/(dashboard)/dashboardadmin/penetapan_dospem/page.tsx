@@ -23,6 +23,7 @@ import {
 import axios from "@/lib/axios";
 import { AxiosError } from "axios";
 import { useAuth } from "@/hooks/auth";
+import { sanitizePublicApiErrorMessage } from "@/lib/api-error-sanitizer";
 import { PenggantianPembimbingAdminPanel } from "@/components/pembimbing/PenggantianPembimbingAdminPanel";
 
 interface DosenOption {
@@ -192,7 +193,13 @@ export default function PenetapanDospemAdminPage() {
       } else if (status === 403) {
         setErrorAntrean("Akses ditolak: Fitur ini hanya dapat diakses oleh Administrator.");
       } else {
-        setErrorAntrean(error.response?.data?.message || "Gagal memuat daftar antrean pengajuan pembimbing.");
+        setErrorAntrean(
+          sanitizePublicApiErrorMessage(
+            error.response?.data?.message,
+            status ?? 0,
+            "Gagal memuat daftar antrean pengajuan pembimbing."
+          )
+        );
       }
     } finally {
       // Hanya matikan loading jika request ini adalah request terkini
@@ -224,7 +231,13 @@ export default function PenetapanDospemAdminPage() {
       }
     } catch (err) {
       const error = err as AxiosError<{ message?: string }>;
-      setErrorOptions(error.response?.data?.message || "Gagal memuat opsi dosen dari server.");
+      setErrorOptions(
+        sanitizePublicApiErrorMessage(
+          error.response?.data?.message,
+          error.response?.status ?? 0,
+          "Gagal memuat opsi dosen dari server."
+        )
+      );
     } finally {
       setLoadingOptions(false);
     }
@@ -247,7 +260,11 @@ export default function PenetapanDospemAdminPage() {
       const error = err as AxiosError<{ message?: string }>;
       // Perubahan 6 (F-10): Simpan pesan error ke feedbackError agar terlihat
       // oleh pengguna meskipun modal tidak terbuka.
-      const errMsg = error.response?.data?.message || "Gagal memuat detail pengajuan dari server.";
+      const errMsg = sanitizePublicApiErrorMessage(
+        error.response?.data?.message,
+        error.response?.status ?? 0,
+        "Gagal memuat detail pengajuan dari server."
+      );
       setErrorDetail(errMsg);
       setFeedbackError(errMsg);
     } finally {
@@ -293,14 +310,29 @@ export default function PenetapanDospemAdminPage() {
       const status = error.response?.status;
       if (status === 409) {
         setErrorTetapkan(
-          error.response?.data?.message ||
+          sanitizePublicApiErrorMessage(
+            error.response?.data?.message,
+            status,
             "Konflik: Pengajuan telah berubah status atau skripsi sudah memiliki Dosen Pembimbing."
+          )
         );
         fetchAntrean();
       } else if (status === 422) {
-        setErrorTetapkan(error.response?.data?.message || "Validasi gagal: Pilihan dosen tidak sah.");
+        setErrorTetapkan(
+          sanitizePublicApiErrorMessage(
+            error.response?.data?.message,
+            status,
+            "Validasi gagal: Pilihan dosen tidak sah."
+          )
+        );
       } else {
-        setErrorTetapkan(error.response?.data?.message || "Terjadi kesalahan pada server saat menetapkan dosen.");
+        setErrorTetapkan(
+          sanitizePublicApiErrorMessage(
+            error.response?.data?.message,
+            status ?? 0,
+            "Terjadi kesalahan pada server saat menetapkan dosen."
+          )
+        );
       }
     } finally {
       setIsSubmittingTetapkan(false);
@@ -343,14 +375,29 @@ export default function PenetapanDospemAdminPage() {
       const status = error.response?.status;
       if (status === 409) {
         setErrorTolak(
-          error.response?.data?.message ||
+          sanitizePublicApiErrorMessage(
+            error.response?.data?.message,
+            status,
             "Konflik: Hanya pengajuan berstatus menunggu penetapan yang dapat ditolak."
+          )
         );
         fetchAntrean();
       } else if (status === 422) {
-        setErrorTolak(error.response?.data?.message || "Validasi gagal: Alasan penolakan wajib diisi.");
+        setErrorTolak(
+          sanitizePublicApiErrorMessage(
+            error.response?.data?.message,
+            status,
+            "Validasi gagal: Alasan penolakan wajib diisi."
+          )
+        );
       } else {
-        setErrorTolak(error.response?.data?.message || "Terjadi kesalahan pada server saat memproses penolakan.");
+        setErrorTolak(
+          sanitizePublicApiErrorMessage(
+            error.response?.data?.message,
+            status ?? 0,
+            "Terjadi kesalahan pada server saat memproses penolakan."
+          )
+        );
       }
     } finally {
       setIsSubmittingTolak(false);

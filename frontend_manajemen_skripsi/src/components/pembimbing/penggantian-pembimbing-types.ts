@@ -1,3 +1,5 @@
+import { sanitizePublicApiErrorMessage } from '../../lib/api-error-sanitizer';
+
 export interface DosenSummary {
   id_dosen: number;
   nama_dosen: string;
@@ -130,18 +132,37 @@ export function formatTanggalIndonesia(dateStr?: string | null): string {
 
 export function extractAxiosErrorMessage(err: unknown, fallback: string): string {
   if (typeof err === 'object' && err !== null && 'response' in err) {
-    const resp = (err as { response?: { data?: { message?: string; errors?: Record<string, string[]> } } }).response;
+    const resp = (
+      err as {
+        response?: {
+          status?: number;
+          data?: { message?: string; errors?: Record<string, string[]> };
+        };
+      }
+    ).response;
+    const httpStatus = typeof resp?.status === 'number' ? resp.status : 0;
+
+    if (httpStatus >= 500) {
+      return sanitizePublicApiErrorMessage(resp?.data?.message, httpStatus, fallback);
+    }
+
     const errors = resp?.data?.errors;
     if (errors && typeof errors === 'object') {
       const firstKey = Object.keys(errors)[0];
       if (firstKey && Array.isArray(errors[firstKey]) && errors[firstKey][0]) {
-        return errors[firstKey][0];
+        return sanitizePublicApiErrorMessage(errors[firstKey][0], httpStatus, fallback);
       }
     }
+
     if (resp?.data?.message) {
-      return resp.data.message;
+      return sanitizePublicApiErrorMessage(resp.data.message, httpStatus, fallback);
     }
   }
+
+  if (err instanceof Error && err.message) {
+    return sanitizePublicApiErrorMessage(err.message, 0, fallback);
+  }
+
   return fallback;
 }
 

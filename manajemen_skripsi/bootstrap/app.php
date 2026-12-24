@@ -34,5 +34,37 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->redirectGuestsTo(fn () => config('app.frontend_url').'/login');
     })
     ->withExceptions(function (Exceptions $exceptions): void {
-        //
+        $exceptions->render(function (\Throwable $e, \Illuminate\Http\Request $request) {
+            if (!$request->is('api/*') && !$request->expectsJson()) {
+                return null;
+            }
+
+            if (
+                $e instanceof \Illuminate\Http\Exceptions\HttpResponseException
+                || $e instanceof \Illuminate\Validation\ValidationException
+                || $e instanceof \Illuminate\Auth\AuthenticationException
+                || $e instanceof \Illuminate\Auth\Access\AuthorizationException
+                || $e instanceof \Illuminate\Database\Eloquent\ModelNotFoundException
+                || $e instanceof \Illuminate\Session\TokenMismatchException
+            ) {
+                return null;
+            }
+
+            if (
+                $e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface
+                && $e->getStatusCode() < 500
+            ) {
+                return null;
+            }
+
+            $status = $e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface
+                ? $e->getStatusCode()
+                : 500;
+
+            return response()->json([
+                'status'     => 'error',
+                'message'    => 'Terjadi gangguan sementara pada layanan server. Silakan coba lagi beberapa saat lagi.',
+                'error_code' => 'INTERNAL_SERVER_ERROR',
+            ], $status >= 500 ? $status : 500);
+        });
     })->create();

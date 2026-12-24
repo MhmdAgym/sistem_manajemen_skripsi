@@ -710,5 +710,40 @@ class PenggantianPembimbingFeatureTest extends TestCase
         ])->assertForbidden();
         $this->getJson('/api/admin/penggantian-pembimbing')->assertForbidden();
     }
+
+    public function test_13_internal_database_error_does_not_leak_sql_details_in_api_response(): void
+    {
+        config(['app.debug' => true]);
+
+        $mockService = \Mockery::mock(\App\Services\PenggantianPembimbingService::class);
+        $mockService->shouldReceive('ajukanPermohonan')
+            ->once()
+            ->andThrow(new \Illuminate\Database\QueryException(
+                'mysql',
+                'select * from `permohonan_penggantian_pembimbing` order by `id` desc',
+                [],
+                new \PDOException("SQLSTATE[42S02]: Base table or view not found: 1146 Table 'manajemen_skripsi.permohonan_penggantian_pembimbing' doesn't exist (Connection: mysql, Host: 127.0.0.1, Port: 3306, Database: manajemen_skripsi)")
+            ));
+        $this->app->instance(\App\Services\PenggantianPembimbingService::class, $mockService);
+
+        Sanctum::actingAs($this->mhsUser);
+        $res = $this->postJson('/api/mahasiswa/penggantian-pembimbing', [
+            'alasan_mahasiswa' => 'Pembimbing pindah instansi sehingga perlu penggantian resmi.',
+        ]);
+
+        $res->assertStatus(500)
+            ->assertJson([
+                'status'     => 'error',
+                'error_code' => 'INTERNAL_SERVER_ERROR',
+            ]);
+
+        $body = $res->getContent() ?: '';
+        $this->assertStringNotContainsString('SQLSTATE', $body);
+        $this->assertStringNotContainsString('Base table or view not found', $body);
+        $this->assertStringNotContainsString('permohonan_penggantian_pembimbing', $body);
+        $this->assertStringNotContainsString('127.0.0.1', $body);
+        $this->assertStringNotContainsString('3306', $body);
+        $this->assertStringNotContainsString('manajemen_skripsi', $body);
+    }
 }
 

@@ -55,6 +55,7 @@ export function PenggantianPembimbingAdminPanel() {
   const fetchItems = useCallback(async () => {
     try {
       setLoading(true);
+      setFeedbackError(null);
       const params: Record<string, string> = {};
       if (filterStatus !== 'all') params.status = filterStatus;
       if (searchQuery.trim()) params.search = searchQuery.trim();
