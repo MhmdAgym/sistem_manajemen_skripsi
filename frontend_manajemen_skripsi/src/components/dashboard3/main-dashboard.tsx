@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import Link from "next/link";
 import {
   GraduationCap,
   Clock,
@@ -11,9 +12,17 @@ import {
   ShieldCheck,
   RotateCcw,
   XCircle,
+  Calendar,
+  MapPin,
+  ArrowUpRight,
 } from "lucide-react";
 import axios from "@/lib/axios";
 import { AxiosError } from "axios";
+import {
+  formatTanggalIndonesia,
+  type MahasiswaSemproStatusData,
+  type SemproItem,
+} from "@/components/sempro/sempro-types";
 
 interface DosenPAInfo {
   id_dosen?: number;
@@ -159,6 +168,7 @@ function getStatusJudulConfig(status: string, loading: boolean): StatusConfig {
 export function MainDashboard() {
   const [dosenPA, setDosenPA] = useState<DosenPAInfo | null>(null);
   const [statusJudul, setStatusJudul] = useState<string>("Belum Mengajukan");
+  const [semproState, setSemproState] = useState<MahasiswaSemproStatusData | null>(null);
   const [loading, setLoading] = useState(true);
   // null = belum selesai load | false = tidak ada PA | true = ada PA
   const [dosenPaStatus, setDosenPaStatus] = useState<"loading" | "found" | "not_found" | "error">("loading");
@@ -169,39 +179,42 @@ export function MainDashboard() {
         setLoading(true);
         setDosenPaStatus("loading");
 
-        // 1. Ambil riwayat pengajuan judul — pakai axios (session cookie otomatis)
-        try {
-          const resJudul = await axios.get("/api/mahasiswa/pengajuan-judul");
-          const pengajuanData = resJudul.data?.data;
+        const [judulResult, semproResult, profileResult] = await Promise.allSettled([
+          axios.get("/api/mahasiswa/pengajuan-judul"),
+          axios.get("/api/mahasiswa/sempro"),
+          axios.get("/api/mahasiswa/profile"),
+        ]);
+
+        // 1. Status pengajuan judul
+        if (judulResult.status === "fulfilled") {
+          const pengajuanData = judulResult.value.data?.data;
           if (pengajuanData && pengajuanData.length > 0) {
             setStatusJudul(pengajuanData[0].status);
           }
-        } catch {
-          // Jika endpoint ini gagal, status tetap "Belum Mengajukan"
         }
 
-        // 2. Ambil profil mahasiswa untuk mendapatkan Dosen PA dari relasi DB
-        const resProfile = await axios.get("/api/mahasiswa/profile");
-        const profileData = resProfile.data;
-
-        // Backend mengembalikan dosen_pa sebagai objek dari formatMahasiswa()
-        // Struktur: { id_dosen, nama_dosen, NIDN, user_id }
-        const assignedDosen = profileData?.dosen_pa ?? null;
-
-        if (assignedDosen && assignedDosen.nama_dosen) {
-          setDosenPA(assignedDosen);
-          setDosenPaStatus("found");
-        } else {
-          setDosenPA(null);
-          setDosenPaStatus("not_found");
+        // 2. Status & jadwal Sempro mahasiswa
+        if (semproResult.status === "fulfilled" && semproResult.value.data?.status === "success") {
+          setSemproState(semproResult.value.data.data as MahasiswaSemproStatusData);
         }
-      } catch (err) {
-        const error = err as AxiosError;
-        if (error.response?.status === 401 || error.response?.status === 403) {
-          // Biarkan useAuth hook (Topbar) yang menangani redirect ke /login
-          setDosenPaStatus("error");
+
+        // 3. Profil mahasiswa untuk mendapatkan Dosen PA dari relasi DB
+        if (profileResult.status === "fulfilled") {
+          const profileData = profileResult.value.data;
+          const assignedDosen = profileData?.dosen_pa ?? null;
+
+          if (assignedDosen && assignedDosen.nama_dosen) {
+            setDosenPA(assignedDosen);
+            setDosenPaStatus("found");
+          } else {
+            setDosenPA(null);
+            setDosenPaStatus("not_found");
+          }
         } else {
-          console.error("Gagal memuat data dashboard:", err);
+          const err = profileResult.reason as AxiosError;
+          if (err?.response?.status !== 401 && err?.response?.status !== 403) {
+            console.error("Gagal memuat data dashboard:", err);
+          }
           setDosenPaStatus("error");
         }
       } finally {
@@ -215,20 +228,114 @@ export function MainDashboard() {
   const statusConfig = getStatusJudulConfig(statusJudul, loading);
   const StatusJudulIcon = statusConfig.icon;
 
+  const latestSempro: SemproItem | null =
+    semproState?.sempro_aktif ?? semproState?.riwayat_sempro?.[0] ?? null;
+
+  const getSemproStatCard = () => {
+    if (loading) {
+      return {
+        title: "Jadwal Sempro",
+        count: "Memuat...",
+        desc: "Memeriksa status Sempro",
+        icon: Loader2,
+        color: "bg-slate-50 text-slate-500 border border-slate-200",
+        href: "/dashboardmahasiswa/sempro",
+      };
+    }
+
+    if (!latestSempro) {
+      return {
+        title: "Jadwal Sempro",
+        count: semproState?.layak_mendaftar ? "Siap Daftar" : "Belum Daftar",
+        desc: semproState?.layak_mendaftar
+          ? "Unggah 9 berkas Sempro"
+          : "Syarat Sempro belum lengkap",
+        icon: Clock,
+        color: "bg-teal-50 text-teal-600 border border-teal-100",
+        href: "/dashboardmahasiswa/sempro",
+      };
+    }
+
+    switch (latestSempro.status_pendaftaran) {
+      case "TERJADWAL":
+        return {
+          title: "Jadwal Sempro",
+          count: `${formatTanggalIndonesia(latestSempro.tanggal_sempro)}${
+            latestSempro.waktu_sempro ? ` • ${latestSempro.waktu_sempro}` : ""
+          }`,
+          desc: latestSempro.ruangan || "Ruangan belum ditentukan",
+          icon: Calendar,
+          color: "bg-blue-50 text-blue-600 border border-blue-200",
+          href: "/dashboardmahasiswa/sempro",
+        };
+      case "BERKAS_DISETUJUI":
+        return {
+          title: "Jadwal Sempro",
+          count: "Siap Jadwal",
+          desc: "Berkas disetujui, menunggu jadwal",
+          icon: CheckCircle2,
+          color: "bg-indigo-50 text-indigo-600 border border-indigo-200",
+          href: "/dashboardmahasiswa/sempro",
+        };
+      case "REVISI_BERKAS":
+        return {
+          title: "Jadwal Sempro",
+          count: "Perlu Revisi",
+          desc: "Perbaiki berkas persyaratan",
+          icon: RotateCcw,
+          color: "bg-rose-50 text-rose-600 border border-rose-200",
+          href: "/dashboardmahasiswa/sempro",
+        };
+      case "SELESAI":
+        return {
+          title: "Jadwal Sempro",
+          count:
+            latestSempro.status_sempro === "lulus"
+              ? `Lulus (${formatTanggalIndonesia(latestSempro.tanggal_sempro)})`
+              : "Tidak Lulus",
+          desc:
+            latestSempro.status_sempro === "lulus"
+              ? latestSempro.ruangan || "Seminar Proposal Selesai"
+              : "Ajukan pendaftaran ulang Sempro",
+          icon: CheckCircle2,
+          color:
+            latestSempro.status_sempro === "lulus"
+              ? "bg-emerald-50 text-emerald-600 border border-emerald-200"
+              : "bg-rose-50 text-rose-600 border border-rose-200",
+          href: "/dashboardmahasiswa/sempro",
+        };
+      case "DITOLAK":
+        return {
+          title: "Jadwal Sempro",
+          count: "Ditolak",
+          desc: "Lihat catatan Administrator",
+          icon: XCircle,
+          color: "bg-slate-100 text-slate-600 border border-slate-200",
+          href: "/dashboardmahasiswa/sempro",
+        };
+      default:
+        return {
+          title: "Jadwal Sempro",
+          count: "Menunggu",
+          desc: "Verifikasi 9 berkas Sempro",
+          icon: Clock,
+          color: "bg-amber-50 text-amber-600 border border-amber-200",
+          href: "/dashboardmahasiswa/sempro",
+        };
+    }
+  };
+
+  const hasPassedSempro = latestSempro?.status_sempro === "lulus";
+
   const otherStats = [
-    {
-      title: "Jadwal Sempro",
-      count: "Menunggu",
-      desc: "Penjadwalan Proposal",
-      icon: Clock,
-      color: "bg-teal-50 text-teal-600 border border-teal-100",
-    },
+    getSemproStatCard(),
     {
       title: "Ujian Sidang",
-      count: "Belum",
-      desc: "Syarat Belum Terpenuhi",
+      count: hasPassedSempro ? "Siap Daftar" : "Belum",
+      desc: hasPassedSempro ? "Syarat Sempro Lulus Terpenuhi" : "Syarat Belum Terpenuhi",
       icon: GraduationCap,
       color: "bg-green-50 text-green-600 border border-green-100",
+      href: "/dashboardmahasiswa/ujian_skripsi",
     },
     {
       title: "Bimbingan",
@@ -236,6 +343,7 @@ export function MainDashboard() {
       desc: "Total Konsultasi",
       icon: BookOpen,
       color: "bg-emerald-100/70 text-emerald-700 border border-emerald-200",
+      href: "/dashboardmahasiswa/bimbingan",
     },
   ];
 
@@ -324,24 +432,85 @@ export function MainDashboard() {
         {otherStats.map((item, idx) => {
           const Icon = item.icon;
           return (
-            <div
+            <Link
               key={idx}
+              href={item.href}
               className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm hover:border-emerald-200 transition duration-200 flex items-center justify-between"
             >
               <div>
                 <p className="text-xs text-slate-400 font-medium">{item.title}</p>
-                <h3 className="text-sm font-bold text-slate-800 mt-1 truncate max-w-[150px]">
+                <h3 className="text-sm font-bold text-slate-800 mt-1 truncate max-w-[165px]">
                   {item.count}
                 </h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">{item.desc}</p>
+                <p className="text-[11px] text-slate-500 mt-0.5 truncate max-w-[175px]">{item.desc}</p>
               </div>
               <div className={`p-3 rounded-2xl ${item.color}`}>
                 <Icon className="w-6 h-6" />
               </div>
-            </div>
+            </Link>
           );
         })}
       </div>
+
+      {/* RINGKASAN JADWAL SEMINAR PROPOSAL TERJADWAL / SELESAI */}
+      {latestSempro &&
+        ["TERJADWAL", "SELESAI", "BERKAS_DISETUJUI"].includes(latestSempro.status_pendaftaran) && (
+          <div className="bg-white p-5 rounded-3xl border border-emerald-100 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                  Seminar Proposal (#{latestSempro.id_sempro})
+                </span>
+                {latestSempro.status_pendaftaran === "SELESAI" && (
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                      latestSempro.status_sempro === "lulus"
+                        ? "bg-emerald-600 text-white"
+                        : "bg-rose-600 text-white"
+                    }`}
+                  >
+                    {latestSempro.status_sempro.toUpperCase()}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700 pt-0.5">
+                {latestSempro.tanggal_sempro ? (
+                  <span className="font-bold flex items-center gap-1.5 text-slate-900">
+                    <Calendar className="w-4 h-4 text-emerald-600" />
+                    {formatTanggalIndonesia(latestSempro.tanggal_sempro)} • {latestSempro.waktu_sempro || "-"}
+                  </span>
+                ) : (
+                  <span className="font-medium text-indigo-700">
+                    Seluruh berkas disetujui — menunggu penetapan jadwal dan dosen penguji.
+                  </span>
+                )}
+                {latestSempro.ruangan && (
+                  <span className="flex items-center gap-1.5 text-slate-600">
+                    <MapPin className="w-4 h-4 text-teal-600" />
+                    {latestSempro.ruangan}
+                  </span>
+                )}
+              </div>
+              {(latestSempro.penguji_sempro ?? []).length > 0 && (
+                <p className="text-[11px] text-slate-500">
+                  Penguji:{" "}
+                  {latestSempro.penguji_sempro
+                    ?.map(
+                      (p) =>
+                        `${p.peran === "penguji 1" ? "Penguji 1" : "Penguji 2"}: ${p.dosen?.nama_dosen ?? "-"}`
+                    )
+                    .join(" • ")}
+                </p>
+              )}
+            </div>
+            <Link
+              href="/dashboardmahasiswa/sempro"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0 self-start md:self-center"
+            >
+              Detail Sempro <ArrowUpRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+        )}
 
       {/* GRID UTAMA MAHASISWA */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
