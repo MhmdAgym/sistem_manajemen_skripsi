@@ -1,8 +1,17 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ClipboardList, MessageSquare, ArrowRight, ShieldCheck } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowRight,
+  Calendar,
+  ClipboardList,
+  Loader2,
+  MessageSquare,
+  RefreshCw,
+  ShieldCheck,
+} from "lucide-react";
 import axios from "@/lib/axios";
 import { fetchRooms, getDeviceStatus } from "@/lib/bchat/api/bchat-api-client";
 import { resolveActiveLocalDeviceForUser } from "@/lib/bchat/device/bchat-device-registration";
@@ -12,6 +21,13 @@ import {
 } from "@/lib/bchat/device/bchat-onboarding-gate";
 import { reconcileDeviceKeyPackages } from "@/lib/bchat/keypackage/bchat-keypackage-service";
 import type { BchatRoomSummary } from "@/lib/bchat/api/bchat-api-types";
+import {
+  PENDAFTARAN_STATUS_META,
+  extractSemproApiErrorMessage,
+  formatTanggalIndonesia,
+  type DosenJadwalSidangData,
+} from "@/components/sempro/sempro-types";
+import { DosenScheduleCardList } from "@/components/sempro/DosenScheduleCardList";
 
 type PartnerWithStudentIdentity = BchatRoomSummary["partner"] & {
   user_id?: number | null;
@@ -29,14 +45,6 @@ export interface StudentIdentityTarget {
   mahasiswa_id?: number | null;
   nim?: string | null;
   NIM?: string | null;
-}
-
-interface BimbinganMahasiswaItem extends StudentIdentityTarget {
-  id: number;
-  nama: string;
-  bab: string;
-  status: string;
-  tanggal: string;
 }
 
 function matchProposalRoomForStudent(
@@ -101,6 +109,30 @@ function matchProposalRoomForStudent(
 export default function PembimbingSkripsiPage() {
   const router = useRouter();
   const [proposalRooms, setProposalRooms] = useState<ProposalRoomSummary[]>([]);
+  const [jadwalData, setJadwalData] = useState<DosenJadwalSidangData | null>(null);
+  const [loadingJadwal, setLoadingJadwal] = useState<boolean>(true);
+  const [jadwalError, setJadwalError] = useState<string | null>(null);
+
+  const fetchDosenBimbinganData = useCallback(async () => {
+    try {
+      setLoadingJadwal(true);
+      setJadwalError(null);
+      const res = await axios.get("/api/dosen/jadwal-sidang");
+      if (res.data?.status === "success" && res.data?.data) {
+        setJadwalData(res.data.data as DosenJadwalSidangData);
+      } else {
+        setJadwalData(null);
+      }
+    } catch (err) {
+      setJadwalError(extractSemproApiErrorMessage(err, "Gagal memuat data mahasiswa bimbingan dan jadwal sidang."));
+    } finally {
+      setLoadingJadwal(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchDosenBimbinganData();
+  }, [fetchDosenBimbinganData]);
 
   useEffect(() => {
     let isMounted = true;
@@ -181,27 +213,49 @@ export default function PembimbingSkripsiPage() {
     }
   };
 
-  const bimbinganMahasiswa: BimbinganMahasiswaItem[] = [
-    { id: 1, nama: "Budi Santoso", nim: "210401005", bab: "Bab 3 (Metodologi Penelitian)", status: "Menunggu Review", tanggal: "10 Okt 2026" },
-    { id: 2, nama: "Ahmad Fauzi", nim: "210401001", bab: "Bab 4 (Hasil & Pembahasan)", status: "ACC", tanggal: "05 Okt 2026" },
-  ];
+  const combinedBimbinganSchedules = useMemo(() => {
+    if (!jadwalData) return [];
+    return [
+      ...(jadwalData.sempro_bimbingan ?? []),
+      ...(jadwalData.ujian_bimbingan ?? []),
+    ];
+  }, [jadwalData]);
+
+  const bimbinganAktif = jadwalData?.bimbingan_aktif ?? [];
 
   return (
     <div className="space-y-6 font-sans text-slate-800">
       <div className="p-6 bg-gradient-to-r from-emerald-700 via-emerald-600 to-teal-700 rounded-3xl text-white shadow-lg flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Bimbingan & Persetujuan Skripsi</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Bimbingan & Jadwal Sidang Mahasiswa</h1>
           <p className="text-xs text-emerald-100 mt-1">
-            Kelola progres bimbingan bab mahasiswa serta berikan persetujuan kelayakan seminar proposal dan sidang skripsi.
+            Pantau mahasiswa bimbingan aktif, jadwal Seminar Proposal / Ujian Skripsi mereka, dan ruang konsultasi E2EE.
           </p>
         </div>
-        <button
-          onClick={handleOpenGeneralChat}
-          className="px-4 py-2 bg-emerald-800/80 hover:bg-emerald-800 text-white font-bold text-xs rounded-xl shadow-xs border border-emerald-500/40 transition flex items-center gap-2 cursor-pointer"
-        >
-          <MessageSquare className="w-4 h-4 text-emerald-300" /> Buka Chat Proposal E2EE
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void fetchDosenBimbinganData()}
+            disabled={loadingJadwal}
+            className="px-3.5 py-2 bg-white/15 hover:bg-white/25 text-white font-semibold text-xs rounded-xl transition flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingJadwal ? "animate-spin" : ""}`} /> Segarkan
+          </button>
+          <button
+            onClick={handleOpenGeneralChat}
+            className="px-4 py-2 bg-emerald-800/80 hover:bg-emerald-800 text-white font-bold text-xs rounded-xl shadow-xs border border-emerald-500/40 transition flex items-center gap-2 cursor-pointer"
+          >
+            <MessageSquare className="w-4 h-4 text-emerald-300" /> Buka Chat Proposal E2EE
+          </button>
+        </div>
       </div>
+
+      {jadwalError && (
+        <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl text-xs text-rose-800 flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{jadwalError}</span>
+        </div>
+      )}
 
       {/* Card Akses Chat E2EE Dosen */}
       <div className="p-5 bg-gradient-to-br from-emerald-50/80 to-teal-50/50 rounded-3xl border border-emerald-100/80 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
@@ -230,62 +284,117 @@ export default function PembimbingSkripsiPage() {
         </button>
       </div>
 
+      {/* Jadwal Sempro & Sidang Skripsi Mahasiswa Bimbingan */}
       <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm space-y-4">
         <h2 className="font-bold text-slate-800 text-sm flex items-center gap-2">
-          <ClipboardList className="w-4 h-4 text-emerald-600" /> Daftar Log Bimbingan Mahasiswa Bimbingan
+          <Calendar className="w-4 h-4 text-emerald-600" /> Jadwal Sempro & Ujian Skripsi Mahasiswa Bimbingan
         </h2>
 
-        <div className="divide-y divide-slate-100">
-          {bimbinganMahasiswa.map((item) => {
-            const matchedRoom = getRoomForStudent({
-              user_id: item.user_id,
-              id_mahasiswa: item.id_mahasiswa,
-              mahasiswa_id: item.mahasiswa_id,
-              nim: item.nim ?? item.NIM,
-            });
+        {loadingJadwal ? (
+          <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-500">
+            <Loader2 className="w-4 h-4 animate-spin text-emerald-600" /> Memuat jadwal sidang mahasiswa bimbingan...
+          </div>
+        ) : (
+          <DosenScheduleCardList
+            items={combinedBimbinganSchedules}
+            emptyMessage="Belum ada jadwal Seminar Proposal atau Ujian Skripsi untuk mahasiswa bimbingan Anda."
+          />
+        )}
+      </div>
 
-            return (
-              <div key={item.id} className="py-4 flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-xs text-slate-800">{item.nama}</span>
-                    <span className="text-[10px] text-slate-400">({item.nim ?? item.NIM ?? "NIM tidak tersedia"})</span>
+      {/* Daftar Mahasiswa Bimbingan Aktif */}
+      <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm space-y-4">
+        <h2 className="font-bold text-slate-800 text-sm flex items-center gap-2">
+          <ClipboardList className="w-4 h-4 text-emerald-600" /> Daftar Mahasiswa Bimbingan Aktif ({bimbinganAktif.length})
+        </h2>
+
+        {loadingJadwal ? (
+          <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-500">
+            <Loader2 className="w-4 h-4 animate-spin text-emerald-600" /> Memuat daftar mahasiswa bimbingan...
+          </div>
+        ) : bimbinganAktif.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-2xl bg-slate-50/50">
+            Anda belum memiliki mahasiswa bimbingan berstatus AKTIF saat ini.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {bimbinganAktif.map((item) => {
+              const mhs = item.mahasiswa;
+              const matchedRoom = mhs
+                ? getRoomForStudent({
+                    user_id: mhs.user_id,
+                    id_mahasiswa: mhs.id_mahasiswa,
+                    nim: mhs.NIM,
+                  })
+                : undefined;
+              const semproLatest = item.sempro_terbaru;
+              const semproMeta = semproLatest
+                ? PENDAFTARAN_STATUS_META[semproLatest.status_pendaftaran]
+                : null;
+
+              return (
+                <div
+                  key={item.penugasan_id}
+                  className="py-4 flex flex-col md:flex-row justify-between items-start md:items-center gap-3"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-xs text-slate-800">
+                        {mhs?.nama_mahasiswa ?? "Mahasiswa"}
+                      </span>
+                      <span className="text-[10px] text-slate-400">
+                        ({mhs?.NIM ?? "NIM tidak tersedia"})
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        Pembimbing {item.pembimbing_ke} ({item.tahap.toUpperCase()})
+                      </span>
+                    </div>
+                    {item.judul && (
+                      <p className="text-xs text-slate-600 font-medium line-clamp-2">
+                        &ldquo;{item.judul}&rdquo;
+                      </p>
+                    )}
+                    {semproLatest && semproLatest.status_pendaftaran === "TERJADWAL" && (
+                      <p className="text-[11px] text-emerald-700 font-semibold">
+                        Jadwal Sempro: {formatTanggalIndonesia(semproLatest.tanggal_sempro)} •{" "}
+                        {semproLatest.waktu_sempro ?? "-"} @ {semproLatest.ruangan ?? "-"}
+                      </p>
+                    )}
                   </div>
-                  <p className="text-xs text-emerald-700 font-semibold">{item.bab} <span className="text-slate-400 font-normal">• {item.tanggal}</span></p>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {semproMeta && (
+                      <span
+                        className={`px-2.5 py-1 rounded-full border text-[10px] font-bold ${semproMeta.badgeClass}`}
+                      >
+                        Sempro: {semproMeta.label}
+                      </span>
+                    )}
+
+                    {matchedRoom ? (
+                      <button
+                        onClick={() =>
+                          router.push(`/dashboarddosen/pembimbing_skripsi/chat?room=${matchedRoom.room_uuid}`)
+                        }
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold rounded-xl transition flex items-center gap-1.5 shadow-2xs cursor-pointer"
+                        title={`Buka Chat E2EE dengan ${mhs?.nama_mahasiswa ?? "Mahasiswa"}`}
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" /> Chat E2EE
+                      </button>
+                    ) : (
+                      <span
+                        className="px-2.5 py-1.5 rounded-xl text-[10px] font-medium bg-slate-100 text-slate-500 border border-slate-200/80 cursor-default"
+                        title="Ruang chat belum aktif atau belum tersinkronisasi untuk penugasan ini"
+                      >
+                        Chat Belum Aktif
+                      </span>
+                    )}
+                  </div>
                 </div>
-
-                <div className="flex items-center gap-2.5">
-                  <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                    item.status === "ACC" ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-amber-50 text-amber-700 border border-amber-200"
-                  }`}>
-                    {item.status}
-                  </span>
-
-                  {matchedRoom ? (
-                    <button
-                      onClick={() => router.push(`/dashboarddosen/pembimbing_skripsi/chat?room=${matchedRoom.room_uuid}`)}
-                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold rounded-xl transition flex items-center gap-1.5 shadow-2xs cursor-pointer"
-                      title={`Buka Chat E2EE dengan ${item.nama} (${item.nim ?? item.NIM})`}
-                    >
-                      <MessageSquare className="w-3.5 h-3.5" /> Chat E2EE
-                    </button>
-                  ) : (
-                    <span
-                      className="px-2.5 py-1.5 rounded-xl text-[10px] font-medium bg-slate-100 text-slate-500 border border-slate-200/80 cursor-default"
-                      title="Ruang chat belum dapat dipastikan karena identitas unik mahasiswa belum cocok dengan ruang bimbingan proposal aktif"
-                    >
-                      Chat Belum Aktif (Belum Dapat Dipastikan)
-                    </span>
-                  )}
-
-                  <button className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold rounded-xl transition cursor-pointer">
-                    Beri Catatan
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

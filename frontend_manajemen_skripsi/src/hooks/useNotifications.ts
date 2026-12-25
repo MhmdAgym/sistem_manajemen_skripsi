@@ -1,8 +1,10 @@
 import useSWR from 'swr'
-import { useEffect, useCallback, useState } from 'react'
+import React, { useEffect, useCallback, useRef, useState } from 'react'
 import axios from '@/lib/axios'
 import { getEcho } from '@/lib/echo'
 import { useAuth } from '@/hooks/auth'
+import { toast } from '@/hooks/use-toast'
+import { ToastAction, type ToastActionElement } from '@/components/ui/toast'
 
 export interface NotificationData {
     event_identity: string
@@ -22,6 +24,12 @@ export interface AcademicNotificationItem {
     read_at: string | null
     created_at: string
     updated_at?: string
+}
+
+export type BrowserNotificationPermissionState = NotificationPermission | 'unsupported'
+
+export interface UseNotificationsOptions {
+    onNavigate?: (url: string) => void
 }
 
 export function isSafeInternalUrl(url: string | undefined | null): boolean {
@@ -56,11 +64,41 @@ export function formatNotificationTime(dateString: string | null | undefined): s
     }
 }
 
-export function useNotifications() {
+export function useNotifications(options?: UseNotificationsOptions) {
     const { user } = useAuth({ middleware: 'auth' })
     const [connectionState, setConnectionState] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected')
+    const [browserPermission, setBrowserPermission] = useState<BrowserNotificationPermissionState>('unsupported')
+    const seenIdsRef = useRef<Set<string> | null>(null)
+    const seenUserIdRef = useRef<number | string | null>(null)
+    const onNavigateRef = useRef(options?.onNavigate)
 
-    // 1. Fetch Notifikasi List
+    useEffect(() => {
+        onNavigateRef.current = options?.onNavigate
+    }, [options?.onNavigate])
+
+    useEffect(() => {
+        if (typeof window === 'undefined' || !('Notification' in window)) {
+            setBrowserPermission('unsupported')
+            return
+        }
+        setBrowserPermission(window.Notification.permission)
+    }, [])
+
+    const requestBrowserPermission = useCallback(async (): Promise<BrowserNotificationPermissionState> => {
+        if (typeof window === 'undefined' || !('Notification' in window)) {
+            setBrowserPermission('unsupported')
+            return 'unsupported'
+        }
+        try {
+            const result = await window.Notification.requestPermission()
+            setBrowserPermission(result)
+            return result
+        } catch {
+            return window.Notification.permission
+        }
+    }, [])
+
+    // 1. Fetch Notifikasi List (dengan fallback polling jika WebSocket offline)
     const {
         data: listResponse,
         error: listError,
@@ -69,7 +107,8 @@ export function useNotifications() {
         user ? '/api/notifications' : null,
         () => axios.get('/api/notifications?per_page=15').then(res => res.data),
         {
-            revalidateOnFocus: false,
+            revalidateOnFocus: true,
+            refreshInterval: connectionState === 'connected' ? 60000 : 10000,
             shouldRetryOnError: false,
         }
     )
@@ -83,7 +122,8 @@ export function useNotifications() {
         user ? '/api/notifications/unread-count' : null,
         () => axios.get('/api/notifications/unread-count').then(res => res.data),
         {
-            revalidateOnFocus: false,
+            revalidateOnFocus: true,
+            refreshInterval: connectionState === 'connected' ? 60000 : 10000,
             shouldRetryOnError: false,
         }
     )
@@ -93,6 +133,102 @@ export function useNotifications() {
 
     const notifications: AcademicNotificationItem[] = listResponse?.data || []
     const unreadCount: number = unreadResponse?.data?.unread_count ?? 0
+
+    const notifyWebsitePopup = useCallback((payload: {
+        id?: string
+        title?: string
+        message?: string
+        url?: string
+    }) => {
+        const notifId = payload.id ? String(payload.id) : null
+        if (notifId) {
+            if (!seenIdsRef.current) {
+                seenIdsRef.current = new Set()
+            }
+            if (seenIdsRef.current.has(notifId)) {
+                return
+            }
+            seenIdsRef.current.add(notifId)
+        }
+
+        const title = payload.title || 'Pemberitahuan Akademik'
+        const message = payload.message || ''
+        const safeUrl = isSafeInternalUrl(payload.url) ? String(payload.url).trim() : null
+
+        toast({
+            title,
+            description: message,
+            action: safeUrl && onNavigateRef.current
+                ? (React.createElement(
+                    ToastAction,
+                    {
+                        altText: 'Buka',
+                        onClick: () => onNavigateRef.current?.(safeUrl),
+                    },
+                    'Buka'
+                ) as unknown as ToastActionElement)
+                : undefined,
+        })
+
+        if (
+            typeof window !== 'undefined' &&
+            'Notification' in window &&
+            window.Notification.permission === 'granted'
+        ) {
+            try {
+                const browserNotif = new window.Notification(title, {
+                    body: message,
+                    icon: '/images/logo-unuha.webp',
+                    tag: notifId || undefined,
+                })
+                browserNotif.onclick = () => {
+                    window.focus()
+                    if (safeUrl && onNavigateRef.current) {
+                        onNavigateRef.current(safeUrl)
+                    }
+                    browserNotif.close()
+                }
+            } catch {
+                // Abaikan bila browser memblokir pembuatan popup native
+            }
+        }
+    }, [])
+
+    // Deteksi notifikasi baru hasil sinkronisasi API (termasuk saat WebSocket offline)
+    useEffect(() => {
+        const currentUserId = user?.id ?? null
+        if (seenUserIdRef.current !== currentUserId) {
+            seenUserIdRef.current = currentUserId
+            seenIdsRef.current = null
+        }
+
+        if (!Array.isArray(listResponse?.data)) {
+            return
+        }
+
+        const items = listResponse.data as AcademicNotificationItem[]
+        if (seenIdsRef.current === null) {
+            seenIdsRef.current = new Set(items.map((item) => item.id))
+            return
+        }
+
+        const unseenUnread = items.filter(
+            (item) => !item.read_at && !seenIdsRef.current?.has(item.id)
+        )
+
+        for (const item of unseenUnread) {
+            notifyWebsitePopup({
+                id: item.id,
+                title: item.data?.title,
+                message: item.data?.message,
+                url: item.data?.url,
+            })
+        }
+
+        for (const item of items) {
+            seenIdsRef.current.add(item.id)
+        }
+    }, [listResponse, user?.id, notifyWebsitePopup])
 
     // 3. Mark Single as Read
     const markAsRead = useCallback(async (id: string) => {
@@ -184,6 +320,14 @@ export function useNotifications() {
         }
 
         const handleBroadcast = (incoming: any) => {
+            if (incoming) {
+                notifyWebsitePopup({
+                    id: incoming.id,
+                    title: incoming.title,
+                    message: incoming.message,
+                    url: incoming.url,
+                })
+            }
             // Sync with backend API source of truth
             mutateList()
             mutateUnread()
@@ -198,7 +342,7 @@ export function useNotifications() {
             privateChannel.stopListening('academic.notification')
             echo.leave(channelName)
         }
-    }, [user?.id, mutateList, mutateUnread])
+    }, [user?.id, mutateList, mutateUnread, notifyWebsitePopup])
 
     return {
         notifications,
@@ -206,6 +350,8 @@ export function useNotifications() {
         isLoading: isListLoading || isUnreadLoading,
         isError: !!listError || !!unreadError,
         connectionState,
+        browserPermission,
+        requestBrowserPermission,
         markAsRead,
         markAllRead,
         refresh: () => {

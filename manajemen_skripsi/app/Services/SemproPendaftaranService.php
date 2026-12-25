@@ -30,8 +30,14 @@ class SemproPendaftaranService
     ];
 
     public function __construct(
-        private readonly BchatRoomLifecycleService $bchatLifecycleService
+        private readonly BchatRoomLifecycleService $bchatLifecycleService,
+        private readonly ?AcademicNotificationDispatcher $notificationDispatcher = null
     ) {
+    }
+
+    private function resolveNotificationDispatcher(): AcademicNotificationDispatcher
+    {
+        return $this->notificationDispatcher ?? app(AcademicNotificationDispatcher::class);
     }
 
     /**
@@ -189,7 +195,7 @@ class SemproPendaftaranService
                     ]);
                 }
 
-                $this->recordLog(
+                $log = $this->recordLog(
                     $sempro,
                     $user,
                     'SUBMIT_AWAL',
@@ -198,6 +204,8 @@ class SemproPendaftaranService
                     $sempro->catatan_mahasiswa,
                     ['jumlah_dokumen' => count($storedPayloads)]
                 );
+
+                $this->resolveNotificationDispatcher()->dispatchEvtSemproSubmitBaru($sempro, $log);
 
                 return $sempro->fresh(self::RELATIONS_DETAIL);
             });
@@ -301,10 +309,11 @@ class SemproPendaftaranService
                 $lockedSempro->update([
                     'status_pendaftaran' => Sempro::STATUS_MENUNGGU_VERIFIKASI,
                     'catatan_mahasiswa'  => $catatanMahasiswa ?? $lockedSempro->catatan_mahasiswa,
+                    'catatan_admin'      => null,
                     'revisi_dikirim_at'  => now(),
                 ]);
 
-                $this->recordLog(
+                $log = $this->recordLog(
                     $lockedSempro,
                     $user,
                     'SUBMIT_REVISI',
@@ -313,6 +322,8 @@ class SemproPendaftaranService
                     $catatanMahasiswa,
                     ['slot_diperbarui' => $replacedSlots]
                 );
+
+                $this->resolveNotificationDispatcher()->dispatchEvtSemproSubmitRevisi($lockedSempro, $log);
 
                 return $lockedSempro->fresh(self::RELATIONS_DETAIL);
             });
@@ -342,55 +353,65 @@ class SemproPendaftaranService
                 );
             }
 
-            $verifiedSlots = [];
-            $hasRejectionOrRevision = false;
-
-            foreach ($items as $item) {
-                $slotKode = (string) $item['slot_kode'];
-                $statusDokumen = (string) $item['status_dokumen'];
-                $catatan = $this->normalizeOptionalText($item['catatan_admin'] ?? null);
-
-                $dokumen = SemproDokumen::where('sempro_id', $lockedSempro->id_sempro)
-                    ->where('slot_kode', $slotKode)
-                    ->where('is_terkini', true)
-                    ->lockForUpdate()
-                    ->first();
-
-                if (!$dokumen) {
-                    throw new \DomainException("Berkas pada slot [{$slotKode}] belum ditemukan.", 422);
-                }
-
-                if ($statusDokumen !== SemproDokumen::STATUS_TERVERIFIKASI) {
-                    $hasRejectionOrRevision = true;
-                }
-
-                $dokumen->update([
-                    'status_dokumen' => $statusDokumen,
-                    'catatan_admin'  => $catatan,
-                    'admin_id'       => $admin->id,
-                    'diperiksa_at'   => now(),
-                ]);
-
-                $verifiedSlots[] = [
-                    'slot_kode' => $slotKode,
-                    'status'    => $statusDokumen,
-                ];
-            }
-
-            $this->recordLog(
-                $lockedSempro,
-                $admin,
-                'VERIFIKASI_DOKUMEN',
-                $lockedSempro->status_pendaftaran,
-                $lockedSempro->status_pendaftaran,
-                $hasRejectionOrRevision
-                    ? 'Pemeriksaan dokumen selesai dengan beberapa catatan perbaikan.'
-                    : 'Pemeriksaan dokumen tersimpan.',
-                ['hasil' => $verifiedSlots]
-            );
+            $this->applyDocumentChecks($lockedSempro, $admin, $items);
 
             return $lockedSempro->fresh(self::RELATIONS_DETAIL);
         });
+    }
+
+    /**
+     * Menyimpan hasil pemeriksaan dokumen dalam transaksi aktif beserta log audit VERIFIKASI_DOKUMEN.
+     *
+     * @param  array<int, array<string, mixed>>  $items
+     */
+    private function applyDocumentChecks(Sempro $lockedSempro, User $admin, array $items): void
+    {
+        $verifiedSlots = [];
+        $hasRejectionOrRevision = false;
+
+        foreach ($items as $item) {
+            $slotKode = (string) $item['slot_kode'];
+            $statusDokumen = (string) $item['status_dokumen'];
+            $catatan = $this->normalizeOptionalText($item['catatan_admin'] ?? null);
+
+            $dokumen = SemproDokumen::where('sempro_id', $lockedSempro->id_sempro)
+                ->where('slot_kode', $slotKode)
+                ->where('is_terkini', true)
+                ->lockForUpdate()
+                ->first();
+
+            if (!$dokumen) {
+                throw new \DomainException("Berkas pada slot [{$slotKode}] belum ditemukan.", 422);
+            }
+
+            if ($statusDokumen !== SemproDokumen::STATUS_TERVERIFIKASI) {
+                $hasRejectionOrRevision = true;
+            }
+
+            $dokumen->update([
+                'status_dokumen' => $statusDokumen,
+                'catatan_admin'  => $catatan,
+                'admin_id'       => $admin->id,
+                'diperiksa_at'   => now(),
+            ]);
+
+            $verifiedSlots[] = [
+                'slot_kode' => $slotKode,
+                'status'    => $statusDokumen,
+            ];
+        }
+
+        $this->recordLog(
+            $lockedSempro,
+            $admin,
+            'VERIFIKASI_DOKUMEN',
+            $lockedSempro->status_pendaftaran,
+            $lockedSempro->status_pendaftaran,
+            $hasRejectionOrRevision
+                ? 'Pemeriksaan dokumen selesai dengan beberapa catatan perbaikan.'
+                : 'Pemeriksaan dokumen tersimpan.',
+            ['hasil' => $verifiedSlots]
+        );
     }
 
     /**
@@ -409,10 +430,30 @@ class SemproPendaftaranService
                 ->firstOrFail();
 
             $statusSebelum = $lockedSempro->status_pendaftaran;
+            $docCheckItems = isset($validated['items']) && is_array($validated['items']) ? $validated['items'] : [];
 
             if ($aksi === 'MINTA_REVISI') {
                 if (!in_array($statusSebelum, [Sempro::STATUS_MENUNGGU_VERIFIKASI, Sempro::STATUS_REVISI_BERKAS], true)) {
                     throw new \DomainException("Tidak dapat meminta revisi pada status [{$statusSebelum}].", 409);
+                }
+
+                if (!empty($docCheckItems)) {
+                    $this->applyDocumentChecks($lockedSempro, $admin, $docCheckItems);
+                }
+
+                $hasRevisionOrRejectedDoc = SemproDokumen::where('sempro_id', $lockedSempro->id_sempro)
+                    ->where('is_terkini', true)
+                    ->whereIn('status_dokumen', [
+                        SemproDokumen::STATUS_PERLU_PERBAIKAN,
+                        SemproDokumen::STATUS_DITOLAK,
+                    ])
+                    ->exists();
+
+                if (!$hasRevisionOrRejectedDoc) {
+                    throw new \DomainException(
+                        'Tandai minimal satu dokumen sebagai PERLU_PERBAIKAN atau DITOLAK sebelum mengembalikan pendaftaran untuk revisi.',
+                        422
+                    );
                 }
 
                 $lockedSempro->update([
@@ -422,7 +463,7 @@ class SemproPendaftaranService
                     'diverifikasi_at'      => now(),
                 ]);
 
-                $this->recordLog(
+                $log = $this->recordLog(
                     $lockedSempro,
                     $admin,
                     'MINTA_REVISI',
@@ -431,12 +472,18 @@ class SemproPendaftaranService
                     $catatan
                 );
 
+                $this->resolveNotificationDispatcher()->dispatchEvtSemproMintaRevisi($lockedSempro, $log);
+
                 return $lockedSempro->fresh(self::RELATIONS_DETAIL);
             }
 
             if ($aksi === 'TOLAK') {
                 if (in_array($statusSebelum, [Sempro::STATUS_SELESAI, Sempro::STATUS_DITOLAK], true)) {
                     throw new \DomainException("Pendaftaran Sempro sudah berada pada status akhir [{$statusSebelum}].", 409);
+                }
+
+                if (!empty($docCheckItems)) {
+                    $this->applyDocumentChecks($lockedSempro, $admin, $docCheckItems);
                 }
 
                 $lockedSempro->update([
@@ -447,7 +494,7 @@ class SemproPendaftaranService
                     'active_lock_key'      => null,
                 ]);
 
-                $this->recordLog(
+                $log = $this->recordLog(
                     $lockedSempro,
                     $admin,
                     'TOLAK_PENDAFTARAN',
@@ -456,15 +503,61 @@ class SemproPendaftaranService
                     $catatan
                 );
 
+                $this->resolveNotificationDispatcher()->dispatchEvtSemproTolak($lockedSempro, $log);
+
+                return $lockedSempro->fresh(self::RELATIONS_DETAIL);
+            }
+
+            if ($aksi === 'SETUJUI_BERKAS') {
+                if (!in_array($statusSebelum, [Sempro::STATUS_MENUNGGU_VERIFIKASI, Sempro::STATUS_REVISI_BERKAS], true)) {
+                    throw new \DomainException(
+                        "Persetujuan berkas hanya diizinkan saat status MENUNGGU_VERIFIKASI atau REVISI_BERKAS (status saat ini: {$statusSebelum}).",
+                        409
+                    );
+                }
+
+                if (!empty($docCheckItems)) {
+                    $this->applyDocumentChecks($lockedSempro, $admin, $docCheckItems);
+                }
+
+                $skripsi = Skripsi::where('id_skripsi', $lockedSempro->id_skripsi)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                $this->assertAcademicEligibility($skripsi);
+                $this->assertAllNineDocumentsVerifiedOrFail($lockedSempro);
+
+                $lockedSempro->update([
+                    'status_pendaftaran'   => Sempro::STATUS_BERKAS_DISETUJUI,
+                    'catatan_admin'        => $catatan,
+                    'admin_verifikator_id' => $admin->id,
+                    'diverifikasi_at'      => now(),
+                ]);
+
+                $log = $this->recordLog(
+                    $lockedSempro,
+                    $admin,
+                    'SETUJUI_BERKAS',
+                    $statusSebelum,
+                    Sempro::STATUS_BERKAS_DISETUJUI,
+                    $catatan
+                );
+
+                $this->resolveNotificationDispatcher()->dispatchEvtSemproSetujuiBerkas($lockedSempro, $log);
+
                 return $lockedSempro->fresh(self::RELATIONS_DETAIL);
             }
 
             // SETUJUI_DAN_JADWALKAN
-            if ($statusSebelum !== Sempro::STATUS_MENUNGGU_VERIFIKASI) {
+            if (!in_array($statusSebelum, [Sempro::STATUS_MENUNGGU_VERIFIKASI, Sempro::STATUS_BERKAS_DISETUJUI], true)) {
                 throw new \DomainException(
-                    "Penjadwalan hanya diizinkan saat status MENUNGGU_VERIFIKASI (status saat ini: {$statusSebelum}).",
+                    "Penjadwalan hanya diizinkan saat status MENUNGGU_VERIFIKASI atau BERKAS_DISETUJUI (status saat ini: {$statusSebelum}).",
                     409
                 );
+            }
+
+            if (!empty($docCheckItems)) {
+                $this->applyDocumentChecks($lockedSempro, $admin, $docCheckItems);
             }
 
             $skripsi = Skripsi::where('id_skripsi', $lockedSempro->id_skripsi)
@@ -472,29 +565,7 @@ class SemproPendaftaranService
                 ->firstOrFail();
 
             $this->assertAcademicEligibility($skripsi);
-
-            // Verifikasi seluruh 9 slot berkas terkini lengkap dan statusnya TERVERIFIKASI
-            $currentDocs = SemproDokumen::where('sempro_id', $lockedSempro->id_sempro)
-                ->where('is_terkini', true)
-                ->lockForUpdate()
-                ->get()
-                ->keyBy('slot_kode');
-
-            $unverifiedLabels = [];
-            foreach (SemproDokumen::SLOT_DEFINITIONS as $slotKode => $meta) {
-                /** @var SemproDokumen|null $doc */
-                $doc = $currentDocs->get($slotKode);
-                if (!$doc || $doc->status_dokumen !== SemproDokumen::STATUS_TERVERIFIKASI) {
-                    $unverifiedLabels[] = $meta['nama'];
-                }
-            }
-
-            if (!empty($unverifiedLabels)) {
-                throw new \DomainException(
-                    'Seluruh 9 dokumen wajib harus berstatus TERVERIFIKASI sebelum menjadwalkan Sempro. Belum terverifikasi: ' . implode(', ', $unverifiedLabels) . '.',
-                    422
-                );
-            }
+            $this->assertAllNineDocumentsVerifiedOrFail($lockedSempro);
 
             $penguji1Id = (int) $validated['penguji_1_id'];
             $penguji2Id = (int) $validated['penguji_2_id'];
@@ -508,11 +579,11 @@ class SemproPendaftaranService
                 'ruangan'              => trim((string) $validated['ruangan']),
                 'catatan_admin'        => $catatan,
                 'admin_verifikator_id' => $admin->id,
-                'diverifikasi_at'      => $now,
+                'diverifikasi_at'      => $lockedSempro->diverifikasi_at ?? $now,
                 'dijadwalkan_at'       => $now,
             ]);
 
-            $this->recordLog(
+            $log = $this->recordLog(
                 $lockedSempro,
                 $admin,
                 'SETUJUI_DAN_JADWALKAN',
@@ -527,6 +598,8 @@ class SemproPendaftaranService
                     'penguji_2_id'   => $penguji2Id,
                 ]
             );
+
+            $this->resolveNotificationDispatcher()->dispatchEvtSemproTerjadwal($lockedSempro, $log);
 
             return $lockedSempro->fresh(self::RELATIONS_DETAIL);
         });
@@ -548,9 +621,10 @@ class SemproPendaftaranService
                 ->firstOrFail();
 
             $statusSebelum = $lockedSempro->status_pendaftaran;
-            if ($statusSebelum !== Sempro::STATUS_TERJADWAL || $lockedSempro->selesai_at !== null) {
+            $allowedScheduleStatuses = [Sempro::STATUS_BERKAS_DISETUJUI, Sempro::STATUS_TERJADWAL];
+            if (!in_array($statusSebelum, $allowedScheduleStatuses, true) || $lockedSempro->selesai_at !== null) {
                 throw new \DomainException(
-                    "Koreksi jadwal dan penguji hanya diizinkan pada pendaftaran berstatus TERJADWAL (status saat ini: {$statusSebelum}).",
+                    "Penjadwalan dan koreksi penguji hanya diizinkan pada pendaftaran berstatus BERKAS_DISETUJUI atau TERJADWAL (status saat ini: {$statusSebelum}).",
                     409
                 );
             }
@@ -560,6 +634,7 @@ class SemproPendaftaranService
                 ->firstOrFail();
 
             $this->assertAcademicEligibility($skripsi);
+            $this->assertAllNineDocumentsVerifiedOrFail($lockedSempro);
 
             $existingExaminers = PengujiSempro::where('id_sempro', $lockedSempro->id_sempro)
                 ->lockForUpdate()
@@ -574,10 +649,6 @@ class SemproPendaftaranService
                 'penguji_2_id'   => $existingExaminers->get('penguji 2')?->id_dosen,
             ];
 
-            $penguji1Id = (int) $validated['penguji_1_id'];
-            $penguji2Id = (int) $validated['penguji_2_id'];
-            $this->assignValidatedExaminersForSempro($lockedSempro, $skripsi, $penguji1Id, $penguji2Id);
-
             $newTanggal = !empty($validated['tanggal_sempro'])
                 ? (string) $validated['tanggal_sempro']
                 : $lockedSempro->tanggal_sempro;
@@ -588,17 +659,34 @@ class SemproPendaftaranService
                 ? trim((string) $validated['ruangan'])
                 : $lockedSempro->ruangan;
 
+            if (empty($newTanggal) || empty($newWaktu) || empty($newRuangan)) {
+                throw new \DomainException(
+                    'Tanggal, waktu, dan ruangan Sempro wajib ditentukan saat menetapkan jadwal.',
+                    422
+                );
+            }
+
+            $penguji1Id = (int) $validated['penguji_1_id'];
+            $penguji2Id = (int) $validated['penguji_2_id'];
+            $this->assignValidatedExaminersForSempro($lockedSempro, $skripsi, $penguji1Id, $penguji2Id);
+
             $lockedSempro->update([
-                'tanggal_sempro' => $newTanggal,
-                'waktu_sempro'   => $newWaktu,
-                'ruangan'        => $newRuangan,
-                'catatan_admin'  => $catatan ?? $lockedSempro->catatan_admin,
+                'status_pendaftaran' => Sempro::STATUS_TERJADWAL,
+                'tanggal_sempro'     => $newTanggal,
+                'waktu_sempro'       => $newWaktu,
+                'ruangan'            => $newRuangan,
+                'dijadwalkan_at'     => $lockedSempro->dijadwalkan_at ?? now(),
+                'catatan_admin'      => $catatan ?? $lockedSempro->catatan_admin,
             ]);
 
-            $this->recordLog(
+            $tindakan = $statusSebelum === Sempro::STATUS_BERKAS_DISETUJUI
+                ? 'JADWALKAN_SEMPRO'
+                : 'PERBARUI_JADWAL_DAN_PENGUJI';
+
+            $log = $this->recordLog(
                 $lockedSempro,
                 $admin,
-                'PERBARUI_JADWAL_DAN_PENGUJI',
+                $tindakan,
                 $statusSebelum,
                 Sempro::STATUS_TERJADWAL,
                 $catatan,
@@ -614,8 +702,47 @@ class SemproPendaftaranService
                 ]
             );
 
+            $dispatcher = $this->resolveNotificationDispatcher();
+            if ($tindakan === 'JADWALKAN_SEMPRO') {
+                $dispatcher->dispatchEvtSemproTerjadwal($lockedSempro, $log);
+            } else {
+                $previousExaminerIds = array_values(array_filter([
+                    $sebelum['penguji_1_id'] ?? null,
+                    $sebelum['penguji_2_id'] ?? null,
+                ]));
+                $dispatcher->dispatchEvtSemproPerbaruiJadwal($lockedSempro, $log, $previousExaminerIds);
+            }
+
             return $lockedSempro->fresh(self::RELATIONS_DETAIL);
         });
+    }
+
+    /**
+     * Memastikan seluruh 9 dokumen persyaratan terkini lengkap dan berstatus TERVERIFIKASI.
+     */
+    private function assertAllNineDocumentsVerifiedOrFail(Sempro $lockedSempro): void
+    {
+        $currentDocs = SemproDokumen::where('sempro_id', $lockedSempro->id_sempro)
+            ->where('is_terkini', true)
+            ->lockForUpdate()
+            ->get()
+            ->keyBy('slot_kode');
+
+        $unverifiedLabels = [];
+        foreach (SemproDokumen::SLOT_DEFINITIONS as $slotKode => $meta) {
+            /** @var SemproDokumen|null $doc */
+            $doc = $currentDocs->get($slotKode);
+            if (!$doc || $doc->status_dokumen !== SemproDokumen::STATUS_TERVERIFIKASI) {
+                $unverifiedLabels[] = $meta['nama'];
+            }
+        }
+
+        if (!empty($unverifiedLabels)) {
+            throw new \DomainException(
+                'Seluruh 9 dokumen wajib harus berstatus TERVERIFIKASI sebelum menjadwalkan atau menyetujui berkas Sempro. Belum terverifikasi: ' . implode(', ', $unverifiedLabels) . '.',
+                422
+            );
+        }
     }
 
     /**
@@ -706,7 +833,7 @@ class SemproPendaftaranService
                 );
             }
 
-            $this->recordLog(
+            $log = $this->recordLog(
                 $lockedSempro,
                 $admin,
                 'PERBARUI_HASIL',
@@ -715,6 +842,8 @@ class SemproPendaftaranService
                 $catatan,
                 ['status_sempro' => $statusHasil]
             );
+
+            $this->resolveNotificationDispatcher()->dispatchEvtSemproHasil($lockedSempro, $log, $statusHasil);
 
             return $lockedSempro->fresh(self::RELATIONS_DETAIL);
         });
@@ -977,8 +1106,8 @@ class SemproPendaftaranService
         string $statusSesudah,
         ?string $catatan = null,
         ?array $metadata = null
-    ): void {
-        SemproLog::create([
+    ): SemproLog {
+        return SemproLog::create([
             'sempro_id'      => $sempro->id_sempro,
             'user_id'        => $actor->id,
             'aktor_nama'     => $actor->name,
@@ -1004,6 +1133,229 @@ class SemproPendaftaranService
     {
         $sqlState = (string) ($e->errorInfo[0] ?? $e->getCode());
         return $sqlState === '23000' || $sqlState === '23505';
+    }
+
+    /**
+     * Mengekstrak konten teks terstruktur dari berkas DOCX privat secara aman (tanpa eksekusi HTML mentah).
+     *
+     * @return array<string, mixed>
+     */
+    public function buildDocxPreviewPayload(SemproDokumen $dokumen): array
+    {
+        if (strtolower((string) $dokumen->file_ext) !== 'docx') {
+            throw new \DomainException('Endpoint pratinjau terstruktur hanya mendukung berkas DOCX.', 422);
+        }
+
+        if (!Storage::disk('local')->exists($dokumen->file_path)) {
+            abort(404, 'Berkas fisik dokumen Sempro tidak ditemukan di penyimpanan privat.');
+        }
+
+        if (!class_exists(\ZipArchive::class)) {
+            throw new \DomainException(
+                'Ekstensi ZIP server belum tersedia untuk pratinjau DOCX. Silakan gunakan tombol Unduh.',
+                422
+            );
+        }
+
+        $fullPath = Storage::disk('local')->path($dokumen->file_path);
+        $zip = new \ZipArchive();
+        if ($zip->open($fullPath) !== true) {
+            throw new \DomainException(
+                'Pratinjau isi DOCX tidak tersedia untuk berkas ini. Silakan gunakan tombol Unduh.',
+                422
+            );
+        }
+
+        try {
+            $xmlContent = $zip->getFromName('word/document.xml');
+        } finally {
+            $zip->close();
+        }
+
+        if ($xmlContent === false || trim($xmlContent) === '') {
+            throw new \DomainException(
+                'Struktur document.xml tidak ditemukan pada berkas DOCX. Silakan gunakan tombol Unduh.',
+                422
+            );
+        }
+
+        $dom = new \DOMDocument();
+        $loaded = @$dom->loadXML($xmlContent, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+        if (!$loaded) {
+            throw new \DomainException(
+                'Isi dokumen DOCX tidak dapat diparsing untuk pratinjau. Silakan gunakan tombol Unduh.',
+                422
+            );
+        }
+
+        $xpath = new \DOMXPath($dom);
+        $xpath->registerNamespace('w', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main');
+
+        $body = $xpath->query('/w:document/w:body')->item(0);
+        $blocks = [];
+        $truncated = false;
+        $maxBlocks = 500;
+        $maxChars = 200_000;
+        $totalChars = 0;
+
+        if ($body instanceof \DOMNode) {
+            foreach ($body->childNodes as $node) {
+                if (!$node instanceof \DOMElement || $node->namespaceURI !== 'http://schemas.openxmlformats.org/wordprocessingml/2006/main') {
+                    continue;
+                }
+
+                if ($node->localName === 'p') {
+                    $block = $this->extractDocxParagraphBlock($xpath, $node, $totalChars);
+                    if ($block !== null) {
+                        $blocks[] = $block;
+                    }
+                } elseif ($node->localName === 'tbl') {
+                    $tableBlock = $this->extractDocxTableBlock($xpath, $node, $totalChars);
+                    if ($tableBlock !== null) {
+                        $blocks[] = $tableBlock;
+                    }
+                }
+
+                if (count($blocks) >= $maxBlocks || $totalChars >= $maxChars) {
+                    $truncated = true;
+                    break;
+                }
+            }
+        }
+
+        return [
+            'slot_kode' => $dokumen->slot_kode,
+            'versi_ke'  => $dokumen->versi_ke,
+            'file_ext'  => 'docx',
+            'blocks'    => $blocks,
+            'truncated' => $truncated,
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function extractDocxParagraphBlock(\DOMXPath $xpath, \DOMElement $pNode, int &$totalChars): ?array
+    {
+        $runs = $this->extractDocxRuns($xpath, $pNode, $totalChars);
+        if (empty($runs)) {
+            return null;
+        }
+
+        $styleVal = '';
+        $styleNode = $xpath->query('./w:pPr/w:pStyle/@w:val', $pNode)->item(0);
+        if ($styleNode instanceof \DOMAttr) {
+            $styleVal = strtolower($styleNode->value);
+        }
+
+        $isList = $xpath->query('./w:pPr/w:numPr', $pNode)->length > 0;
+        $type = 'paragraph';
+        $level = null;
+
+        if ($styleVal !== '' && (str_contains($styleVal, 'heading') || $styleVal === 'title' || $styleVal === 'subtitle')) {
+            $type = 'heading';
+            if (preg_match('/(\d+)/', $styleVal, $m)) {
+                $level = max(1, min(3, (int) $m[1]));
+            } else {
+                $level = $styleVal === 'title' ? 1 : 2;
+            }
+        } elseif ($isList) {
+            $type = 'list_item';
+        }
+
+        $block = [
+            'type' => $type,
+            'runs' => $runs,
+        ];
+        if ($level !== null) {
+            $block['level'] = $level;
+        }
+
+        return $block;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function extractDocxTableBlock(\DOMXPath $xpath, \DOMElement $tblNode, int &$totalChars): ?array
+    {
+        $rows = [];
+        foreach ($xpath->query('./w:tr', $tblNode) as $trNode) {
+            if (!$trNode instanceof \DOMElement) {
+                continue;
+            }
+            $rowCells = [];
+            foreach ($xpath->query('./w:tc', $trNode) as $tcNode) {
+                if (!$tcNode instanceof \DOMElement) {
+                    continue;
+                }
+                $cellRuns = [];
+                foreach ($xpath->query('.//w:p', $tcNode) as $idx => $cellP) {
+                    if (!$cellP instanceof \DOMElement) {
+                        continue;
+                    }
+                    $pRuns = $this->extractDocxRuns($xpath, $cellP, $totalChars);
+                    if (!empty($pRuns)) {
+                        if ($idx > 0 && !empty($cellRuns)) {
+                            $cellRuns[] = ['text' => ' ', 'bold' => false, 'italic' => false];
+                        }
+                        array_push($cellRuns, ...$pRuns);
+                    }
+                }
+                if (empty($cellRuns)) {
+                    $cellRuns[] = ['text' => '-', 'bold' => false, 'italic' => false];
+                }
+                $rowCells[] = $cellRuns;
+            }
+            if (!empty($rowCells)) {
+                $rows[] = $rowCells;
+            }
+        }
+
+        if (empty($rows)) {
+            return null;
+        }
+
+        return [
+            'type' => 'table',
+            'rows' => $rows,
+        ];
+    }
+
+    /**
+     * @return array<int, array{text: string, bold: bool, italic: bool}>
+     */
+    private function extractDocxRuns(\DOMXPath $xpath, \DOMElement $pNode, int &$totalChars): array
+    {
+        $runs = [];
+        foreach ($xpath->query('.//w:r', $pNode) as $rNode) {
+            if (!$rNode instanceof \DOMElement) {
+                continue;
+            }
+            $text = '';
+            foreach ($xpath->query('./w:t | ./w:tab | ./w:br', $rNode) as $child) {
+                if ($child->localName === 'tab') {
+                    $text .= '    ';
+                } elseif ($child->localName === 'br') {
+                    $text .= "\n";
+                } else {
+                    $text .= $child->textContent;
+                }
+            }
+            if ($text === '') {
+                continue;
+            }
+            $bold = $xpath->query('./w:rPr/w:b[not(@w:val="0") and not(@w:val="false")]', $rNode)->length > 0;
+            $italic = $xpath->query('./w:rPr/w:i[not(@w:val="0") and not(@w:val="false")]', $rNode)->length > 0;
+            $totalChars += mb_strlen($text, 'UTF-8');
+            $runs[] = [
+                'text'   => $text,
+                'bold'   => $bold,
+                'italic' => $italic,
+            ];
+        }
+
+        return $runs;
     }
 }
 

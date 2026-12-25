@@ -132,6 +132,27 @@ class SemproPendaftaranMahasiswaController extends Controller
     }
 
     /**
+     * [MAHASISWA] Menyediakan pratinjau aman isi dokumen DOCX milik sendiri dari storage privat.
+     */
+    public function previewDokumen(int|string $id, int|string $dokumenId): JsonResponse
+    {
+        $sempro = Sempro::with('skripsi')->findOrFail($id);
+        Gate::authorize('view', $sempro);
+
+        $dokumen = SemproDokumen::where('sempro_id', $sempro->id_sempro)
+            ->findOrFail($dokumenId);
+
+        try {
+            return response()->json([
+                'status' => 'success',
+                'data'   => $this->service->buildDocxPreviewPayload($dokumen),
+            ]);
+        } catch (\DomainException $e) {
+            return $this->domainErrorResponse($e);
+        }
+    }
+
+    /**
      * @return array<string, \Illuminate\Http\UploadedFile>
      */
     private function extractFilesBySlot(Request $request): array

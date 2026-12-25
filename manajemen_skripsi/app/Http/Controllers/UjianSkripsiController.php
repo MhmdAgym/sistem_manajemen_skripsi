@@ -46,11 +46,13 @@ class UjianSkripsiController extends Controller
                 return response()->json(['message' => 'Profil dosen tidak ditemukan.'], 404);
             }
 
-            // Dosen melihat ujian skripsi di mana mereka menjadi dewan penguji atau pembimbing skripsi terkait
+            // Dosen melihat ujian skripsi di mana mereka menjadi dewan penguji atau pembimbing aktif/legacy skripsi terkait
             $ujian = UjianSkripsi::with(['sempro.skripsi.mahasiswa', 'dosenPengujiSkripsi.dosen'])
                 ->where(function ($query) use ($dosen) {
                     $query->whereHas('dosenPengujiSkripsi', function ($q) use ($dosen) {
                         $q->where('id_dosen', $dosen->id_dosen);
+                    })->orWhereHas('sempro.skripsi.penugasanPembimbingAktif', function ($q) use ($dosen) {
+                        $q->where('dosen_id', $dosen->id_dosen);
                     })->orWhereHas('sempro.skripsi.dosenPembimbing', function ($q) use ($dosen) {
                         $q->where('id_dosen', $dosen->id_dosen);
                     });

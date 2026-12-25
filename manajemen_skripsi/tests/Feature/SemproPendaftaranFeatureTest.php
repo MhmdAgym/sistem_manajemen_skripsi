@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tests\Feature;
 
+use App\Events\AcademicNotificationBroadcasted;
+use App\Models\Admin;
 use App\Models\BchatRoom;
 use App\Models\Dosen;
 use App\Models\Mahasiswa;
@@ -16,8 +18,10 @@ use App\Models\Skripsi;
 use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Notifications\DatabaseNotification;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
@@ -56,6 +60,7 @@ class SemproPendaftaranFeatureTest extends TestCase
 
         $this->assertSame('sqlite', DB::connection()->getDriverName());
         Storage::fake('local');
+        Event::fake([AcademicNotificationBroadcasted::class]);
 
         $this->createInMemorySchema();
         $this->seedFixtures();
@@ -212,6 +217,22 @@ class SemproPendaftaranFeatureTest extends TestCase
             $table->timestamps();
         });
 
+        Schema::create('admin', function (Blueprint $table) {
+            $table->id('id_admin');
+            $table->foreignId('users_id')->constrained('users')->cascadeOnDelete();
+            $table->string('nama_admin');
+            $table->timestamps();
+        });
+
+        Schema::create('notifications', function (Blueprint $table) {
+            $table->uuid('id')->primary();
+            $table->string('type');
+            $table->morphs('notifiable');
+            $table->text('data');
+            $table->timestamp('read_at')->nullable();
+            $table->timestamps();
+        });
+
         $migration = require database_path('migrations/2026_12_24_000036_extend_sempro_for_registration_and_verification.php');
         $migration->up();
     }
@@ -226,6 +247,10 @@ class SemproPendaftaranFeatureTest extends TestCase
             'nomor_induk' => 'ADM001',
             'role'        => 'admin',
             'password'    => $password,
+        ]);
+        Admin::create([
+            'users_id'   => $this->adminUser->id,
+            'nama_admin' => 'Admin Akademik',
         ]);
 
         $this->mhsUser = User::create([
@@ -443,9 +468,71 @@ class SemproPendaftaranFeatureTest extends TestCase
             ->assertStatus(422)
             ->assertJsonValidationErrors(['file_proposal']);
 
+        // Berkas persyaratan selain Proposal dibatasi maksimal 1 MB (1.000.000 byte)
+        $oversizedReq = $this->buildValidNineDocumentsPayload();
+        $oversizedReq['file_transkrip_sementara'] = UploadedFile::fake()->create('transkrip_besar.pdf', 1_100, 'application/pdf');
+        $this->postJson('/api/mahasiswa/sempro', $oversizedReq)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['file_transkrip_sementara']);
+
+        // Proposal > 1 MB dan <= 10 MB tetap diterima (contoh: ~5 MB), sedangkan persyaratan <= 1 MB diterima
+        $validLargeProposal = $this->buildValidNineDocumentsPayload('ukbi', 'orientasi');
+        $validLargeProposal['file_proposal'] = UploadedFile::fake()->create('proposal_5mb.pdf', 5_000, 'application/pdf');
+        $validLargeProposal['file_bukti_pembayaran'] = UploadedFile::fake()->create('bayar_900kb.pdf', 900, 'application/pdf');
+
         // 4. Pilihan orientasi saja diterima sah (hanya 1 dari OPDIK/Orientasi/PKKMB & 1 bukti bayar gabungan)
-        $this->postJson('/api/mahasiswa/sempro', $this->buildValidNineDocumentsPayload('ukbi', 'orientasi'))
+        $this->postJson('/api/mahasiswa/sempro', $validLargeProposal)
             ->assertCreated();
+    }
+
+    public function test_12_batas_ukuran_berkas_revisi_dan_metadata_slot_sesuai_ketentuan(): void
+    {
+        Sanctum::actingAs($this->mhsUser);
+        $this->getJson('/api/mahasiswa/sempro')
+            ->assertOk()
+            ->assertJsonPath('data.slot_dokumen_definisi.0.kode', SemproDokumen::SLOT_PROPOSAL)
+            ->assertJsonPath('data.slot_dokumen_definisi.0.max_size_bytes', SemproDokumen::MAX_PROPOSAL_FILE_BYTES)
+            ->assertJsonPath('data.slot_dokumen_definisi.1.kode', SemproDokumen::SLOT_TRANSKRIP)
+            ->assertJsonPath('data.slot_dokumen_definisi.1.max_size_bytes', SemproDokumen::MAX_REQUIREMENT_FILE_BYTES)
+            ->assertJsonPath('data.slot_dokumen_definisi.2.alternatif', null)
+            ->assertJsonPath('data.slot_dokumen_definisi.3.alternatif', null);
+
+        // Pengajuan langsung 9 berkas tanpa field pilihan jenis_ukbi_nheat / jenis_opdik_orientasi_pkkmb harus diterima
+        $directPayload = $this->buildValidNineDocumentsPayload();
+        unset($directPayload['jenis_ukbi_nheat'], $directPayload['jenis_opdik_orientasi_pkkmb']);
+
+        $created = $this->postJson('/api/mahasiswa/sempro', $directPayload)
+            ->assertCreated();
+        $semproId = (int) $created->json('data.id_sempro');
+
+        Sanctum::actingAs($this->adminUser);
+        $verifyItems = array_map(
+            fn (string $slot) => [
+                'slot_kode'      => $slot,
+                'status_dokumen' => $slot === SemproDokumen::SLOT_TRANSKRIP
+                    ? SemproDokumen::STATUS_PERLU_PERBAIKAN
+                    : SemproDokumen::STATUS_TERVERIFIKASI,
+                'catatan_admin'  => $slot === SemproDokumen::SLOT_TRANSKRIP ? 'Perlu perbaikan.' : null,
+            ],
+            SemproDokumen::requiredSlotKeys()
+        );
+        $this->patchJson("/api/admin/sempro/{$semproId}/verifikasi-dokumen", ['items' => $verifyItems])->assertOk();
+        $this->patchJson("/api/admin/sempro/{$semproId}/keputusan", [
+            'aksi'          => 'MINTA_REVISI',
+            'catatan_admin' => 'Perbaiki transkrip.',
+        ])->assertOk();
+
+        // Revisi slot persyaratan > 1 MB ditolak
+        Sanctum::actingAs($this->mhsUser);
+        $this->postJson("/api/mahasiswa/sempro/{$semproId}/revisi", [
+            'file_transkrip_sementara' => UploadedFile::fake()->create('transkrip_revisi_besar.pdf', 1_100, 'application/pdf'),
+        ])->assertStatus(422)->assertJsonValidationErrors(['file_transkrip_sementara']);
+
+        // Revisi dengan Proposal 4 MB + Transkrip <= 1 MB diterima
+        $this->postJson("/api/mahasiswa/sempro/{$semproId}/revisi", [
+            'file_proposal'            => UploadedFile::fake()->create('proposal_revisi_4mb.pdf', 4_000, 'application/pdf'),
+            'file_transkrip_sementara' => $this->fakePdf('transkrip_revisi_ok.pdf', 800),
+        ])->assertOk()->assertJsonPath('data.status_pendaftaran', Sempro::STATUS_MENUNGGU_VERIFIKASI);
     }
 
     public function test_04_semua_alternatif_ukbi_nheat_dan_opdik_orientasi_pkkmb_diterima_independen(): void
@@ -935,6 +1022,438 @@ class SemproPendaftaranFeatureTest extends TestCase
             'penguji_1_id' => $this->penguji2->id_dosen,
             'penguji_2_id' => $this->penguji1->id_dosen,
         ])->assertStatus(409);
+    }
+
+    public function test_13_minta_revisi_menyimpan_status_dokumen_dan_menolak_jika_belum_ada_dokumen_revisi(): void
+    {
+        Sanctum::actingAs($this->mhsUser);
+        $created = $this->postJson('/api/mahasiswa/sempro', $this->buildValidNineDocumentsPayload())
+            ->assertCreated();
+        $semproId = (int) $created->json('data.id_sempro');
+
+        // 1. MINTA_REVISI tanpa ada dokumen PERLU_PERBAIKAN / DITOLAK harus ditolak 422
+        Sanctum::actingAs($this->adminUser);
+        $this->patchJson("/api/admin/sempro/{$semproId}/keputusan", [
+            'aksi'          => 'MINTA_REVISI',
+            'catatan_admin' => 'Catatan revisi tanpa menandai dokumen.',
+        ])->assertStatus(422);
+
+        // 2. MINTA_REVISI sekaligus mengirim items pemeriksaan per dokumen -> seluruh status & catatan dokumen tersimpan atomik
+        $mixedItems = [];
+        foreach (SemproDokumen::requiredSlotKeys() as $slot) {
+            if ($slot === SemproDokumen::SLOT_PROPOSAL) {
+                $mixedItems[] = [
+                    'slot_kode'      => $slot,
+                    'status_dokumen' => SemproDokumen::STATUS_PERLU_PERBAIKAN,
+                    'catatan_admin'  => 'Bab 1 perlu dirapikan.',
+                ];
+            } elseif ($slot === SemproDokumen::SLOT_KRS) {
+                $mixedItems[] = [
+                    'slot_kode'      => $slot,
+                    'status_dokumen' => SemproDokumen::STATUS_DITOLAK,
+                    'catatan_admin'  => 'KRS bukan semester berjalan.',
+                ];
+            } else {
+                $mixedItems[] = [
+                    'slot_kode'      => $slot,
+                    'status_dokumen' => SemproDokumen::STATUS_TERVERIFIKASI,
+                    'catatan_admin'  => null,
+                ];
+            }
+        }
+
+        $res = $this->patchJson("/api/admin/sempro/{$semproId}/keputusan", [
+            'aksi'          => 'MINTA_REVISI',
+            'catatan_admin' => 'Perbaiki proposal dan unggah KRS terbaru.',
+            'items'         => $mixedItems,
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.status_pendaftaran', Sempro::STATUS_REVISI_BERKAS);
+
+        $docs = collect($res->json('data.dokumen_terkini'))->keyBy('slot_kode');
+        $this->assertSame(SemproDokumen::STATUS_PERLU_PERBAIKAN, $docs[SemproDokumen::SLOT_PROPOSAL]['status_dokumen']);
+        $this->assertSame('Bab 1 perlu dirapikan.', $docs[SemproDokumen::SLOT_PROPOSAL]['catatan_admin']);
+        $this->assertSame(SemproDokumen::STATUS_DITOLAK, $docs[SemproDokumen::SLOT_KRS]['status_dokumen']);
+        $this->assertSame('KRS bukan semester berjalan.', $docs[SemproDokumen::SLOT_KRS]['catatan_admin']);
+        $this->assertSame(SemproDokumen::STATUS_TERVERIFIKASI, $docs[SemproDokumen::SLOT_TRANSKRIP]['status_dokumen']);
+    }
+
+    public function test_14_pratinjau_docx_proposal_berhasil_untuk_pemilik_dan_admin_serta_terisolasi(): void
+    {
+        if (!class_exists(\ZipArchive::class)) {
+            $this->markTestSkipped('Ekstensi ZipArchive tidak tersedia.');
+        }
+
+        $tmpDocx = tempnam(sys_get_temp_dir(), 'sempro_docx_');
+        $zip = new \ZipArchive();
+        $this->assertTrue($zip->open($tmpDocx, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true);
+        $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+        $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+        $zip->addFromString('word/document.xml', '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Latar Belakang Masalah</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Kolom 1</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>');
+        $zip->close();
+
+        $docxUpload = new UploadedFile(
+            $tmpDocx,
+            'naskah_proposal.docx',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            null,
+            true
+        );
+
+        $payload = $this->buildValidNineDocumentsPayload();
+        unset($payload['jenis_ukbi_nheat'], $payload['jenis_opdik_orientasi_pkkmb']);
+        $payload['file_proposal'] = $docxUpload;
+
+        Sanctum::actingAs($this->mhsUser);
+        $created = $this->postJson('/api/mahasiswa/sempro', $payload)->assertCreated();
+        @unlink($tmpDocx);
+
+        $semproId = (int) $created->json('data.id_sempro');
+        $docs = collect($created->json('data.dokumen_terkini'))->keyBy('slot_kode');
+        $proposalDocId = (int) $docs[SemproDokumen::SLOT_PROPOSAL]['id'];
+        $transkripDocId = (int) $docs[SemproDokumen::SLOT_TRANSKRIP]['id'];
+
+        // 1. Mahasiswa pemilik bisa pratinjau DOCX Proposal
+        $this->getJson("/api/mahasiswa/sempro/{$semproId}/dokumen/{$proposalDocId}/preview")
+            ->assertOk()
+            ->assertJsonPath('data.file_ext', 'docx')
+            ->assertJsonPath('data.blocks.0.type', 'heading')
+            ->assertJsonPath('data.blocks.0.runs.0.text', 'BAB I PENDAHULUAN')
+            ->assertJsonPath('data.blocks.1.runs.0.bold', true)
+            ->assertJsonPath('data.blocks.2.type', 'table');
+
+        // 2. Preview endpoint terstruktur menolak slot non-DOCX (PDF menggunakan inline=1)
+        $this->getJson("/api/mahasiswa/sempro/{$semproId}/dokumen/{$transkripDocId}/preview")
+            ->assertStatus(422);
+
+        // 3. Mahasiswa lain dilarang akses pratinjau DOCX milik mahasiswa pertama
+        Sanctum::actingAs($this->otherMhsUser);
+        $this->getJson("/api/mahasiswa/sempro/{$semproId}/dokumen/{$proposalDocId}/preview")
+            ->assertForbidden();
+
+        // 4. Admin berwenang bisa pratinjau DOCX Proposal
+        Sanctum::actingAs($this->adminUser);
+        $this->getJson("/api/admin/sempro/{$semproId}/dokumen/{$proposalDocId}/preview")
+            ->assertOk()
+            ->assertJsonPath('data.blocks.0.runs.0.text', 'BAB I PENDAHULUAN');
+    }
+
+    public function test_15_admin_dapat_mencari_dan_memfilter_antrean_sempro_berdasarkan_prodi_dan_fakultas(): void
+    {
+        // Mahasiswa 1 (Fakultas Sains dan Teknologi / Informatika)
+        Sanctum::actingAs($this->mhsUser);
+        $this->postJson('/api/mahasiswa/sempro', $this->buildValidNineDocumentsPayload())->assertCreated();
+
+        // Mahasiswa 2 (Fakultas Agama Islam / Pendidikan Agama Islam)
+        $this->otherMhs->update([
+            'prodi'    => 'Pendidikan Agama Islam',
+            'fakultas' => 'Fakultas Agama Islam',
+        ]);
+        $skripsiFai = Skripsi::create([
+            'id_mahasiswa' => $this->otherMhs->id_mahasiswa,
+            'judul'        => 'Skripsi Pendidikan Agama Islam',
+            'status_judul' => 'disetujui',
+        ]);
+        PenugasanPembimbing::create([
+            'skripsi_id'       => $skripsiFai->id_skripsi,
+            'tahap'            => 'proposal',
+            'pembimbing_ke'    => 1,
+            'dosen_id'         => $this->pembimbing1->id_dosen,
+            'status_penugasan' => 'AKTIF',
+            'tanggal_mulai'    => now()->toDateString(),
+        ]);
+        Sanctum::actingAs($this->otherMhsUser);
+        $this->postJson('/api/mahasiswa/sempro', $this->buildValidNineDocumentsPayload())->assertCreated();
+
+        Sanctum::actingAs($this->adminUser);
+
+        // Filter fakultas
+        $resFak = $this->getJson('/api/admin/sempro?fakultas=' . urlencode('Fakultas Agama Islam'))
+            ->assertOk();
+        $this->assertCount(1, $resFak->json('data.items'));
+        $this->assertSame('Pendidikan Agama Islam', $resFak->json('data.items.0.skripsi.mahasiswa.prodi'));
+        $this->assertIsArray($resFak->json('data.fakultas_prodi_options.Fakultas Sains dan Teknologi'));
+
+        // Filter prodi
+        $resProdi = $this->getJson('/api/admin/sempro?prodi=' . urlencode('Informatika'))
+            ->assertOk();
+        $this->assertCount(1, $resProdi->json('data.items'));
+        $this->assertSame('Informatika', $resProdi->json('data.items.0.skripsi.mahasiswa.prodi'));
+
+        // Pencarian bebas kata kunci prodi / fakultas
+        $resSearch = $this->getJson('/api/admin/sempro?search=Agama')
+            ->assertOk();
+        $this->assertCount(1, $resSearch->json('data.items'));
+        $this->assertSame('Fakultas Agama Islam', $resSearch->json('data.items.0.skripsi.mahasiswa.fakultas'));
+    }
+
+    public function test_16_admin_dapat_menyetujui_berkas_terpisah_lalu_menjadwalkan_nanti(): void
+    {
+        Sanctum::actingAs($this->mhsUser);
+        $created = $this->postJson('/api/mahasiswa/sempro', $this->buildValidNineDocumentsPayload())
+            ->assertCreated();
+        $semproId = (int) $created->json('data.id_sempro');
+
+        // 1. SETUJUI_BERKAS ditolak (422) jika ada dokumen yang belum terverifikasi
+        Sanctum::actingAs($this->adminUser);
+        $this->patchJson("/api/admin/sempro/{$semproId}/keputusan", [
+            'aksi' => 'SETUJUI_BERKAS',
+        ])->assertStatus(422);
+
+        // 2. Verifikasi seluruh 9 dokumen dan setujui berkas tanpa mengisi jadwal maupun penguji
+        $verifyItems = array_map(
+            fn (string $slot) => [
+                'slot_kode'      => $slot,
+                'status_dokumen' => SemproDokumen::STATUS_TERVERIFIKASI,
+            ],
+            SemproDokumen::requiredSlotKeys()
+        );
+
+        $this->patchJson("/api/admin/sempro/{$semproId}/keputusan", [
+            'aksi'          => 'SETUJUI_BERKAS',
+            'catatan_admin' => 'Seluruh 9 dokumen lengkap. Siap dijadwalkan.',
+            'items'         => $verifyItems,
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.status_pendaftaran', 'BERKAS_DISETUJUI');
+
+        // 3. Mahasiswa tidak boleh mengajukan pendaftaran duplikat saat status BERKAS_DISETUJUI
+        Sanctum::actingAs($this->mhsUser);
+        $this->postJson('/api/mahasiswa/sempro', $this->buildValidNineDocumentsPayload())
+            ->assertStatus(409);
+
+        // 4. Penjadwalan terpisah gagal (422) jika jadwal/ruang belum lengkap atau memilih pembimbing aktif
+        Sanctum::actingAs($this->adminUser);
+        $this->patchJson("/api/admin/sempro/{$semproId}/jadwal-penguji", [
+            'penguji_1_id' => $this->penguji1->id_dosen,
+            'penguji_2_id' => $this->penguji2->id_dosen,
+        ])->assertStatus(422);
+
+        $this->patchJson("/api/admin/sempro/{$semproId}/jadwal-penguji", [
+            'tanggal_sempro' => '2027-01-15',
+            'waktu_sempro'   => '10:00',
+            'ruangan'        => 'Ruang Sidang B',
+            'penguji_1_id'   => $this->pembimbing1->id_dosen,
+            'penguji_2_id'   => $this->penguji2->id_dosen,
+        ])->assertStatus(422);
+
+        // 5. Penjadwalan terpisah berhasil (BERKAS_DISETUJUI -> TERJADWAL) dengan 2 penguji independen
+        $scheduled = $this->patchJson("/api/admin/sempro/{$semproId}/jadwal-penguji", [
+            'tanggal_sempro' => '2027-01-15',
+            'waktu_sempro'   => '10:00',
+            'ruangan'        => 'Ruang Sidang B',
+            'penguji_1_id'   => $this->penguji1->id_dosen,
+            'penguji_2_id'   => $this->penguji2->id_dosen,
+            'catatan_admin'  => 'Dijadwalkan terpisah setelah verifikasi berkas.',
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.status_pendaftaran', 'TERJADWAL')
+            ->assertJsonPath('data.ruangan', 'Ruang Sidang B');
+
+        $this->assertCount(2, $scheduled->json('data.penguji_sempro'));
+        $this->assertDatabaseHas('sempro_logs', [
+            'sempro_id'      => $semproId,
+            'tindakan'       => 'SETUJUI_BERKAS',
+            'status_sebelum' => 'MENUNGGU_VERIFIKASI',
+            'status_sesudah' => 'BERKAS_DISETUJUI',
+        ]);
+        $this->assertDatabaseHas('sempro_logs', [
+            'sempro_id'      => $semproId,
+            'tindakan'       => 'JADWALKAN_SEMPRO',
+            'status_sebelum' => 'BERKAS_DISETUJUI',
+            'status_sesudah' => 'TERJADWAL',
+        ]);
+
+        // 6. Tidak dapat menjalankan SETUJUI_BERKAS lagi setelah berstatus TERJADWAL (409)
+        $this->patchJson("/api/admin/sempro/{$semproId}/keputusan", [
+            'aksi' => 'SETUJUI_BERKAS',
+        ])->assertStatus(409);
+    }
+
+    public function test_17_revisi_menghapus_catatan_admin_lama_dan_seluruh_alur_sempro_memicu_notifikasi(): void
+    {
+        // 1. Mahasiswa submit pendaftaran awal -> Admin mendapat notifikasi sistem & broadcast
+        Sanctum::actingAs($this->mhsUser);
+        $created = $this->postJson('/api/mahasiswa/sempro', $this->buildValidNineDocumentsPayload())
+            ->assertCreated();
+        $semproId = (int) $created->json('data.id_sempro');
+
+        $adminNotifSubmit = $this->adminUser->fresh()->notifications()->get();
+        $this->assertCount(1, $adminNotifSubmit);
+        $this->assertSame('sempro', $adminNotifSubmit->first()->data['event_type']);
+        $this->assertSame('/dashboardadmin/manajemen_sempro', $adminNotifSubmit->first()->data['url']);
+
+        // 2. Admin minta revisi dengan catatan -> Mahasiswa mendapat notifikasi sistem
+        Sanctum::actingAs($this->adminUser);
+        $items = array_map(
+            fn (string $slot) => [
+                'slot_kode'      => $slot,
+                'status_dokumen' => $slot === SemproDokumen::SLOT_KRS
+                    ? SemproDokumen::STATUS_DITOLAK
+                    : SemproDokumen::STATUS_TERVERIFIKASI,
+                'catatan_admin'  => $slot === SemproDokumen::SLOT_KRS ? 'Unggah ulang KRS terbaru.' : null,
+            ],
+            SemproDokumen::requiredSlotKeys()
+        );
+        $this->patchJson("/api/admin/sempro/{$semproId}/keputusan", [
+            'aksi'          => 'MINTA_REVISI',
+            'catatan_admin' => 'revisi ulang',
+            'items'         => $items,
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.catatan_admin', 'revisi ulang');
+
+        $mhsNotifRevisi = $this->mhsUser->fresh()->notifications()->latest('created_at')->first();
+        $this->assertNotNull($mhsNotifRevisi);
+        $this->assertSame('Berkas Sempro Perlu Revisi', $mhsNotifRevisi->data['title']);
+        $this->assertSame('/dashboardmahasiswa/sempro', $mhsNotifRevisi->data['url']);
+
+        // 3. Mahasiswa submit berkas revisi -> catatan_admin revisi sebelumnya terhapus (null) & Admin dinotifikasi
+        Sanctum::actingAs($this->mhsUser);
+        $afterRevision = $this->postJson("/api/mahasiswa/sempro/{$semproId}/revisi", [
+            'file_krs_terakhir' => $this->fakePdf('krs_perbaikan.pdf'),
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.status_pendaftaran', Sempro::STATUS_MENUNGGU_VERIFIKASI);
+
+        $this->assertNull($afterRevision->json('data.catatan_admin'));
+        $this->assertSame(2, $this->adminUser->fresh()->notifications()->count());
+
+        // 4. Admin verifikasi ulang & setujui berkas tanpa catatan -> catatan_admin tetap null & Mahasiswa dinotifikasi
+        Sanctum::actingAs($this->adminUser);
+        $verifyAll = array_map(
+            fn (string $slot) => [
+                'slot_kode'      => $slot,
+                'status_dokumen' => SemproDokumen::STATUS_TERVERIFIKASI,
+            ],
+            SemproDokumen::requiredSlotKeys()
+        );
+        $approvedDocs = $this->patchJson("/api/admin/sempro/{$semproId}/keputusan", [
+            'aksi'  => 'SETUJUI_BERKAS',
+            'items' => $verifyAll,
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.status_pendaftaran', Sempro::STATUS_BERKAS_DISETUJUI);
+        $this->assertNull($approvedDocs->json('data.catatan_admin'));
+
+        $this->assertTrue(
+            $this->mhsUser->fresh()->notifications()->get()
+                ->contains(fn ($n) => ($n->data['title'] ?? '') === 'Berkas Sempro Disetujui')
+        );
+
+        // 5. Admin jadwalkan & tetapkan Penguji 1 + Penguji 2 -> Mahasiswa, Penguji 1, Penguji 2, dan Pembimbing Proposal dinotifikasi
+        $scheduled = $this->patchJson("/api/admin/sempro/{$semproId}/jadwal-penguji", [
+            'tanggal_sempro' => '2026-12-25',
+            'waktu_sempro'   => '13:00',
+            'ruangan'        => 'Ruang Sidang 1',
+            'penguji_1_id'   => $this->penguji1->id_dosen,
+            'penguji_2_id'   => $this->penguji2->id_dosen,
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.status_pendaftaran', Sempro::STATUS_TERJADWAL);
+
+        $this->assertNull($scheduled->json('data.catatan_admin'));
+
+        $this->assertTrue(
+            $this->mhsUser->fresh()->notifications()->get()
+                ->contains(fn ($n) => ($n->data['title'] ?? '') === 'Jadwal Seminar Proposal Ditetapkan')
+        );
+        $this->assertTrue(
+            $this->penguji1->user->fresh()->notifications()->get()
+                ->contains(fn ($n) => ($n->data['url'] ?? '') === '/dashboarddosen/penguji'
+                    && ($n->data['title'] ?? '') === 'Penugasan Penguji Seminar Proposal')
+        );
+        $this->assertTrue(
+            $this->penguji2->user->fresh()->notifications()->get()
+                ->contains(fn ($n) => ($n->data['url'] ?? '') === '/dashboarddosen/penguji'
+                    && ($n->data['title'] ?? '') === 'Penugasan Penguji Seminar Proposal')
+        );
+        $this->assertTrue(
+            $this->pembimbing1->user->fresh()->notifications()->get()
+                ->contains(fn ($n) => ($n->data['url'] ?? '') === '/dashboarddosen/pembimbing_skripsi'
+                    && ($n->data['title'] ?? '') === 'Jadwal Sempro Mahasiswa Bimbingan')
+        );
+
+        // 6. Admin perbarui jadwal & hasil akhir -> seluruh notifikasi broadcast juga terkirim
+        $this->patchJson("/api/admin/sempro/{$semproId}/jadwal-penguji", [
+            'tanggal_sempro' => '2026-12-26',
+            'waktu_sempro'   => '14:00',
+            'ruangan'        => 'Ruang Sidang 2',
+            'penguji_1_id'   => $this->penguji1->id_dosen,
+            'penguji_2_id'   => $this->penguji2->id_dosen,
+        ])->assertOk();
+
+        $this->patchJson("/api/admin/sempro/{$semproId}/hasil", [
+            'status_sempro' => 'lulus',
+            'catatan_admin' => 'Lulus Sempro.',
+        ])->assertOk();
+
+        $this->assertTrue(
+            $this->mhsUser->fresh()->notifications()->get()
+                ->contains(fn ($n) => ($n->data['title'] ?? '') === 'Lulus Seminar Proposal')
+        );
+        $this->assertTrue(
+            $this->pembimbing1->user->fresh()->notifications()->get()
+                ->contains(fn ($n) => ($n->data['title'] ?? '') === 'Hasil Sempro Mahasiswa Bimbingan')
+        );
+
+        Event::assertDispatched(AcademicNotificationBroadcasted::class);
+        $this->assertGreaterThan(0, DatabaseNotification::count());
+    }
+
+    public function test_18_dosen_penguji_dan_pembimbing_dapat_melihat_jadwal_dan_akses_proposal_terotorisasi(): void
+    {
+        $semproId = $this->createVerifiedSemproReadyForScheduling();
+        $dosenLain = $this->createDosen('DSN999', 'Dr. Dosen Tidak Terkait');
+
+        // Mahasiswa tidak diizinkan mengakses endpoint jadwal dosen (403)
+        Sanctum::actingAs($this->mhsUser);
+        $this->getJson('/api/dosen/jadwal-sidang')->assertStatus(403);
+
+        // Sebelum dijadwalkan (status MENUNGGU_VERIFIKASI), Penguji belum punya agenda & tidak boleh akses proposal (403)
+        Sanctum::actingAs($this->penguji1->user);
+        $this->getJson('/api/dosen/sempro/' . $semproId . '/proposal/download')->assertStatus(403);
+
+        // Jadwalkan & tetapkan Penguji 1 + Penguji 2
+        Sanctum::actingAs($this->adminUser);
+        $this->patchJson("/api/admin/sempro/{$semproId}/keputusan", [
+            'aksi'           => 'SETUJUI_DAN_JADWALKAN',
+            'tanggal_sempro' => '2027-01-20',
+            'waktu_sempro'   => '10:00',
+            'ruangan'        => 'Ruang Sidang A',
+            'penguji_1_id'   => $this->penguji1->id_dosen,
+            'penguji_2_id'   => $this->penguji2->id_dosen,
+        ])->assertOk();
+
+        // 1. Penguji 1 melihat sempro di sempro_penguji dan dapat mengunduh proposal (200)
+        Sanctum::actingAs($this->penguji1->user);
+        $resPenguji = $this->getJson('/api/dosen/jadwal-sidang')->assertOk();
+        $this->assertCount(1, $resPenguji->json('data.sempro_penguji'));
+        $this->assertSame('Penguji 1', $resPenguji->json('data.sempro_penguji.0.peran_saya'));
+        $this->assertSame('Ruang Sidang A', $resPenguji->json('data.sempro_penguji.0.ruangan'));
+        $this->assertCount(0, $resPenguji->json('data.sempro_bimbingan'));
+        $this->get("/api/dosen/sempro/{$semproId}/proposal/download?inline=1")->assertOk();
+
+        // 2. Pembimbing Proposal aktif melihat jadwal di sempro_bimbingan & daftar bimbingan_aktif + akses proposal
+        Sanctum::actingAs($this->pembimbing1->user);
+        $resPembimbing = $this->getJson('/api/dosen/jadwal-sidang')->assertOk();
+        $this->assertCount(0, $resPembimbing->json('data.sempro_penguji'));
+        $this->assertCount(1, $resPembimbing->json('data.sempro_bimbingan'));
+        $this->assertSame('Pembimbing 1 (Proposal)', $resPembimbing->json('data.sempro_bimbingan.0.peran_saya'));
+        $this->assertCount(1, $resPembimbing->json('data.bimbingan_aktif'));
+        $this->get("/api/dosen/sempro/{$semproId}/proposal/download")->assertOk();
+
+        // Endpoint resource /api/sempro untuk pembimbing aktif juga mengenali penugasanPembimbingAktif
+        $resLegacySempro = $this->getJson('/api/sempro')->assertOk();
+        $this->assertCount(1, $resLegacySempro->json());
+
+        // 3. Dosen tidak terkait tidak melihat jadwal dan ditolak akses proposalnya (403)
+        Sanctum::actingAs($dosenLain->user);
+        $resOther = $this->getJson('/api/dosen/jadwal-sidang')->assertOk();
+        $this->assertCount(0, $resOther->json('data.sempro_penguji'));
+        $this->assertCount(0, $resOther->json('data.sempro_bimbingan'));
+        $this->getJson("/api/dosen/sempro/{$semproId}/proposal/download")->assertStatus(403);
+        $this->getJson("/api/dosen/sempro/{$semproId}/proposal/preview")->assertStatus(403);
     }
 }
 

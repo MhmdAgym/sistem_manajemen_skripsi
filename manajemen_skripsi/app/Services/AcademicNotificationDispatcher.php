@@ -8,9 +8,15 @@ use App\Models\PengajuanDospemLog;
 use App\Models\PengajuanJudul;
 use App\Models\PengajuanJudulLog;
 use App\Models\PenugasanKaprodi;
+use App\Models\PenugasanPembimbing;
+use App\Models\Sempro;
+use App\Models\SemproLog;
 use App\Models\User;
+use Carbon\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 
 class AcademicNotificationDispatcher
 {
@@ -598,5 +604,526 @@ class AcademicNotificationDispatcher
             ->first();
 
         return $penugasan?->dosen?->user;
+    }
+
+    /**
+     * EVT-SEMPRO-01: Mahasiswa mengajukan pendaftaran Seminar Proposal baru.
+     * Penerima: Semua akun Admin aktif.
+     */
+    public function dispatchEvtSemproSubmitBaru(Sempro $sempro, SemproLog $log): void
+    {
+        DB::afterCommit(function () use ($sempro, $log) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa'])->find($sempro->id_sempro) ?? $sempro;
+                $admins = $this->resolveActiveAdminUsers();
+                if ($admins->isEmpty()) {
+                    Log::warning("SEMPRO-01 dilewati: Tidak ditemukan akun Admin aktif.");
+                    return;
+                }
+
+                $mahasiswaNama = $fresh->skripsi?->mahasiswa?->nama_mahasiswa ?? $log->aktor_nama;
+                $mahasiswaNim  = $fresh->skripsi?->mahasiswa?->NIM ?? '-';
+
+                $this->notificationService->sendToMany(
+                    $admins,
+                    'sempro',
+                    "sempro:{$fresh->id_sempro}:submit:log_{$log->id}",
+                    [
+                        'title'    => 'Pendaftaran Sempro Baru',
+                        'message'  => "Mahasiswa {$mahasiswaNama} ({$mahasiswaNim}) mengajukan pendaftaran Seminar Proposal beserta 9 berkas persyaratan.",
+                        'url'      => '/dashboardadmin/manajemen_sempro',
+                        'metadata' => [
+                            'sempro_id'  => $fresh->id_sempro,
+                            'skripsi_id' => $fresh->id_skripsi,
+                            'log_id'     => $log->id,
+                            'event_code' => 'EVT-SEMPRO-01',
+                        ],
+                    ]
+                );
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-01 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SEMPRO-02: Mahasiswa mengirim ulang berkas revisi Sempro.
+     * Penerima: Semua akun Admin aktif.
+     */
+    public function dispatchEvtSemproSubmitRevisi(Sempro $sempro, SemproLog $log): void
+    {
+        DB::afterCommit(function () use ($sempro, $log) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa'])->find($sempro->id_sempro) ?? $sempro;
+                $admins = $this->resolveActiveAdminUsers();
+                if ($admins->isEmpty()) {
+                    Log::warning("SEMPRO-02 dilewati: Tidak ditemukan akun Admin aktif.");
+                    return;
+                }
+
+                $mahasiswaNama = $fresh->skripsi?->mahasiswa?->nama_mahasiswa ?? $log->aktor_nama;
+                $mahasiswaNim  = $fresh->skripsi?->mahasiswa?->NIM ?? '-';
+
+                $this->notificationService->sendToMany(
+                    $admins,
+                    'sempro',
+                    "sempro:{$fresh->id_sempro}:resubmit:log_{$log->id}",
+                    [
+                        'title'    => 'Revisi Berkas Sempro Dikirim',
+                        'message'  => "Mahasiswa {$mahasiswaNama} ({$mahasiswaNim}) mengirimkan perbaikan berkas Seminar Proposal untuk diverifikasi ulang.",
+                        'url'      => '/dashboardadmin/manajemen_sempro',
+                        'metadata' => [
+                            'sempro_id'  => $fresh->id_sempro,
+                            'skripsi_id' => $fresh->id_skripsi,
+                            'log_id'     => $log->id,
+                            'event_code' => 'EVT-SEMPRO-02',
+                        ],
+                    ]
+                );
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-02 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SEMPRO-03: Admin mengembalikan pendaftaran Sempro untuk revisi berkas.
+     * Penerima: Mahasiswa.
+     */
+    public function dispatchEvtSemproMintaRevisi(Sempro $sempro, SemproLog $log): void
+    {
+        DB::afterCommit(function () use ($sempro, $log) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa.user'])->find($sempro->id_sempro) ?? $sempro;
+                $mahasiswaUser = $fresh->skripsi?->mahasiswa?->user;
+                if (!$mahasiswaUser) {
+                    Log::warning("SEMPRO-03: Akun user mahasiswa tidak ditemukan untuk sempro [{$sempro->id_sempro}].");
+                    return;
+                }
+
+                $catatan = $log->catatan ? ": \"{$log->catatan}\"" : '.';
+
+                $this->notificationService->send(
+                    $mahasiswaUser,
+                    'sempro',
+                    "sempro:{$fresh->id_sempro}:minta_revisi:log_{$log->id}",
+                    [
+                        'title'    => 'Berkas Sempro Perlu Revisi',
+                        'message'  => "Pendaftaran Seminar Proposal Anda dikembalikan untuk perbaikan berkas{$catatan}",
+                        'url'      => '/dashboardmahasiswa/sempro',
+                        'metadata' => [
+                            'sempro_id'  => $fresh->id_sempro,
+                            'log_id'     => $log->id,
+                            'event_code' => 'EVT-SEMPRO-03',
+                        ],
+                    ]
+                );
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-03 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SEMPRO-04: Admin menolak pendaftaran Sempro.
+     * Penerima: Mahasiswa.
+     */
+    public function dispatchEvtSemproTolak(Sempro $sempro, SemproLog $log): void
+    {
+        DB::afterCommit(function () use ($sempro, $log) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa.user'])->find($sempro->id_sempro) ?? $sempro;
+                $mahasiswaUser = $fresh->skripsi?->mahasiswa?->user;
+                if (!$mahasiswaUser) {
+                    Log::warning("SEMPRO-04: Akun user mahasiswa tidak ditemukan untuk sempro [{$sempro->id_sempro}].");
+                    return;
+                }
+
+                $catatan = $log->catatan ? ": \"{$log->catatan}\"" : '.';
+
+                $this->notificationService->send(
+                    $mahasiswaUser,
+                    'sempro',
+                    "sempro:{$fresh->id_sempro}:tolak:log_{$log->id}",
+                    [
+                        'title'    => 'Pendaftaran Sempro Ditolak',
+                        'message'  => "Pendaftaran Seminar Proposal Anda ditolak oleh Administrator{$catatan}",
+                        'url'      => '/dashboardmahasiswa/sempro',
+                        'metadata' => [
+                            'sempro_id'  => $fresh->id_sempro,
+                            'log_id'     => $log->id,
+                            'event_code' => 'EVT-SEMPRO-04',
+                        ],
+                    ]
+                );
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-04 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SEMPRO-05: Admin menyetujui 9 berkas Sempro (menunggu penjadwalan terpisah).
+     * Penerima: Mahasiswa.
+     */
+    public function dispatchEvtSemproSetujuiBerkas(Sempro $sempro, SemproLog $log): void
+    {
+        DB::afterCommit(function () use ($sempro, $log) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa.user'])->find($sempro->id_sempro) ?? $sempro;
+                $mahasiswaUser = $fresh->skripsi?->mahasiswa?->user;
+                if (!$mahasiswaUser) {
+                    Log::warning("SEMPRO-05: Akun user mahasiswa tidak ditemukan untuk sempro [{$sempro->id_sempro}].");
+                    return;
+                }
+
+                $this->notificationService->send(
+                    $mahasiswaUser,
+                    'sempro',
+                    "sempro:{$fresh->id_sempro}:setujui_berkas:log_{$log->id}",
+                    [
+                        'title'    => 'Berkas Sempro Disetujui',
+                        'message'  => 'Seluruh 9 berkas persyaratan Seminar Proposal Anda telah diverifikasi dan disetujui. Saat ini menunggu penetapan jadwal dan dosen penguji.',
+                        'url'      => '/dashboardmahasiswa/sempro',
+                        'metadata' => [
+                            'sempro_id'  => $fresh->id_sempro,
+                            'log_id'     => $log->id,
+                            'event_code' => 'EVT-SEMPRO-05',
+                        ],
+                    ]
+                );
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-05 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SEMPRO-06: Admin menetapkan jadwal & 2 dosen penguji Sempro.
+     * Penerima: Mahasiswa, Penguji 1, Penguji 2, dan Dosen Pembimbing Proposal aktif.
+     */
+    public function dispatchEvtSemproTerjadwal(Sempro $sempro, SemproLog $log): void
+    {
+        DB::afterCommit(function () use ($sempro, $log) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa.user', 'pengujiSempro.dosen.user'])->find($sempro->id_sempro) ?? $sempro;
+                $mahasiswa = $fresh->skripsi?->mahasiswa;
+                $mahasiswaNama = $mahasiswa?->nama_mahasiswa ?? 'Mahasiswa';
+                $mahasiswaNim = $mahasiswa?->NIM ?? '-';
+                $jadwalRingkas = $this->formatSemproScheduleSummary($fresh);
+                $examinerNames = $fresh->pengujiSempro
+                    ->sortBy('peran')
+                    ->map(fn ($p) => $p->dosen?->nama_dosen)
+                    ->filter()
+                    ->values()
+                    ->all();
+                $examinerText = !empty($examinerNames) ? ' Penguji: ' . implode(' & ', $examinerNames) . '.' : '';
+                $identity = "sempro:{$fresh->id_sempro}:terjadwal:log_{$log->id}";
+
+                if ($mahasiswa?->user) {
+                    $this->notificationService->send(
+                        $mahasiswa->user,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => 'Jadwal Seminar Proposal Ditetapkan',
+                            'message'  => "Seminar Proposal Anda dijadwalkan pada {$jadwalRingkas}.{$examinerText}",
+                            'url'      => '/dashboardmahasiswa/sempro',
+                            'metadata' => [
+                                'sempro_id'  => $fresh->id_sempro,
+                                'log_id'     => $log->id,
+                                'event_code' => 'EVT-SEMPRO-06',
+                            ],
+                        ]
+                    );
+                }
+
+                foreach ($fresh->pengujiSempro as $penguji) {
+                    $dosenUser = $penguji->dosen?->user;
+                    if (!$dosenUser) {
+                        continue;
+                    }
+                    $peranLabel = $penguji->peran === 'penguji 1' ? 'Penguji 1' : 'Penguji 2';
+                    $this->notificationService->send(
+                        $dosenUser,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => 'Penugasan Penguji Seminar Proposal',
+                            'message'  => "Anda ditetapkan sebagai {$peranLabel} Seminar Proposal untuk {$mahasiswaNama} ({$mahasiswaNim}) pada {$jadwalRingkas}.",
+                            'url'      => '/dashboarddosen/penguji',
+                            'metadata' => [
+                                'sempro_id'  => $fresh->id_sempro,
+                                'peran'      => $penguji->peran,
+                                'log_id'     => $log->id,
+                                'event_code' => 'EVT-SEMPRO-06',
+                            ],
+                        ]
+                    );
+                }
+
+                foreach ($this->resolveActiveProposalAdvisorUsers((int) $fresh->id_skripsi) as $advisorUser) {
+                    $this->notificationService->send(
+                        $advisorUser,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => 'Jadwal Sempro Mahasiswa Bimbingan',
+                            'message'  => "Mahasiswa bimbingan Anda, {$mahasiswaNama} ({$mahasiswaNim}), dijadwalkan Seminar Proposal pada {$jadwalRingkas}.{$examinerText}",
+                            'url'      => '/dashboarddosen/pembimbing_skripsi',
+                            'metadata' => [
+                                'sempro_id'  => $fresh->id_sempro,
+                                'log_id'     => $log->id,
+                                'event_code' => 'EVT-SEMPRO-06',
+                            ],
+                        ]
+                    );
+                }
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-06 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SEMPRO-07: Admin memperbarui jadwal dan/atau penguji pada pendaftaran TERJADWAL.
+     * Penerima: Mahasiswa, Penguji 1/2 aktif, Penguji lama yang digantikan, dan Pembimbing Proposal aktif.
+     *
+     * @param  array<int, int>  $previousExaminerIds
+     */
+    public function dispatchEvtSemproPerbaruiJadwal(Sempro $sempro, SemproLog $log, array $previousExaminerIds = []): void
+    {
+        DB::afterCommit(function () use ($sempro, $log, $previousExaminerIds) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa.user', 'pengujiSempro.dosen.user'])->find($sempro->id_sempro) ?? $sempro;
+                $mahasiswa = $fresh->skripsi?->mahasiswa;
+                $mahasiswaNama = $mahasiswa?->nama_mahasiswa ?? 'Mahasiswa';
+                $mahasiswaNim = $mahasiswa?->NIM ?? '-';
+                $jadwalRingkas = $this->formatSemproScheduleSummary($fresh);
+                $examinerNames = $fresh->pengujiSempro
+                    ->sortBy('peran')
+                    ->map(fn ($p) => $p->dosen?->nama_dosen)
+                    ->filter()
+                    ->values()
+                    ->all();
+                $examinerText = !empty($examinerNames) ? ' Penguji: ' . implode(' & ', $examinerNames) . '.' : '';
+                $identity = "sempro:{$fresh->id_sempro}:perbarui_jadwal:log_{$log->id}";
+
+                if ($mahasiswa?->user) {
+                    $this->notificationService->send(
+                        $mahasiswa->user,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => 'Pembaruan Jadwal / Penguji Sempro',
+                            'message'  => "Jadwal atau penguji Seminar Proposal Anda diperbarui menjadi {$jadwalRingkas}.{$examinerText}",
+                            'url'      => '/dashboardmahasiswa/sempro',
+                            'metadata' => [
+                                'sempro_id'  => $fresh->id_sempro,
+                                'log_id'     => $log->id,
+                                'event_code' => 'EVT-SEMPRO-07',
+                            ],
+                        ]
+                    );
+                }
+
+                $currentExaminerDosenIds = [];
+                foreach ($fresh->pengujiSempro as $penguji) {
+                    $currentExaminerDosenIds[] = (int) $penguji->id_dosen;
+                    $dosenUser = $penguji->dosen?->user;
+                    if (!$dosenUser) {
+                        continue;
+                    }
+                    $peranLabel = $penguji->peran === 'penguji 1' ? 'Penguji 1' : 'Penguji 2';
+                    $this->notificationService->send(
+                        $dosenUser,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => 'Pembaruan Jadwal Penguji Sempro',
+                            'message'  => "Tugas {$peranLabel} Seminar Proposal {$mahasiswaNama} ({$mahasiswaNim}) diperbarui: {$jadwalRingkas}.",
+                            'url'      => '/dashboarddosen/penguji',
+                            'metadata' => [
+                                'sempro_id'  => $fresh->id_sempro,
+                                'peran'      => $penguji->peran,
+                                'log_id'     => $log->id,
+                                'event_code' => 'EVT-SEMPRO-07',
+                            ],
+                        ]
+                    );
+                }
+
+                $replacedDosenIds = array_values(array_diff(
+                    array_map('intval', $previousExaminerIds),
+                    $currentExaminerDosenIds
+                ));
+                if (!empty($replacedDosenIds)) {
+                    $replacedUsers = Dosen::with('user')
+                        ->whereIn('id_dosen', $replacedDosenIds)
+                        ->get()
+                        ->pluck('user')
+                        ->filter();
+
+                    foreach ($replacedUsers as $oldExaminerUser) {
+                        $this->notificationService->send(
+                            $oldExaminerUser,
+                            'sempro',
+                            $identity,
+                            [
+                                'title'    => 'Pengalihan Tugas Penguji Sempro',
+                                'message'  => "Penugasan Anda sebagai penguji Seminar Proposal {$mahasiswaNama} ({$mahasiswaNim}) telah dialihkan kepada dosen lain oleh Administrator.",
+                                'url'      => '/dashboarddosen/penguji',
+                                'metadata' => [
+                                    'sempro_id'  => $fresh->id_sempro,
+                                    'log_id'     => $log->id,
+                                    'event_code' => 'EVT-SEMPRO-07',
+                                ],
+                            ]
+                        );
+                    }
+                }
+
+                foreach ($this->resolveActiveProposalAdvisorUsers((int) $fresh->id_skripsi) as $advisorUser) {
+                    $this->notificationService->send(
+                        $advisorUser,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => 'Perubahan Jadwal Sempro Bimbingan',
+                            'message'  => "Jadwal Seminar Proposal {$mahasiswaNama} ({$mahasiswaNim}) diperbarui menjadi {$jadwalRingkas}.{$examinerText}",
+                            'url'      => '/dashboarddosen/pembimbing_skripsi',
+                            'metadata' => [
+                                'sempro_id'  => $fresh->id_sempro,
+                                'log_id'     => $log->id,
+                                'event_code' => 'EVT-SEMPRO-07',
+                            ],
+                        ]
+                    );
+                }
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-07 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SEMPRO-08: Admin menetapkan hasil akhir Seminar Proposal ('lulus' / 'tidak lulus').
+     * Penerima: Mahasiswa dan Dosen Pembimbing Proposal aktif.
+     */
+    public function dispatchEvtSemproHasil(Sempro $sempro, SemproLog $log, string $statusHasil): void
+    {
+        DB::afterCommit(function () use ($sempro, $log, $statusHasil) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa.user'])->find($sempro->id_sempro) ?? $sempro;
+                $mahasiswa = $fresh->skripsi?->mahasiswa;
+                $mahasiswaNama = $mahasiswa?->nama_mahasiswa ?? 'Mahasiswa';
+                $mahasiswaNim = $mahasiswa?->NIM ?? '-';
+                $isLulus = $statusHasil === 'lulus';
+                $catatan = $log->catatan ? " Catatan: \"{$log->catatan}\"" : '';
+                $identity = "sempro:{$fresh->id_sempro}:hasil:log_{$log->id}";
+
+                if ($mahasiswa?->user) {
+                    $this->notificationService->send(
+                        $mahasiswa->user,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => $isLulus ? 'Lulus Seminar Proposal' : 'Hasil Seminar Proposal: Tidak Lulus',
+                            'message'  => $isLulus
+                                ? "Selamat! Anda dinyatakan LULUS Seminar Proposal.{$catatan}"
+                                : "Hasil Seminar Proposal Anda dinyatakan TIDAK LULUS. Anda dapat mengajukan pendaftaran ulang setelah melengkapi perbaikan.{$catatan}",
+                            'url'      => '/dashboardmahasiswa/sempro',
+                            'metadata' => [
+                                'sempro_id'    => $fresh->id_sempro,
+                                'status_sempro'=> $statusHasil,
+                                'log_id'       => $log->id,
+                                'event_code'   => 'EVT-SEMPRO-08',
+                            ],
+                        ]
+                    );
+                }
+
+                foreach ($this->resolveActiveProposalAdvisorUsers((int) $fresh->id_skripsi) as $advisorUser) {
+                    $hasilLabel = $isLulus ? 'LULUS' : 'TIDAK LULUS';
+                    $this->notificationService->send(
+                        $advisorUser,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => 'Hasil Sempro Mahasiswa Bimbingan',
+                            'message'  => "Mahasiswa bimbingan Anda, {$mahasiswaNama} ({$mahasiswaNim}), dinyatakan {$hasilLabel} pada Seminar Proposal.{$catatan}",
+                            'url'      => '/dashboarddosen/pembimbing_skripsi',
+                            'metadata' => [
+                                'sempro_id'     => $fresh->id_sempro,
+                                'status_sempro' => $statusHasil,
+                                'log_id'        => $log->id,
+                                'event_code'    => 'EVT-SEMPRO-08',
+                            ],
+                        ]
+                    );
+                }
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-08 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * Helper privat mengambil seluruh akun User Admin aktif.
+     */
+    protected function resolveActiveAdminUsers(): Collection
+    {
+        $admins = collect();
+        if (Schema::hasTable('admin')) {
+            $admins = User::where('role', 'admin')->whereHas('admin')->get();
+        }
+        if ($admins->isEmpty()) {
+            $admins = User::where('role', 'admin')->get();
+        }
+
+        return $admins;
+    }
+
+    /**
+     * Helper privat mengambil user Dosen Pembimbing Proposal aktif untuk suatu skripsi.
+     */
+    protected function resolveActiveProposalAdvisorUsers(int $skripsiId): Collection
+    {
+        return PenugasanPembimbing::with('dosen.user')
+            ->where('skripsi_id', $skripsiId)
+            ->where('tahap', 'proposal')
+            ->where('status_penugasan', 'AKTIF')
+            ->get()
+            ->map(fn ($p) => $p->dosen?->user)
+            ->filter()
+            ->unique('id')
+            ->values();
+    }
+
+    protected function formatSemproScheduleSummary(Sempro $sempro): string
+    {
+        $tanggal = $sempro->tanggal_sempro
+            ? Carbon::parse($sempro->tanggal_sempro)->locale('id')->translatedFormat('d M Y')
+            : '-';
+        $waktu = $sempro->waktu_sempro ? "{$sempro->waktu_sempro} WIB" : '-';
+        $ruangan = $sempro->ruangan ?: '-';
+
+        return "{$tanggal} pukul {$waktu} di {$ruangan}";
     }
 }

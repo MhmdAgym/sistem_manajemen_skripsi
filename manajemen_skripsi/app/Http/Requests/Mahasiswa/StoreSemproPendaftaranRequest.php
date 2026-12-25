@@ -20,8 +20,8 @@ class StoreSemproPendaftaranRequest extends FormRequest
         return array_merge(
             [
                 'catatan_mahasiswa'              => ['nullable', 'string', 'max:1000'],
-                'jenis_ukbi_nheat'               => ['required', 'in:ukbi,nheat'],
-                'jenis_opdik_orientasi_pkkmb'    => ['required', 'in:opdik,orientasi,pkkmb'],
+                'jenis_ukbi_nheat'               => ['sometimes', 'nullable', 'in:ukbi,nheat'],
+                'jenis_opdik_orientasi_pkkmb'    => ['sometimes', 'nullable', 'in:opdik,orientasi,pkkmb'],
             ],
             SemproDokumen::fileValidationRules(true)
         );
@@ -34,9 +34,7 @@ class StoreSemproPendaftaranRequest extends FormRequest
     {
         return array_merge(
             [
-                'jenis_ukbi_nheat.required'            => 'Pilih jenis sertifikat UKBI atau NHEAT.',
                 'jenis_ukbi_nheat.in'                  => 'Pilihan sertifikat harus ukbi atau nheat.',
-                'jenis_opdik_orientasi_pkkmb.required' => 'Pilih jenis sertifikat OPDIK, Orientasi, atau PKKMB.',
                 'jenis_opdik_orientasi_pkkmb.in'       => 'Pilihan sertifikat harus opdik, orientasi, atau pkkmb.',
             ],
             SemproDokumen::fileValidationMessages()

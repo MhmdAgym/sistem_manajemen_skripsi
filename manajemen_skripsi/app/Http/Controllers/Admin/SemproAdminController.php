@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Admin;
 
+use App\Constants\AcademicConstant;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\ReviewSemproPendaftaranRequest;
 use App\Http\Requests\Admin\UpdateHasilSemproRequest;
@@ -38,12 +39,31 @@ class SemproAdminController extends Controller
             $allowedStatuses = [
                 Sempro::STATUS_MENUNGGU_VERIFIKASI,
                 Sempro::STATUS_REVISI_BERKAS,
+                Sempro::STATUS_BERKAS_DISETUJUI,
                 Sempro::STATUS_TERJADWAL,
                 Sempro::STATUS_DITOLAK,
                 Sempro::STATUS_SELESAI,
             ];
             if (in_array($status, $allowedStatuses, true)) {
                 $query->where('status_pendaftaran', $status);
+            }
+        }
+
+        if ($request->filled('fakultas')) {
+            $fakultas = AcademicConstant::normalizeFakultas((string) $request->query('fakultas'));
+            if ($fakultas !== null) {
+                $query->whereHas('skripsi.mahasiswa', function ($m) use ($fakultas) {
+                    $m->where('fakultas', $fakultas);
+                });
+            }
+        }
+
+        if ($request->filled('prodi')) {
+            $prodi = trim((string) $request->query('prodi'));
+            if ($prodi !== '') {
+                $query->whereHas('skripsi.mahasiswa', function ($m) use ($prodi) {
+                    $m->where('prodi', $prodi);
+                });
             }
         }
 
@@ -54,7 +74,9 @@ class SemproAdminController extends Controller
                     $s->where('judul', 'like', $search)
                         ->orWhereHas('mahasiswa', function ($m) use ($search) {
                             $m->where('nama_mahasiswa', 'like', $search)
-                                ->orWhere('NIM', 'like', $search);
+                                ->orWhere('NIM', 'like', $search)
+                                ->orWhere('prodi', 'like', $search)
+                                ->orWhere('fakultas', 'like', $search);
                         });
                 });
             });
@@ -73,9 +95,10 @@ class SemproAdminController extends Controller
         return response()->json([
             'status' => 'success',
             'data'   => [
-                'items'                 => $items,
-                'dosen_options'         => $this->service->listDosenOptions(),
-                'slot_dokumen_definisi' => SemproDokumen::slotDefinitionsList(),
+                'items'                  => $items,
+                'dosen_options'          => $this->service->listDosenOptions(),
+                'slot_dokumen_definisi'  => SemproDokumen::slotDefinitionsList(),
+                'fakultas_prodi_options' => AcademicConstant::FAKULTAS_PRODI,
             ],
         ]);
     }
@@ -145,6 +168,7 @@ class SemproAdminController extends Controller
             $message = match ($validated['aksi']) {
                 'MINTA_REVISI'          => 'Pengajuan Sempro dikembalikan kepada mahasiswa untuk perbaikan dokumen.',
                 'TOLAK'                 => 'Pendaftaran Seminar Proposal ditolak.',
+                'SETUJUI_BERKAS'        => 'Seluruh dokumen persyaratan Sempro disetujui dan siap dijadwalkan pada halaman Penjadwalan & Penguji.',
                 'SETUJUI_DAN_JADWALKAN' => 'Berkas disetujui, jadwal Sempro dan Dosen Penguji 1 & 2 berhasil ditetapkan.',
             };
 
@@ -237,6 +261,27 @@ class SemproAdminController extends Controller
         return Storage::disk('local')->download($dokumen->file_path, $downloadName, [
             'X-Content-Type-Options' => 'nosniff',
         ]);
+    }
+
+    /**
+     * [ADMIN] Menyediakan pratinjau aman isi dokumen DOCX mahasiswa dari storage privat.
+     */
+    public function previewDokumen(int|string $id, int|string $dokumenId): JsonResponse
+    {
+        Gate::authorize('adminAction', Sempro::class);
+
+        $sempro = Sempro::findOrFail($id);
+        $dokumen = SemproDokumen::where('sempro_id', $sempro->id_sempro)
+            ->findOrFail($dokumenId);
+
+        try {
+            return response()->json([
+                'status' => 'success',
+                'data'   => $this->service->buildDocxPreviewPayload($dokumen),
+            ]);
+        } catch (\DomainException $e) {
+            return $this->domainErrorResponse($e);
+        }
     }
 
     private function domainErrorResponse(\DomainException $e): JsonResponse

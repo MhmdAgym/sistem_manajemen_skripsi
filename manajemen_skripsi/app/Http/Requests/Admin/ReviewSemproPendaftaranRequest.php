@@ -16,21 +16,24 @@ class ReviewSemproPendaftaranRequest extends FormRequest
      */
     public function rules(): array
     {
-        return [
-            'aksi'           => ['required', 'in:MINTA_REVISI,TOLAK,SETUJUI_DAN_JADWALKAN'],
-            'catatan_admin'  => ['nullable', 'required_if:aksi,MINTA_REVISI,TOLAK', 'string', 'max:1000'],
-            'tanggal_sempro' => ['nullable', 'required_if:aksi,SETUJUI_DAN_JADWALKAN', 'date'],
-            'waktu_sempro'   => ['nullable', 'required_if:aksi,SETUJUI_DAN_JADWALKAN', 'string', 'max:20'],
-            'ruangan'        => ['nullable', 'required_if:aksi,SETUJUI_DAN_JADWALKAN', 'string', 'max:120'],
-            'penguji_1_id'   => ['nullable', 'required_if:aksi,SETUJUI_DAN_JADWALKAN', 'integer', 'exists:dosen,id_dosen'],
-            'penguji_2_id'   => [
-                'nullable',
-                'required_if:aksi,SETUJUI_DAN_JADWALKAN',
-                'integer',
-                'exists:dosen,id_dosen',
-                'different:penguji_1_id',
+        return array_merge(
+            [
+                'aksi'           => ['required', 'in:MINTA_REVISI,TOLAK,SETUJUI_BERKAS,SETUJUI_DAN_JADWALKAN'],
+                'catatan_admin'  => ['nullable', 'required_if:aksi,MINTA_REVISI,TOLAK', 'string', 'max:1000'],
+                'tanggal_sempro' => ['nullable', 'required_if:aksi,SETUJUI_DAN_JADWALKAN', 'date'],
+                'waktu_sempro'   => ['nullable', 'required_if:aksi,SETUJUI_DAN_JADWALKAN', 'string', 'max:20'],
+                'ruangan'        => ['nullable', 'required_if:aksi,SETUJUI_DAN_JADWALKAN', 'string', 'max:120'],
+                'penguji_1_id'   => ['nullable', 'required_if:aksi,SETUJUI_DAN_JADWALKAN', 'integer', 'exists:dosen,id_dosen'],
+                'penguji_2_id'   => [
+                    'nullable',
+                    'required_if:aksi,SETUJUI_DAN_JADWALKAN',
+                    'integer',
+                    'exists:dosen,id_dosen',
+                    'different:penguji_1_id',
+                ],
             ],
-        ];
+            VerifySemproDokumenRequest::itemRules(false)
+        );
     }
 
     /**
@@ -47,6 +50,8 @@ class ReviewSemproPendaftaranRequest extends FormRequest
             'penguji_1_id.required_if'      => 'Dosen Penguji 1 wajib ditetapkan.',
             'penguji_2_id.required_if'      => 'Dosen Penguji 2 wajib ditetapkan.',
             'penguji_2_id.different'        => 'Dosen Penguji 1 dan Penguji 2 harus berbeda.',
+            'items.*.slot_kode.in'          => 'Kode slot dokumen Sempro tidak dikenal.',
+            'items.*.status_dokumen.in'     => 'Status verifikasi dokumen tidak valid.',
         ];
     }
 }

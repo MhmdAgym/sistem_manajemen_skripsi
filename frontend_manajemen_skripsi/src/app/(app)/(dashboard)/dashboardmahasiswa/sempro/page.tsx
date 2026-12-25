@@ -32,6 +32,7 @@ import {
   type SemproItem,
   type SemproSlotDefinition,
 } from "@/components/sempro/sempro-types";
+import { DocxPreviewModal, type DocxPreviewPayload } from "@/components/sempro/DocxPreviewModal";
 
 export default function SemproMahasiswaPage() {
   const [data, setData] = useState<MahasiswaSemproStatusData | null>(null);
@@ -39,13 +40,18 @@ export default function SemproMahasiswaPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [selectedFiles, setSelectedFiles] = useState<Record<string, File | null>>({});
-  const [jenisUkbiNheat, setJenisUkbiNheat] = useState<string>("ukbi");
-  const [jenisOpdikOrientasiPkkmb, setJenisOpdikOrientasiPkkmb] = useState<string>("opdik");
   const [catatanMahasiswa, setCatatanMahasiswa] = useState<string>("");
 
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [feedbackSuccess, setFeedbackSuccess] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+
+  const [docxPreviewOpen, setDocxPreviewOpen] = useState<boolean>(false);
+  const [docxPreviewLoading, setDocxPreviewLoading] = useState<boolean>(false);
+  const [docxPreviewError, setDocxPreviewError] = useState<string | null>(null);
+  const [docxPreviewTitle, setDocxPreviewTitle] = useState<string>("");
+  const [docxPreviewData, setDocxPreviewData] = useState<DocxPreviewPayload | null>(null);
+  const [docxPreviewTarget, setDocxPreviewTarget] = useState<{ semproId: number; doc: SemproDokumenItem } | null>(null);
 
   const fetchStatus = useCallback(async () => {
     try {
@@ -55,18 +61,6 @@ export default function SemproMahasiswaPage() {
       if (res.data?.status === "success" && res.data?.data) {
         const nextData = res.data.data as MahasiswaSemproStatusData;
         setData(nextData);
-
-        const active = nextData.sempro_aktif;
-        if (active?.dokumen_terkini) {
-          const ukbiDoc = active.dokumen_terkini.find((d) => d.slot_kode === "sertifikat_ukbi_nheat");
-          if (ukbiDoc?.jenis_alternatif) {
-            setJenisUkbiNheat(ukbiDoc.jenis_alternatif);
-          }
-          const opdikDoc = active.dokumen_terkini.find((d) => d.slot_kode === "sertifikat_opdik_orientasi_pkkmb");
-          if (opdikDoc?.jenis_alternatif) {
-            setJenisOpdikOrientasiPkkmb(opdikDoc.jenis_alternatif);
-          }
-        }
       }
     } catch (err) {
       setLoadError(extractSemproApiErrorMessage(err, "Gagal memuat informasi pendaftaran Seminar Proposal."));
@@ -113,10 +107,40 @@ export default function SemproMahasiswaPage() {
     [slotsNeedingRevision, selectedFiles]
   );
 
-  const handleFileChange = (slotKode: string, file: File | null) => {
+  const getSlotMaxBytes = (slot: SemproSlotDefinition): number =>
+    slot.max_size_bytes ?? (slot.kode === "proposal" ? 10_000_000 : 1_000_000);
+
+  const validateSelectedFileSize = (slot: SemproSlotDefinition, file: File): string | null => {
+    const maxBytes = getSlotMaxBytes(slot);
+    if (file.size > maxBytes) {
+      const limitLabel = maxBytes >= 10_000_000 ? "10 MB" : "1 MB";
+      return `Ukuran berkas ${slot.nama} melebihi batas maksimal ${limitLabel}.`;
+    }
+    return null;
+  };
+
+  const handleFileChange = (
+    slot: SemproSlotDefinition,
+    file: File | null,
+    inputEl?: HTMLInputElement | null
+  ) => {
+    if (file) {
+      const sizeError = validateSelectedFileSize(slot, file);
+      if (sizeError) {
+        if (inputEl) inputEl.value = "";
+        setFeedbackError(sizeError);
+        setSelectedFiles((prev) => ({
+          ...prev,
+          [slot.kode]: null,
+        }));
+        return;
+      }
+    }
+
+    setFeedbackError(null);
     setSelectedFiles((prev) => ({
       ...prev,
-      [slotKode]: file,
+      [slot.kode]: file,
     }));
   };
 
@@ -130,14 +154,23 @@ export default function SemproMahasiswaPage() {
       return;
     }
 
+    for (const slot of slots) {
+      const file = selectedFiles[slot.kode];
+      if (file) {
+        const sizeError = validateSelectedFileSize(slot, file);
+        if (sizeError) {
+          setFeedbackError(sizeError);
+          return;
+        }
+      }
+    }
+
     try {
       setSubmitting(true);
       setFeedbackError(null);
       setFeedbackSuccess(null);
 
       const formData = new FormData();
-      formData.append("jenis_ukbi_nheat", jenisUkbiNheat);
-      formData.append("jenis_opdik_orientasi_pkkmb", jenisOpdikOrientasiPkkmb);
       if (catatanMahasiswa.trim()) {
         formData.append("catatan_mahasiswa", catatanMahasiswa.trim());
       }
@@ -182,14 +215,23 @@ export default function SemproMahasiswaPage() {
       return;
     }
 
+    for (const slot of slots) {
+      const file = selectedFiles[slot.kode];
+      if (file) {
+        const sizeError = validateSelectedFileSize(slot, file);
+        if (sizeError) {
+          setFeedbackError(sizeError);
+          return;
+        }
+      }
+    }
+
     try {
       setSubmitting(true);
       setFeedbackError(null);
       setFeedbackSuccess(null);
 
       const formData = new FormData();
-      formData.append("jenis_ukbi_nheat", jenisUkbiNheat);
-      formData.append("jenis_opdik_orientasi_pkkmb", jenisOpdikOrientasiPkkmb);
       if (catatanMahasiswa.trim()) {
         formData.append("catatan_mahasiswa", catatanMahasiswa.trim());
       }
@@ -237,6 +279,37 @@ export default function SemproMahasiswaPage() {
       setTimeout(() => window.URL.revokeObjectURL(url), 10_000);
     } catch (err) {
       setFeedbackError(extractSemproApiErrorMessage(err, "Gagal mengunduh berkas dokumen Sempro."));
+    }
+  };
+
+  const handlePreviewOwnDoc = async (semproId: number, slotName: string, doc: SemproDokumenItem) => {
+    if (doc.file_ext === "pdf") {
+      await handleDownloadOwnDoc(semproId, doc, true);
+      return;
+    }
+
+    if (doc.file_ext !== "docx") return;
+
+    setDocxPreviewOpen(true);
+    setDocxPreviewLoading(true);
+    setDocxPreviewError(null);
+    setDocxPreviewData(null);
+    setDocxPreviewTitle(slotName);
+    setDocxPreviewTarget({ semproId, doc });
+
+    try {
+      const res = await axios.get(`/api/mahasiswa/sempro/${semproId}/dokumen/${doc.id}/preview`);
+      if (res.data?.status === "success" && res.data?.data) {
+        setDocxPreviewData(res.data.data as DocxPreviewPayload);
+      } else {
+        setDocxPreviewError("Pratinjau DOCX tidak tersedia.");
+      }
+    } catch (err) {
+      setDocxPreviewError(
+        extractSemproApiErrorMessage(err, "Gagal memuat pratinjau dokumen DOCX. Silakan unduh berkas asli.")
+      );
+    } finally {
+      setDocxPreviewLoading(false);
     }
   };
 
@@ -455,6 +528,10 @@ export default function SemproMahasiswaPage() {
                         </p>
                       )}
                     </div>
+                  ) : activeSempro.status_pendaftaran === "BERKAS_DISETUJUI" ? (
+                    <p className="text-xs text-indigo-700 font-medium">
+                      Berkas persyaratan Anda telah disetujui Administrator. Jadwal ujian dan dosen penguji sedang disiapkan pada tahap penjadwalan.
+                    </p>
                   ) : (
                     <p className="text-xs text-slate-500">
                       Jadwal resmi akan ditetapkan oleh Administrator setelah seluruh 9 berkas dinyatakan terverifikasi.
@@ -491,10 +568,19 @@ export default function SemproMahasiswaPage() {
                   {slots.map((slot) => {
                     const doc = currentDocMap[slot.kode];
                     const docMeta = doc ? DOKUMEN_STATUS_META[doc.status_dokumen] : null;
+                    const needsAttention =
+                      doc?.status_dokumen === "PERLU_PERBAIKAN" || doc?.status_dokumen === "DITOLAK";
+                    const isVerifiedDoc = doc?.status_dokumen === "TERVERIFIKASI";
                     return (
                       <div
                         key={slot.kode}
-                        className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/60 flex flex-col justify-between gap-2"
+                        className={`p-3.5 rounded-2xl border flex flex-col justify-between gap-2 ${
+                          needsAttention
+                            ? "border-rose-300 bg-rose-50/60"
+                            : isVerifiedDoc
+                              ? "border-emerald-200 bg-emerald-50/40"
+                              : "border-slate-200 bg-slate-50/60"
+                        }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div>
@@ -530,10 +616,10 @@ export default function SemproMahasiswaPage() {
 
                         {doc && (
                           <div className="flex items-center gap-2 pt-1">
-                            {doc.file_ext === "pdf" && (
+                            {(doc.file_ext === "pdf" || doc.file_ext === "docx") && (
                               <button
                                 type="button"
-                                onClick={() => handleDownloadOwnDoc(activeSempro.id_sempro, doc, true)}
+                                onClick={() => handlePreviewOwnDoc(activeSempro.id_sempro, slot.nama, doc)}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
                               >
                                 <ExternalLink className="w-3 h-3" /> Pratinjau
@@ -592,13 +678,14 @@ export default function SemproMahasiswaPage() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {slots.map((slot) => {
+                {(isRevisionMode ? slotsNeedingRevision : slots).map((slot) => {
                   const existing = currentDocMap[slot.kode];
                   const mustUploadRevision =
                     isRevisionMode &&
                     (!existing ||
                       existing.status_dokumen === "PERLU_PERBAIKAN" ||
                       existing.status_dokumen === "DITOLAK");
+                  const existingMeta = existing ? DOKUMEN_STATUS_META[existing.status_dokumen] : null;
                   const chosenFile = selectedFiles[slot.kode];
                   const acceptExt = slot.mimes.map((m) => `.${m}`).join(",");
 
@@ -621,65 +708,36 @@ export default function SemproMahasiswaPage() {
                           </label>
                           <p className="text-[11px] text-slate-500 mt-0.5">{slot.aturan}</p>
                         </div>
-                        {chosenFile ? (
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold shrink-0">
-                            Siap
-                          </span>
-                        ) : mustUploadRevision ? (
-                          <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-bold shrink-0">
-                            Wajib Revisi
-                          </span>
-                        ) : isRevisionMode && existing?.status_dokumen === "TERVERIFIKASI" ? (
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold shrink-0">
-                            Sudah Terverifikasi
-                          </span>
-                        ) : null}
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isRevisionMode && existingMeta && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${existingMeta.badgeClass}`}
+                            >
+                              {existingMeta.label}
+                            </span>
+                          )}
+                          {chosenFile ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                              Siap
+                            </span>
+                          ) : mustUploadRevision ? (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-bold">
+                              Wajib Revisi
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
 
-                      {slot.kode === "sertifikat_ukbi_nheat" && slot.alternatif && (
-                        <div className="flex flex-wrap gap-2">
-                          {slot.alternatif.map((opt) => (
-                            <label
-                              key={opt.kode}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-200 bg-white text-[11px] cursor-pointer"
-                            >
-                              <input
-                                type="radio"
-                                name="jenis_ukbi_nheat"
-                                value={opt.kode}
-                                checked={jenisUkbiNheat === opt.kode}
-                                onChange={(ev) => setJenisUkbiNheat(ev.target.value)}
-                              />
-                              <span>{opt.label}</span>
-                            </label>
-                          ))}
-                        </div>
-                      )}
-
-                      {slot.kode === "sertifikat_opdik_orientasi_pkkmb" && slot.alternatif && (
-                        <div className="flex flex-wrap gap-2">
-                          {slot.alternatif.map((opt) => (
-                            <label
-                              key={opt.kode}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-200 bg-white text-[11px] cursor-pointer"
-                            >
-                              <input
-                                type="radio"
-                                name="jenis_opdik_orientasi_pkkmb"
-                                value={opt.kode}
-                                checked={jenisOpdikOrientasiPkkmb === opt.kode}
-                                onChange={(ev) => setJenisOpdikOrientasiPkkmb(ev.target.value)}
-                              />
-                              <span>{opt.label}</span>
-                            </label>
-                          ))}
-                        </div>
+                      {isRevisionMode && existing?.catatan_admin && (
+                        <p className="text-[11px] text-rose-700 bg-white px-2.5 py-1.5 rounded-xl border border-rose-200">
+                          Catatan Admin: {existing.catatan_admin}
+                        </p>
                       )}
 
                       <input
                         type="file"
                         accept={acceptExt}
-                        onChange={(ev) => handleFileChange(slot.kode, ev.target.files?.[0] ?? null)}
+                        onChange={(ev) => handleFileChange(slot, ev.target.files?.[0] ?? null, ev.currentTarget)}
                         className="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-emerald-50 file:text-emerald-700 hover:file:bg-emerald-100"
                       />
                       {chosenFile && (
@@ -691,6 +749,12 @@ export default function SemproMahasiswaPage() {
                   );
                 })}
               </div>
+
+              {isRevisionMode && slotsNeedingRevision.length === 0 && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                  Belum ada dokumen yang ditandai Perlu Perbaikan atau Ditolak oleh Administrator. Periksa catatan Administrator di atas atau hubungi Admin Program Studi.
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -761,6 +825,20 @@ export default function SemproMahasiswaPage() {
           )}
         </>
       )}
+
+      <DocxPreviewModal
+        open={docxPreviewOpen}
+        loading={docxPreviewLoading}
+        error={docxPreviewError}
+        title={docxPreviewTitle}
+        data={docxPreviewData}
+        onClose={() => setDocxPreviewOpen(false)}
+        onDownloadOriginal={
+          docxPreviewTarget
+            ? () => handleDownloadOwnDoc(docxPreviewTarget.semproId, docxPreviewTarget.doc, false)
+            : undefined
+        }
+      />
     </div>
   );
 }

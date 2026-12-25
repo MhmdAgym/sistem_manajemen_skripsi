@@ -29,13 +29,25 @@ import {
   type SemproDosenSummary,
   type SemproItem,
 } from "@/components/sempro/sempro-types";
+import { DocxPreviewModal, type DocxPreviewPayload } from "@/components/sempro/DocxPreviewModal";
 
 export default function ManajemenSemproPage() {
   const [items, setItems] = useState<SemproItem[]>([]);
   const [dosenOptions, setDosenOptions] = useState<SemproDosenSummary[]>([]);
+  const [fakultasProdiMap, setFakultasProdiMap] = useState<Record<string, string[]>>({});
   const [loading, setLoading] = useState<boolean>(true);
+  const [activeTab, setActiveTab] = useState<"verifikasi" | "penjadwalan">("verifikasi");
   const [filterStatus, setFilterStatus] = useState<string>("all");
+  const [filterFakultas, setFilterFakultas] = useState<string>("all");
+  const [filterProdi, setFilterProdi] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
+
+  const [docxPreviewOpen, setDocxPreviewOpen] = useState<boolean>(false);
+  const [docxPreviewLoading, setDocxPreviewLoading] = useState<boolean>(false);
+  const [docxPreviewError, setDocxPreviewError] = useState<string | null>(null);
+  const [docxPreviewTitle, setDocxPreviewTitle] = useState<string>("");
+  const [docxPreviewData, setDocxPreviewData] = useState<DocxPreviewPayload | null>(null);
+  const [docxPreviewTarget, setDocxPreviewTarget] = useState<{ semproId: number; doc: SemproDokumenItem } | null>(null);
 
   const [feedbackSuccess, setFeedbackSuccess] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
@@ -69,13 +81,20 @@ export default function ManajemenSemproPage() {
       setLoading(true);
       setFeedbackError(null);
       const params: Record<string, string> = {};
-      if (filterStatus !== "all") params.status = filterStatus;
+      if (filterFakultas !== "all") params.fakultas = filterFakultas;
+      if (filterProdi !== "all") params.prodi = filterProdi;
       if (searchQuery.trim()) params.search = searchQuery.trim();
 
       const res = await axios.get("/api/admin/sempro", { params });
       if (res.data?.status === "success" && res.data?.data) {
         setItems(Array.isArray(res.data.data.items) ? res.data.data.items : []);
         setDosenOptions(Array.isArray(res.data.data.dosen_options) ? res.data.data.dosen_options : []);
+        if (
+          res.data.data.fakultas_prodi_options &&
+          typeof res.data.data.fakultas_prodi_options === "object"
+        ) {
+          setFakultasProdiMap(res.data.data.fakultas_prodi_options as Record<string, string[]>);
+        }
       } else {
         setItems([]);
       }
@@ -84,7 +103,43 @@ export default function ManajemenSemproPage() {
     } finally {
       setLoading(false);
     }
-  }, [filterStatus, searchQuery]);
+  }, [filterFakultas, filterProdi, searchQuery]);
+
+  const verificationItems = useMemo(
+    () =>
+      items.filter((it) =>
+        ["MENUNGGU_VERIFIKASI", "REVISI_BERKAS", "DITOLAK"].includes(it.status_pendaftaran)
+      ),
+    [items]
+  );
+
+  const schedulingItems = useMemo(
+    () =>
+      items.filter((it) =>
+        ["BERKAS_DISETUJUI", "TERJADWAL", "SELESAI"].includes(it.status_pendaftaran)
+      ),
+    [items]
+  );
+
+  const readyToScheduleCount = useMemo(
+    () => items.filter((it) => it.status_pendaftaran === "BERKAS_DISETUJUI").length,
+    [items]
+  );
+
+  const displayedItems = useMemo(() => {
+    const base = activeTab === "verifikasi" ? verificationItems : schedulingItems;
+    if (filterStatus === "all") return base;
+    return base.filter((it) => it.status_pendaftaran === filterStatus);
+  }, [activeTab, filterStatus, verificationItems, schedulingItems]);
+
+  const fakultasList = useMemo(() => Object.keys(fakultasProdiMap), [fakultasProdiMap]);
+
+  const prodiList = useMemo(() => {
+    if (filterFakultas !== "all") {
+      return fakultasProdiMap[filterFakultas] ?? [];
+    }
+    return Object.values(fakultasProdiMap).flat();
+  }, [fakultasProdiMap, filterFakultas]);
 
   useEffect(() => {
     fetchQueue();
@@ -156,7 +211,7 @@ export default function ManajemenSemproPage() {
 
     const hasPending = itemsPayload.some((it) => it.status_dokumen === "MENUNGGU_PEMERIKSAAN");
     if (hasPending) {
-      setFeedbackError("Pilih hasil pemeriksaan (Terverifikasi / Perlu Perbaikan / Ditolak) untuk setiap dokumen sebelum menyimpan.");
+      setFeedbackError("Pilih hasil pemeriksaan (Terverifikasi / Ditolak) untuk setiap dokumen sebelum menyimpan.");
       return;
     }
 
@@ -224,12 +279,67 @@ export default function ManajemenSemproPage() {
     return true;
   };
 
-  const handleDecision = async (aksi: "MINTA_REVISI" | "TOLAK" | "SETUJUI_DAN_JADWALKAN") => {
+  const collectCheckedDocumentItems = (): Array<{
+    slot_kode: string;
+    status_dokumen: SemproDokumenStatus;
+    catatan_admin: string | null;
+  }> => {
+    if (!detail) return [];
+    const items: Array<{
+      slot_kode: string;
+      status_dokumen: SemproDokumenStatus;
+      catatan_admin: string | null;
+    }> = [];
+    for (const doc of detail.sempro.dokumen_terkini ?? []) {
+      const state = docChecks[doc.slot_kode];
+      const status = state?.status_dokumen ?? doc.status_dokumen;
+      if (status !== "MENUNGGU_PEMERIKSAAN") {
+        items.push({
+          slot_kode: doc.slot_kode,
+          status_dokumen: status,
+          catatan_admin: state?.catatan_admin?.trim() || null,
+        });
+      }
+    }
+    return items;
+  };
+
+  const handleDecision = async (
+    aksi: "MINTA_REVISI" | "TOLAK" | "SETUJUI_BERKAS" | "SETUJUI_DAN_JADWALKAN"
+  ) => {
     if (!detail) return;
 
     if ((aksi === "MINTA_REVISI" || aksi === "TOLAK") && !catatanKeputusan.trim()) {
       setFeedbackError("Catatan wajib diisi untuk meminta revisi atau menolak pendaftaran.");
       return;
+    }
+
+    const checkedDocItems = collectCheckedDocumentItems();
+    if (aksi === "MINTA_REVISI") {
+      const hasRevisionOrRejected = checkedDocItems.some(
+        (it) => it.status_dokumen === "PERLU_PERBAIKAN" || it.status_dokumen === "DITOLAK"
+      );
+      if (!hasRevisionOrRejected) {
+        setFeedbackError(
+          "Tandai minimal satu dokumen sebagai Ditolak beserta catatannya sebelum mengembalikan untuk revisi."
+        );
+        return;
+      }
+    }
+
+    if (aksi === "SETUJUI_BERKAS") {
+      const docs = detail.sempro.dokumen_terkini ?? [];
+      const hasUnverified =
+        docs.length < 9 ||
+        docs.some(
+          (doc) => (docChecks[doc.slot_kode]?.status_dokumen ?? doc.status_dokumen) !== "TERVERIFIKASI"
+        );
+      if (hasUnverified) {
+        setFeedbackError(
+          "Pastikan seluruh 9 dokumen persyaratan berstatus Terverifikasi sebelum menyetujui berkas."
+        );
+        return;
+      }
     }
 
     if (aksi === "SETUJUI_DAN_JADWALKAN" && !validateScheduleAndExaminersInput()) {
@@ -245,6 +355,9 @@ export default function ManajemenSemproPage() {
         aksi,
         catatan_admin: catatanKeputusan.trim() || null,
       };
+      if (checkedDocItems.length > 0) {
+        payload.items = checkedDocItems;
+      }
       if (aksi === "SETUJUI_DAN_JADWALKAN") {
         payload.tanggal_sempro = tanggalSempro;
         payload.waktu_sempro = waktuSempro.trim();
@@ -342,6 +455,37 @@ export default function ManajemenSemproPage() {
       setTimeout(() => window.URL.revokeObjectURL(url), 10_000);
     } catch (err) {
       setFeedbackError(extractSemproApiErrorMessage(err, "Gagal mengakses berkas dokumen mahasiswa."));
+    }
+  };
+
+  const handlePreviewAdminDoc = async (semproId: number, slotName: string, doc: SemproDokumenItem) => {
+    if (doc.file_ext === "pdf") {
+      await handleDownloadAdminDoc(semproId, doc, true);
+      return;
+    }
+
+    if (doc.file_ext !== "docx") return;
+
+    setDocxPreviewOpen(true);
+    setDocxPreviewLoading(true);
+    setDocxPreviewError(null);
+    setDocxPreviewData(null);
+    setDocxPreviewTitle(slotName);
+    setDocxPreviewTarget({ semproId, doc });
+
+    try {
+      const res = await axios.get(`/api/admin/sempro/${semproId}/dokumen/${doc.id}/preview`);
+      if (res.data?.status === "success" && res.data?.data) {
+        setDocxPreviewData(res.data.data as DocxPreviewPayload);
+      } else {
+        setDocxPreviewError("Pratinjau DOCX tidak tersedia.");
+      }
+    } catch (err) {
+      setDocxPreviewError(
+        extractSemproApiErrorMessage(err, "Gagal memuat pratinjau dokumen DOCX. Silakan unduh berkas asli.")
+      );
+    } finally {
+      setDocxPreviewLoading(false);
     }
   };
 
@@ -474,29 +618,140 @@ export default function ManajemenSemproPage() {
         </div>
       )}
 
-      <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm space-y-4">
-        <div className="flex flex-col md:flex-row gap-3 justify-between">
-          <div className="relative flex-1">
+      <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm space-y-5">
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 pb-4">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("verifikasi");
+              setFilterStatus("all");
+            }}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-bold transition ${
+              activeTab === "verifikasi"
+                ? "bg-emerald-600 text-white shadow-sm"
+                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+            }`}
+          >
+            <FileText className="w-4 h-4" />
+            <span>Verifikasi Berkas Persyaratan</span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                activeTab === "verifikasi"
+                  ? "bg-white/20 text-white"
+                  : "bg-white text-slate-700"
+              }`}
+            >
+              {verificationItems.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("penjadwalan");
+              setFilterStatus("all");
+            }}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-bold transition ${
+              activeTab === "penjadwalan"
+                ? "bg-emerald-600 text-white shadow-sm"
+                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+            }`}
+          >
+            <Calendar className="w-4 h-4" />
+            <span>Penjadwalan & Penetapan Penguji</span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                activeTab === "penjadwalan"
+                  ? "bg-white/20 text-white"
+                  : "bg-white text-slate-700"
+              }`}
+            >
+              {schedulingItems.length}
+            </span>
+            {readyToScheduleCount > 0 && (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                  activeTab === "penjadwalan"
+                    ? "bg-amber-300 text-slate-900"
+                    : "bg-indigo-100 text-indigo-800"
+                }`}
+              >
+                {readyToScheduleCount} Siap Dijadwalkan
+              </span>
+            )}
+          </button>
+        </div>
+
+        <p className="text-[11px] text-slate-500">
+          {activeTab === "verifikasi"
+            ? "Fokus pemeriksaan 9 dokumen persyaratan Sempro. Setelah seluruh dokumen terverifikasi, setujui berkas agar pendaftaran masuk ke halaman Penjadwalan & Penetapan Penguji."
+            : "Halaman terpisah untuk menjadwalkan tanggal, waktu, ruangan, menetapkan 2 dosen penguji independen, mengoreksi jadwal, dan mencatat hasil akhir Sempro."}
+        </p>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+          <div className="relative md:col-span-5">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Cari nama mahasiswa, NIM, atau judul skripsi..."
+              placeholder="Cari nama, NIM, judul skripsi, prodi, atau fakultas..."
               className="w-full pl-10 pr-4 py-2 text-xs border border-slate-200 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-500"
             />
           </div>
           <select
+            value={filterFakultas}
+            onChange={(e) => {
+              const nextFak = e.target.value;
+              setFilterFakultas(nextFak);
+              if (nextFak !== "all") {
+                const allowed = fakultasProdiMap[nextFak] ?? [];
+                if (filterProdi !== "all" && !allowed.includes(filterProdi)) {
+                  setFilterProdi("all");
+                }
+              }
+            }}
+            className="md:col-span-3 px-3 py-2 text-xs border border-slate-200 rounded-2xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          >
+            <option value="all">Semua Fakultas</option>
+            {fakultasList.map((fak) => (
+              <option key={fak} value={fak}>
+                {fak}
+              </option>
+            ))}
+          </select>
+          <select
+            value={filterProdi}
+            onChange={(e) => setFilterProdi(e.target.value)}
+            className="md:col-span-2 px-3 py-2 text-xs border border-slate-200 rounded-2xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          >
+            <option value="all">Semua Prodi</option>
+            {prodiList.map((prodi) => (
+              <option key={prodi} value={prodi}>
+                {prodi}
+              </option>
+            ))}
+          </select>
+          <select
             value={filterStatus}
             onChange={(e) => setFilterStatus(e.target.value)}
-            className="px-3 py-2 text-xs border border-slate-200 rounded-2xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            className="md:col-span-2 px-3 py-2 text-xs border border-slate-200 rounded-2xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
           >
-            <option value="all">Semua Status Pendaftaran</option>
-            <option value="MENUNGGU_VERIFIKASI">Menunggu Verifikasi</option>
-            <option value="REVISI_BERKAS">Perlu Revisi Berkas</option>
-            <option value="TERJADWAL">Disetujui & Terjadwal</option>
-            <option value="SELESAI">Selesai</option>
-            <option value="DITOLAK">Ditolak</option>
+            {activeTab === "verifikasi" ? (
+              <>
+                <option value="all">Semua Status Verifikasi</option>
+                <option value="MENUNGGU_VERIFIKASI">Menunggu Verifikasi</option>
+                <option value="REVISI_BERKAS">Perlu Revisi Berkas</option>
+                <option value="DITOLAK">Ditolak</option>
+              </>
+            ) : (
+              <>
+                <option value="all">Semua Status Penjadwalan</option>
+                <option value="BERKAS_DISETUJUI">Berkas Disetujui (Menunggu Jadwal)</option>
+                <option value="TERJADWAL">Disetujui & Terjadwal</option>
+                <option value="SELESAI">Selesai</option>
+              </>
+            )}
           </select>
         </div>
 
@@ -504,13 +759,15 @@ export default function ManajemenSemproPage() {
           <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500">
             <Loader2 className="w-4 h-4 animate-spin text-emerald-600" /> Memuat antrean Sempro...
           </div>
-        ) : items.length === 0 ? (
+        ) : displayedItems.length === 0 ? (
           <div className="py-10 text-center text-xs text-slate-500">
-            Belum ada pendaftaran Seminar Proposal yang cocok dengan filter saat ini.
+            {activeTab === "verifikasi"
+              ? "Tidak ada pendaftaran pada antrean verifikasi berkas yang cocok dengan filter saat ini."
+              : "Tidak ada pendaftaran pada antrean penjadwalan & penguji yang cocok dengan filter saat ini."}
           </div>
         ) : (
           <div className="space-y-3">
-            {items.map((item) => {
+            {displayedItems.map((item) => {
               const meta = PENDAFTARAN_STATUS_META[item.status_pendaftaran];
               const mhs = item.skripsi?.mahasiswa;
               const docsCount = item.dokumen_terkini?.length ?? 0;
@@ -518,92 +775,7 @@ export default function ManajemenSemproPage() {
                 (d) => d.status_dokumen === "TERVERIFIKASI"
               ).length;
 
-              const renderScheduleAndExaminersFields = () => (
-    <>
-      <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Tanggal Sempro
-          </label>
-          <input
-            type="date"
-            value={tanggalSempro}
-            onChange={(e) => setTanggalSempro(e.target.value)}
-            className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Jam / Waktu
-          </label>
-          <input
-            type="text"
-            value={waktuSempro}
-            onChange={(e) => setWaktuSempro(e.target.value)}
-            placeholder="09:00 WIB"
-            className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Ruangan
-          </label>
-          <input
-            type="text"
-            value={ruangan}
-            onChange={(e) => setRuangan(e.target.value)}
-            placeholder="Ruang Sidang 1"
-            className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Dosen Penguji 1
-          </label>
-          <select
-            value={penguji1Id}
-            onChange={(e) => setPenguji1Id(e.target.value)}
-            className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          >
-            <option value="">-- Pilih Penguji 1 --</option>
-            {penguji1Options.map((d) => (
-              <option key={d.id_dosen} value={String(d.id_dosen)}>
-                {d.nama_dosen}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Dosen Penguji 2
-          </label>
-          <select
-            value={penguji2Id}
-            onChange={(e) => setPenguji2Id(e.target.value)}
-            className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          >
-            <option value="">-- Pilih Penguji 2 --</option>
-            {penguji2Options.map((d) => (
-              <option key={d.id_dosen} value={String(d.id_dosen)}>
-                {d.nama_dosen}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      <p className="text-[11px] text-slate-600">
-        Dosen Pembimbing Proposal aktif dikecualikan otomatis dari pilihan penguji, dan Penguji 1 serta Penguji 2 harus berbeda.
-        {eligibleExaminerOptions.length < 2 && (
-          <span className="text-rose-700 font-semibold ml-1">
-            Minimal 2 dosen penguji independen dibutuhkan untuk penjadwalan.
-          </span>
-        )}
-      </p>
-    </>
-  );
-
-  return (
+              return (
                 <div
                   key={item.id_sempro}
                   className="p-4 rounded-2xl border border-slate-200 hover:border-emerald-200 bg-slate-50/50 flex flex-col md:flex-row md:items-center justify-between gap-4"
@@ -621,6 +793,11 @@ export default function ManajemenSemproPage() {
                       </span>
                     </div>
                     <p className="text-xs text-slate-600">{item.skripsi?.judul ?? "-"}</p>
+                    {(mhs?.prodi || mhs?.fakultas) && (
+                      <p className="text-[11px] text-slate-500">
+                        {[mhs?.prodi, mhs?.fakultas].filter(Boolean).join(" • ")}
+                      </p>
+                    )}
                     <p className="text-[11px] text-slate-500">
                       Diajukan {formatTanggalIndonesia(item.diajukan_at ?? item.created_at)}
                       {item.tanggal_sempro
@@ -634,7 +811,12 @@ export default function ManajemenSemproPage() {
                     onClick={() => handleOpenDetail(item.id_sempro)}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0"
                   >
-                    <Eye className="w-3.5 h-3.5" /> Periksa & Kelola
+                    <Eye className="w-3.5 h-3.5" />{" "}
+                    {item.status_pendaftaran === "BERKAS_DISETUJUI"
+                      ? "Jadwalkan & Tetapkan Penguji"
+                      : activeTab === "penjadwalan"
+                      ? "Detail, Koreksi & Hasil"
+                      : "Periksa Berkas & Verifikasi"}
                   </button>
                 </div>
               );
@@ -757,92 +939,7 @@ export default function ManajemenSemproPage() {
                       const docState = docChecks[slot.kode];
                       const badge = doc ? DOKUMEN_STATUS_META[doc.status_dokumen] : null;
 
-                      const renderScheduleAndExaminersFields = () => (
-    <>
-      <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Tanggal Sempro
-          </label>
-          <input
-            type="date"
-            value={tanggalSempro}
-            onChange={(e) => setTanggalSempro(e.target.value)}
-            className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Jam / Waktu
-          </label>
-          <input
-            type="text"
-            value={waktuSempro}
-            onChange={(e) => setWaktuSempro(e.target.value)}
-            placeholder="09:00 WIB"
-            className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Ruangan
-          </label>
-          <input
-            type="text"
-            value={ruangan}
-            onChange={(e) => setRuangan(e.target.value)}
-            placeholder="Ruang Sidang 1"
-            className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Dosen Penguji 1
-          </label>
-          <select
-            value={penguji1Id}
-            onChange={(e) => setPenguji1Id(e.target.value)}
-            className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          >
-            <option value="">-- Pilih Penguji 1 --</option>
-            {penguji1Options.map((d) => (
-              <option key={d.id_dosen} value={String(d.id_dosen)}>
-                {d.nama_dosen}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-            Dosen Penguji 2
-          </label>
-          <select
-            value={penguji2Id}
-            onChange={(e) => setPenguji2Id(e.target.value)}
-            className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-xl bg-white"
-          >
-            <option value="">-- Pilih Penguji 2 --</option>
-            {penguji2Options.map((d) => (
-              <option key={d.id_dosen} value={String(d.id_dosen)}>
-                {d.nama_dosen}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      <p className="text-[11px] text-slate-600">
-        Dosen Pembimbing Proposal aktif dikecualikan otomatis dari pilihan penguji, dan Penguji 1 serta Penguji 2 harus berbeda.
-        {eligibleExaminerOptions.length < 2 && (
-          <span className="text-rose-700 font-semibold ml-1">
-            Minimal 2 dosen penguji independen dibutuhkan untuk penjadwalan.
-          </span>
-        )}
-      </p>
-    </>
-  );
-
-  return (
+                      return (
                         <div
                           key={slot.kode}
                           className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 space-y-2"
@@ -870,10 +967,10 @@ export default function ManajemenSemproPage() {
                                   {badge.label}
                                 </span>
                               )}
-                              {doc && doc.file_ext === "pdf" && (
+                              {doc && (doc.file_ext === "pdf" || doc.file_ext === "docx") && (
                                 <button
                                   type="button"
-                                  onClick={() => handleDownloadAdminDoc(detail.sempro.id_sempro, doc, true)}
+                                  onClick={() => handlePreviewAdminDoc(detail.sempro.id_sempro, slot.nama, doc)}
                                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl border border-slate-200 bg-white text-[11px] font-semibold hover:bg-slate-100"
                                 >
                                   <ExternalLink className="w-3 h-3" /> Pratinjau
@@ -909,9 +1006,17 @@ export default function ManajemenSemproPage() {
                                   }
                                   className="px-3 py-1.5 text-xs border border-slate-200 rounded-xl bg-white"
                                 >
-                                  <option value="MENUNGGU_PEMERIKSAAN">Menunggu Pemeriksaan</option>
+                                  {(docState?.status_dokumen ?? doc.status_dokumen) === "MENUNGGU_PEMERIKSAAN" && (
+                                    <option value="MENUNGGU_PEMERIKSAAN" disabled>
+                                      -- Pilih Status --
+                                    </option>
+                                  )}
+                                  {(docState?.status_dokumen ?? doc.status_dokumen) === "PERLU_PERBAIKAN" && (
+                                    <option value="PERLU_PERBAIKAN" disabled>
+                                      Perlu Perbaikan (Lama)
+                                    </option>
+                                  )}
                                   <option value="TERVERIFIKASI">Terverifikasi</option>
-                                  <option value="PERLU_PERBAIKAN">Perlu Perbaikan</option>
                                   <option value="DITOLAK">Ditolak</option>
                                 </select>
                                 <input
@@ -937,39 +1042,39 @@ export default function ManajemenSemproPage() {
                   </div>
                 </div>
 
-                {/* Keputusan Verifikasi & Penjadwalan / Penetapan Penguji */}
+                {/* Keputusan Verifikasi Berkas Persyaratan (Terpisah dari Penjadwalan) */}
                 {["MENUNGGU_VERIFIKASI", "REVISI_BERKAS"].includes(detail.sempro.status_pendaftaran) && (
                   <div className="p-5 rounded-2xl border border-emerald-200 bg-emerald-50/30 space-y-4">
                     <h3 className="text-xs font-bold uppercase tracking-wide text-emerald-800 flex items-center gap-2">
-                      <Calendar className="w-4 h-4" /> Keputusan Pendaftaran, Penjadwalan, & Penetapan Penguji
+                      <ShieldCheck className="w-4 h-4" /> Keputusan Verifikasi Berkas Persyaratan
                     </h3>
+
+                    <p className="text-[11px] text-slate-600">
+                      Jika seluruh 9 dokumen persyaratan sudah terverifikasi, setujui berkas terlebih dahulu. Penjadwalan tanggal, waktu, ruangan, dan dosen penguji dilakukan secara terpisah di halaman <span className="font-semibold">Penjadwalan &amp; Penetapan Penguji</span>.
+                    </p>
 
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Catatan Keputusan Admin (Wajib untuk Revisi/Tolak)
+                        Catatan Keputusan Admin (Wajib untuk Revisi/Tolak, Opsional saat Setujui Berkas)
                       </label>
                       <textarea
                         rows={2}
                         value={catatanKeputusan}
                         onChange={(e) => setCatatanKeputusan(e.target.value)}
-                        placeholder="Tuliskan alasan perbaikan atau keterangan jadwal..."
+                        placeholder="Tuliskan alasan perbaikan, penolakan, atau catatan persetujuan berkas..."
                         className="w-full p-2.5 text-xs border border-slate-200 rounded-xl bg-white"
                       />
                     </div>
 
-                    {detail.sempro.status_pendaftaran === "MENUNGGU_VERIFIKASI" && renderScheduleAndExaminersFields()}
-
                     <div className="flex flex-wrap gap-2">
-                      {detail.sempro.status_pendaftaran === "MENUNGGU_VERIFIKASI" && (
-                        <button
-                          type="button"
-                          onClick={() => handleDecision("SETUJUI_DAN_JADWALKAN")}
-                          disabled={submittingDecision}
-                          className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50"
-                        >
-                          Setujui Berkas, Jadwalkan & Tetapkan Penguji
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleDecision("SETUJUI_BERKAS")}
+                        disabled={submittingDecision}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50"
+                      >
+                        Setujui Berkas (Lanjut ke Penjadwalan)
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleDecision("MINTA_REVISI")}
@@ -985,6 +1090,61 @@ export default function ManajemenSemproPage() {
                         className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50"
                       >
                         Tolak Pendaftaran
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Penjadwalan & Penetapan Penguji (untuk BERKAS_DISETUJUI) */}
+                {detail.sempro.status_pendaftaran === "BERKAS_DISETUJUI" && (
+                  <div className="p-5 rounded-2xl border border-indigo-200 bg-indigo-50/40 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-xs font-bold uppercase tracking-wide text-indigo-900 flex items-center gap-2">
+                        <Calendar className="w-4 h-4" /> Penjadwalan & Penetapan Dosen Penguji
+                      </h3>
+                      <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold">
+                        9 Berkas Terverifikasi & Disetujui
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] text-slate-600">
+                      Berkas persyaratan sudah disetujui. Anda dapat menetapkan jadwal dan 2 dosen penguji sekarang, atau menutup jendela ini dan menjadwalkannya nanti melalui tab <span className="font-semibold">Penjadwalan &amp; Penetapan Penguji</span>.
+                    </p>
+
+                    {renderScheduleAndExaminersFields()}
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Catatan Penjadwalan (Opsional)
+                      </label>
+                      <input
+                        type="text"
+                        value={catatanKeputusan}
+                        onChange={(e) => setCatatanKeputusan(e.target.value)}
+                        placeholder="Tuliskan keterangan tambahan terkait jadwal atau ruang..."
+                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleUpdateScheduleAndExaminers}
+                        disabled={submittingDecision}
+                        className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-50"
+                      >
+                        {submittingDecision ? "Menyimpan..." : "Tetapkan Jadwal & Penguji"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetail(null);
+                          setActiveTab("penjadwalan");
+                          setFilterStatus("all");
+                        }}
+                        className="px-4 py-2 rounded-xl border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 text-xs font-bold"
+                      >
+                        Jadwalkan Nanti (Pindah ke Halaman Penjadwalan)
                       </button>
                     </div>
                   </div>
@@ -1102,6 +1262,20 @@ export default function ManajemenSemproPage() {
           </div>
         </div>
       )}
+
+      <DocxPreviewModal
+        open={docxPreviewOpen}
+        loading={docxPreviewLoading}
+        error={docxPreviewError}
+        title={docxPreviewTitle}
+        data={docxPreviewData}
+        onClose={() => setDocxPreviewOpen(false)}
+        onDownloadOriginal={
+          docxPreviewTarget
+            ? () => handleDownloadAdminDoc(docxPreviewTarget.semproId, docxPreviewTarget.doc, false)
+            : undefined
+        }
+      />
     </div>
   );
 }

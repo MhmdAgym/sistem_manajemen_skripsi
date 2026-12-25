@@ -46,14 +46,20 @@ class SemproController extends Controller
                 return response()->json(['message' => 'Profil dosen tidak ditemukan.'], 404);
             }
 
-            // Dosen melihat sempro di mana mereka menjadi penguji atau pembimbing skripsi terkait
+            // Dosen melihat sempro di mana mereka menjadi penguji atau pembimbing aktif/legacy skripsi terkait
             $sempro = Sempro::with(['skripsi.mahasiswa', 'pengujiSempro.dosen'])
                 ->where(function ($query) use ($dosen) {
                     $query->whereHas('pengujiSempro', function ($q) use ($dosen) {
                         $q->where('id_dosen', $dosen->id_dosen);
-                    })->orWhereHas('skripsi.dosenPembimbing', function ($q) use ($dosen) {
-                        $q->where('id_dosen', $dosen->id_dosen);
+                    })->orWhereHas('skripsi.penugasanPembimbingAktif', function ($q) use ($dosen) {
+                        $q->where('dosen_id', $dosen->id_dosen);
                     });
+
+                    if (\Illuminate\Support\Facades\Schema::hasTable('dosen_pembimbing')) {
+                        $query->orWhereHas('skripsi.dosenPembimbing', function ($q) use ($dosen) {
+                            $q->where('id_dosen', $dosen->id_dosen);
+                        });
+                    }
                 })
                 ->get();
 

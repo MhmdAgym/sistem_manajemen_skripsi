@@ -30,6 +30,7 @@ use App\Http\Controllers\Admin\SkSkripsiDokumenAdminController;
 use App\Http\Controllers\Admin\PenugasanPembimbingAdminController;
 use App\Http\Controllers\Admin\PenggantianPembimbingAdminController;
 use App\Http\Controllers\Admin\SemproAdminController;
+use App\Http\Controllers\Dosen\JadwalSidangDosenController;
 use App\Http\Controllers\Api\Bchat\BchatDeviceController;
 use App\Http\Controllers\Api\Bchat\BchatPairingController;
 use App\Http\Controllers\Api\Bchat\BchatTrustBootstrapController;
@@ -248,12 +249,16 @@ Route::middleware(['auth:sanctum', 'role:mahasiswa'])->group(function () {
     Route::post('/mahasiswa/sempro', [SemproPendaftaranMahasiswaController::class, 'store']);
     Route::post('/mahasiswa/sempro/{id}/revisi', [SemproPendaftaranMahasiswaController::class, 'revisi']);
     Route::get('/mahasiswa/sempro/{id}/dokumen/{dokumenId}/download', [SemproPendaftaranMahasiswaController::class, 'downloadDokumen']);
+    Route::get('/mahasiswa/sempro/{id}/dokumen/{dokumenId}/preview', [SemproPendaftaranMahasiswaController::class, 'previewDokumen']);
 });
 
-// [DOSEN PA] Lihat daftar & verifikasi pengajuan
+// [DOSEN PA & JADWAL SIDANG] Lihat daftar & verifikasi pengajuan serta agenda penguji/pembimbing
 Route::middleware(['auth:sanctum', 'role:dosen'])->group(function () {
     Route::get('/dosen/pengajuan-judul', [PengajuanJudulController::class, 'daftarVerifikasiDosen']);
     Route::patch('/dosen/pengajuan-judul/{id}/verifikasi', [PengajuanJudulController::class, 'verifikasiDosen']);
+    Route::get('/dosen/jadwal-sidang', [JadwalSidangDosenController::class, 'index']);
+    Route::get('/dosen/sempro/{id}/proposal/download', [JadwalSidangDosenController::class, 'downloadProposal']);
+    Route::get('/dosen/sempro/{id}/proposal/preview', [JadwalSidangDosenController::class, 'previewProposal']);
 });
 
 // [KAPRODI] Antrean & persetujuan judul program studi
@@ -316,6 +321,7 @@ Route::middleware(['auth:sanctum', 'admin'])->group(function () {
     Route::patch('/admin/sempro/{id}/jadwal-penguji', [SemproAdminController::class, 'perbaruiJadwalDanPenguji']);
     Route::patch('/admin/sempro/{id}/hasil', [SemproAdminController::class, 'hasil']);
     Route::get('/admin/sempro/{id}/dokumen/{dokumenId}/download', [SemproAdminController::class, 'downloadDokumen']);
+    Route::get('/admin/sempro/{id}/dokumen/{dokumenId}/preview', [SemproAdminController::class, 'previewDokumen']);
 
     // Admin & Penetapan Dosen PA
     Route::apiResource('admin', AdminController::class);

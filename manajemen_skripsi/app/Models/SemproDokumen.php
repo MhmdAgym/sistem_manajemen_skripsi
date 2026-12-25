@@ -10,7 +10,9 @@ class SemproDokumen extends Model
 {
     use HasFactory;
 
-    public const MAX_FILE_BYTES = 10_000_000; // 10 MB desimal (sesuai standar SK privat)
+    public const MAX_PROPOSAL_FILE_BYTES = 10_000_000; // 10 MB desimal khusus berkas Proposal
+    public const MAX_REQUIREMENT_FILE_BYTES = 1_000_000; // 1 MB desimal untuk 8 berkas persyaratan lainnya
+    public const MAX_FILE_BYTES = self::MAX_PROPOSAL_FILE_BYTES; // alias kompatibilitas
 
     public const SLOT_PROPOSAL = 'proposal';
     public const SLOT_TRANSKRIP = 'transkrip_sementara';
@@ -40,83 +42,85 @@ class SemproDokumen extends Model
      */
     public const SLOT_DEFINITIONS = [
         self::SLOT_PROPOSAL => [
-            'kode'          => self::SLOT_PROPOSAL,
-            'urutan'        => 1,
-            'nama'          => 'Naskah Proposal',
-            'aturan'        => 'Format PDF atau DOCX (maks. 10 MB).',
-            'mimes'         => ['pdf', 'docx'],
-            'alternatif'    => null,
+            'kode'           => self::SLOT_PROPOSAL,
+            'urutan'         => 1,
+            'nama'           => 'Naskah Proposal',
+            'aturan'         => 'Format PDF atau DOCX (maks. 10 MB).',
+            'mimes'          => ['pdf', 'docx'],
+            'max_size_bytes' => self::MAX_PROPOSAL_FILE_BYTES,
+            'alternatif'     => null,
         ],
         self::SLOT_TRANSKRIP => [
-            'kode'          => self::SLOT_TRANSKRIP,
-            'urutan'        => 2,
-            'nama'          => 'Transkrip Nilai Sementara',
-            'aturan'        => 'Wajib, format PDF (maks. 10 MB).',
-            'mimes'         => ['pdf'],
-            'alternatif'    => null,
+            'kode'           => self::SLOT_TRANSKRIP,
+            'urutan'         => 2,
+            'nama'           => 'Transkrip Nilai Sementara',
+            'aturan'         => 'Wajib, format PDF (maks. 1 MB).',
+            'mimes'          => ['pdf'],
+            'max_size_bytes' => self::MAX_REQUIREMENT_FILE_BYTES,
+            'alternatif'     => null,
         ],
         self::SLOT_UKBI_NHEAT => [
-            'kode'          => self::SLOT_UKBI_NHEAT,
-            'urutan'        => 3,
-            'nama'          => 'Sertifikat UKBI / NHEAT',
-            'aturan'        => 'Cukup salah satu (UKBI atau NHEAT), format PDF (maks. 10 MB).',
-            'mimes'         => ['pdf'],
-            'alternatif'    => [
-                ['kode' => 'ukbi', 'label' => 'Sertifikat UKBI'],
-                ['kode' => 'nheat', 'label' => 'Sertifikat NHEAT'],
-            ],
+            'kode'           => self::SLOT_UKBI_NHEAT,
+            'urutan'         => 3,
+            'nama'           => 'Sertifikat UKBI / NHEAT',
+            'aturan'         => 'Cukup salah satu (UKBI atau NHEAT), format PDF (maks. 1 MB).',
+            'mimes'          => ['pdf'],
+            'max_size_bytes' => self::MAX_REQUIREMENT_FILE_BYTES,
+            'alternatif'     => null,
         ],
         self::SLOT_OPDIK_ORIENTASI_PKKMB => [
-            'kode'          => self::SLOT_OPDIK_ORIENTASI_PKKMB,
-            'urutan'        => 4,
-            'nama'          => 'Sertifikat OPDIK / Orientasi / PKKMB',
-            'aturan'        => 'Cukup salah satu (OPDIK, Orientasi, atau PKKMB), format PDF (maks. 10 MB).',
-            'mimes'         => ['pdf'],
-            'alternatif'    => [
-                ['kode' => 'opdik', 'label' => 'Sertifikat OPDIK'],
-                ['kode' => 'orientasi', 'label' => 'Sertifikat Orientasi'],
-                ['kode' => 'pkkmb', 'label' => 'Sertifikat PKKMB'],
-            ],
+            'kode'           => self::SLOT_OPDIK_ORIENTASI_PKKMB,
+            'urutan'         => 4,
+            'nama'           => 'Sertifikat OPDIK / Orientasi / PKKMB',
+            'aturan'         => 'Cukup salah satu (OPDIK, Orientasi, atau PKKMB), format PDF (maks. 1 MB).',
+            'mimes'          => ['pdf'],
+            'max_size_bytes' => self::MAX_REQUIREMENT_FILE_BYTES,
+            'alternatif'     => null,
         ],
         self::SLOT_BTA => [
-            'kode'          => self::SLOT_BTA,
-            'urutan'        => 5,
-            'nama'          => 'Sertifikat BTA',
-            'aturan'        => 'Wajib (terpisah dari KKN), format PDF (maks. 10 MB).',
-            'mimes'         => ['pdf'],
-            'alternatif'    => null,
+            'kode'           => self::SLOT_BTA,
+            'urutan'         => 5,
+            'nama'           => 'Sertifikat BTA',
+            'aturan'         => 'Wajib (terpisah dari KKN), format PDF (maks. 1 MB).',
+            'mimes'          => ['pdf'],
+            'max_size_bytes' => self::MAX_REQUIREMENT_FILE_BYTES,
+            'alternatif'     => null,
         ],
         self::SLOT_KKN => [
-            'kode'          => self::SLOT_KKN,
-            'urutan'        => 6,
-            'nama'          => 'Sertifikat KKN',
-            'aturan'        => 'Wajib (terpisah dari BTA), format PDF (maks. 10 MB).',
-            'mimes'         => ['pdf'],
-            'alternatif'    => null,
+            'kode'           => self::SLOT_KKN,
+            'urutan'         => 6,
+            'nama'           => 'Sertifikat KKN',
+            'aturan'         => 'Wajib (terpisah dari BTA), format PDF (maks. 1 MB).',
+            'mimes'          => ['pdf'],
+            'max_size_bytes' => self::MAX_REQUIREMENT_FILE_BYTES,
+            'alternatif'     => null,
         ],
         self::SLOT_KRS => [
-            'kode'          => self::SLOT_KRS,
-            'urutan'        => 7,
-            'nama'          => 'KRS Terakhir',
-            'aturan'        => 'Wajib, format PDF (maks. 10 MB).',
-            'mimes'         => ['pdf'],
-            'alternatif'    => null,
+            'kode'           => self::SLOT_KRS,
+            'urutan'         => 7,
+            'nama'           => 'KRS Terakhir',
+            'aturan'         => 'Wajib, format PDF (maks. 1 MB).',
+            'mimes'          => ['pdf'],
+            'max_size_bytes' => self::MAX_REQUIREMENT_FILE_BYTES,
+            'alternatif'     => null,
         ],
         self::SLOT_BUKTI_PEMBAYARAN => [
-            'kode'          => self::SLOT_BUKTI_PEMBAYARAN,
-            'urutan'        => 8,
-            'nama'          => 'Bukti Pembayaran Gabungan',
-            'aturan'        => 'Satu file PDF gabungan: Ujian Proposal, PPL/Magang, KKN, dan Micro (maks. 10 MB).',
-            'mimes'         => ['pdf'],
-            'alternatif'    => null,
+            'kode'           => self::SLOT_BUKTI_PEMBAYARAN,
+            'urutan'         => 8,
+            'nama'           => 'Bukti Pembayaran Gabungan',
+            'aturan'         => 'Satu file PDF gabungan: Ujian Proposal, PPL/Magang, KKN, dan Micro (maks. 1 MB).',
+            'mimes'          => ['pdf'],
+            'max_size_bytes' => self::MAX_REQUIREMENT_FILE_BYTES,
+            'alternatif'     => null,
         ],
         self::SLOT_KARTU_PARTISIPASI => [
-            'kode'          => self::SLOT_KARTU_PARTISIPASI,
-            'urutan'        => 9,
-            'nama'          => 'Kartu Partisipasi Seminar Proposal',
-            'aturan'        => 'Wajib sudah ditandatangani Kaprodi, format PDF (maks. 10 MB).',
-            'mimes'         => ['pdf'],
-            'alternatif'    => null,
+            'kode'           => self::SLOT_KARTU_PARTISIPASI,
+            'urutan'         => 9,
+            'nama'           => 'Kartu Partisipasi Seminar Proposal',
+            'aturan'         => 'Wajib sudah ditandatangani Kaprodi, format PDF (maks. 1 MB).',
+            'mimes'          => ['pdf'],
+            'max_size_bytes' => self::MAX_REQUIREMENT_FILE_BYTES,
+            'alternatif'     => null,
         ],
     ];
 
@@ -171,6 +175,11 @@ class SemproDokumen extends Model
         return 'file_' . $slotKode;
     }
 
+    public static function maxFileBytesForSlot(string $slotKode): int
+    {
+        return (int) (self::SLOT_DEFINITIONS[$slotKode]['max_size_bytes'] ?? self::MAX_REQUIREMENT_FILE_BYTES);
+    }
+
     /**
      * Menghasilkan aturan validasi Laravel untuk 9 berkas Sempro secara seragam.
      *
@@ -182,20 +191,23 @@ class SemproDokumen extends Model
         foreach (self::SLOT_DEFINITIONS as $slotKode => $meta) {
             $field = self::slotFieldName($slotKode);
             $mimesRule = 'mimes:' . implode(',', $meta['mimes']);
-            $maxBytes = self::MAX_FILE_BYTES;
+            $maxBytes = self::maxFileBytesForSlot($slotKode);
+            $maxLabel = $maxBytes === self::MAX_PROPOSAL_FILE_BYTES
+                ? '10.000.000 byte (10 MB)'
+                : '1.000.000 byte (1 MB)';
             $label = $meta['nama'];
 
             $rules[$field] = [
                 $required ? 'required' : 'nullable',
                 'file',
                 $mimesRule,
-                function (string $attribute, mixed $value, \Closure $fail) use ($maxBytes, $label): void {
+                function (string $attribute, mixed $value, \Closure $fail) use ($maxBytes, $maxLabel, $label): void {
                     if (
                         $value instanceof \Illuminate\Http\UploadedFile
                         && $value->isValid()
                         && $value->getSize() > $maxBytes
                     ) {
-                        $fail("Ukuran {$label} tidak boleh melebihi 10.000.000 byte (10 MB).");
+                        $fail("Ukuran {$label} tidak boleh melebihi {$maxLabel}.");
                     }
                 },
             ];

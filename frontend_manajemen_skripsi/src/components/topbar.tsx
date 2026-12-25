@@ -44,10 +44,14 @@ export function Topbar({ onMenuClick }: TopbarProps) {
     isLoading,
     isError,
     connectionState,
+    browserPermission,
+    requestBrowserPermission,
     markAsRead,
     markAllRead,
     refresh,
-  } = useNotifications()
+  } = useNotifications({
+    onNavigate: (url) => router.push(url),
+  })
 
   const [isMarkingAll, setIsMarkingAll] = useState(false)
 
@@ -156,6 +160,20 @@ export function Topbar({ onMenuClick }: TopbarProps) {
                   </button>
                 </div>
               </div>
+
+              {/* Prompt Notifikasi Browser / Website */}
+              {browserPermission === "default" && (
+                <div className="px-3 py-2 bg-emerald-50/80 border-b border-emerald-200/70 flex items-center justify-between gap-2 text-[11px] text-emerald-900">
+                  <span>Aktifkan pop-up notifikasi browser agar pembaruan Sempro muncul langsung.</span>
+                  <button
+                    type="button"
+                    onClick={() => requestBrowserPermission()}
+                    className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold shrink-0"
+                  >
+                    Izinkan
+                  </button>
+                </div>
+              )}
 
               {/* Daftar Notifikasi */}
               <div className="max-h-80 overflow-y-auto divide-y divide-border/60">

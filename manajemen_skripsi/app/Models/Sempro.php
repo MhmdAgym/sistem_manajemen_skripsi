@@ -14,6 +14,7 @@ class Sempro extends Model
 
     public const STATUS_MENUNGGU_VERIFIKASI = 'MENUNGGU_VERIFIKASI';
     public const STATUS_REVISI_BERKAS = 'REVISI_BERKAS';
+    public const STATUS_BERKAS_DISETUJUI = 'BERKAS_DISETUJUI';
     public const STATUS_TERJADWAL = 'TERJADWAL';
     public const STATUS_DITOLAK = 'DITOLAK';
     public const STATUS_SELESAI = 'SELESAI';
@@ -21,6 +22,7 @@ class Sempro extends Model
     public const ACTIVE_PENDAFTARAN_STATUSES = [
         self::STATUS_MENUNGGU_VERIFIKASI,
         self::STATUS_REVISI_BERKAS,
+        self::STATUS_BERKAS_DISETUJUI,
         self::STATUS_TERJADWAL,
     ];
 

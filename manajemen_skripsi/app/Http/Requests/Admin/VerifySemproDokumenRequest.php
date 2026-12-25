@@ -14,14 +14,14 @@ class VerifySemproDokumenRequest extends FormRequest
     }
 
     /**
-     * Mendukung pembaruan status verifikasi untuk satu atau beberapa slot dokumen sekaligus.
+     * Aturan item verifikasi dokumen per slot yang dapat dipakai ulang antar Form Request Admin.
      *
-     * @return array<string, mixed>
+     * @return array<string, array<int, mixed>>
      */
-    public function rules(): array
+    public static function itemRules(bool $itemsRequired = true): array
     {
         return [
-            'items'                  => ['required', 'array', 'min:1'],
+            'items'                  => [$itemsRequired ? 'required' : 'sometimes', $itemsRequired ? 'array' : 'nullable', 'array', 'min:1'],
             'items.*.slot_kode'      => ['required', 'string', Rule::in(SemproDokumen::requiredSlotKeys())],
             'items.*.status_dokumen' => [
                 'required',
@@ -34,6 +34,16 @@ class VerifySemproDokumenRequest extends FormRequest
             ],
             'items.*.catatan_admin'  => ['nullable', 'string', 'max:1000'],
         ];
+    }
+
+    /**
+     * Mendukung pembaruan status verifikasi untuk satu atau beberapa slot dokumen sekaligus.
+     *
+     * @return array<string, mixed>
+     */
+    public function rules(): array
+    {
+        return self::itemRules(true);
     }
 
     /**

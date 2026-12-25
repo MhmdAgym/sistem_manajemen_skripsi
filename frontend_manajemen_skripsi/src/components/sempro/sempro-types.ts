@@ -3,6 +3,7 @@ import { sanitizePublicApiErrorMessage } from '../../lib/api-error-sanitizer';
 export type SemproPendaftaranStatus =
   | 'MENUNGGU_VERIFIKASI'
   | 'REVISI_BERKAS'
+  | 'BERKAS_DISETUJUI'
   | 'TERJADWAL'
   | 'DITOLAK'
   | 'SELESAI';
@@ -24,6 +25,7 @@ export interface SemproSlotDefinition {
   nama: string;
   aturan: string;
   mimes: string[];
+  max_size_bytes?: number;
   alternatif: SemproAlternatifOption[] | null;
 }
 
@@ -104,6 +106,7 @@ export interface SemproItem {
       NIM: string;
       nama_mahasiswa: string;
       prodi?: string | null;
+      fakultas?: string | null;
     } | null;
   } | null;
   dokumen_terkini?: SemproDokumenItem[];
@@ -154,6 +157,10 @@ export const PENDAFTARAN_STATUS_META: Record<
   REVISI_BERKAS: {
     label: 'Perlu Revisi Berkas',
     badgeClass: 'bg-rose-50 text-rose-800 border-rose-200',
+  },
+  BERKAS_DISETUJUI: {
+    label: 'Berkas Disetujui (Menunggu Jadwal)',
+    badgeClass: 'bg-indigo-50 text-indigo-800 border-indigo-200',
   },
   TERJADWAL: {
     label: 'Disetujui & Terjadwal',
@@ -245,5 +252,93 @@ export function extractSemproApiErrorMessage(err: unknown, fallback: string): st
   }
 
   return fallback;
+}
+
+export interface DosenScheduleItem {
+  jenis: 'SEMPRO' | 'UJIAN_SKRIPSI';
+  id_sempro?: number;
+  id_ujian_skripsi?: number;
+  id_skripsi?: number | null;
+  peran_saya: string;
+  status_pendaftaran?: SemproPendaftaranStatus;
+  status_sempro?: 'lulus' | 'tidak lulus';
+  status_ujian?: 'lulus' | 'tidak lulus';
+  tanggal: string | null;
+  waktu?: string | null;
+  ruangan?: string | null;
+  judul_skripsi?: string | null;
+  mahasiswa?: {
+    id_mahasiswa: number;
+    user_id?: number | null;
+    NIM?: string;
+    nama_mahasiswa: string;
+    prodi?: string | null;
+    fakultas?: string | null;
+  } | null;
+  penguji: Array<{
+    id_dosen: number;
+    peran: string;
+    nama_dosen?: string | null;
+    NIDN?: string | null;
+  }>;
+  pembimbing: Array<{
+    id_dosen: number;
+    tahap?: string;
+    pembimbing_ke?: number;
+    nama_dosen?: string | null;
+  }>;
+  proposal_dokumen?: {
+    id: number;
+    file_ext: string;
+    file_size_bytes: number;
+    versi_ke: number;
+  } | null;
+}
+
+export interface DosenBimbinganAktifItem {
+  penugasan_id: number;
+  skripsi_id: number;
+  tahap: string;
+  pembimbing_ke: number;
+  tanggal_mulai?: string | null;
+  judul?: string | null;
+  status_judul?: string | null;
+  mahasiswa?: {
+    id_mahasiswa: number;
+    user_id?: number | null;
+    NIM?: string;
+    nama_mahasiswa: string;
+    prodi?: string | null;
+    fakultas?: string | null;
+  } | null;
+  sempro_terbaru?: {
+    id_sempro: number;
+    status_pendaftaran: SemproPendaftaranStatus;
+    status_sempro: 'lulus' | 'tidak lulus';
+    tanggal_sempro?: string | null;
+    waktu_sempro?: string | null;
+    ruangan?: string | null;
+  } | null;
+}
+
+export interface DosenJadwalSidangData {
+  dosen: {
+    id_dosen: number;
+    nama_dosen: string;
+    NIDN: string;
+  };
+  sempro_penguji: DosenScheduleItem[];
+  sempro_bimbingan: DosenScheduleItem[];
+  ujian_penguji: DosenScheduleItem[];
+  ujian_bimbingan: DosenScheduleItem[];
+  bimbingan_aktif: DosenBimbinganAktifItem[];
+  ringkasan: {
+    bimbingan_aktif_count: number;
+    sempro_penguji_terjadwal: number;
+    sempro_penguji_total: number;
+    ujian_penguji_total: number;
+    sempro_bimbingan_terjadwal: number;
+    ujian_bimbingan_total: number;
+  };
 }
 
