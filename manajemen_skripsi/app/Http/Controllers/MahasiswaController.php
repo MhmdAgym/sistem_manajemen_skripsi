@@ -32,10 +32,14 @@ class MahasiswaController extends Controller
             return $s->dosenPembimbing->map(fn($dp) => $dp->dosen?->nama_dosen);
         })->filter()->unique()->values() : collect();
 
+        $firstDosenPa = $dosenPA->first();
+        $activeDosenPaId = $activeSkripsi?->dosenPA?->id_dosen ?? ($firstDosenPa['id_dosen'] ?? null);
+
         $m->active_skripsi = $activeSkripsi;
+        $m->dosen_pa_id = $activeDosenPaId;
         $m->dosen_pa_list = $dosenPA->pluck('nama_dosen');
         // Menyediakan objek lengkap Dosen PA agar mudah dibaca di dashboard mahasiswa
-        $m->dosen_pa_object = $dosenPA->first() ?? null;
+        $m->dosen_pa_object = $firstDosenPa ?? null;
 
         $m->dosen_pembimbing_list = $dosenPembimbing;
 

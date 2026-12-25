@@ -16,6 +16,7 @@ import {
   Users,
   GraduationCap
 } from "lucide-react";
+import { ConfirmActionModal } from "@/components/ui/ConfirmActionModal";
 
 interface UserAccount {
   id: number;
@@ -546,49 +547,41 @@ export default function DataDosenPage() {
               </div>
             </div>
 
-            {/* KONFIRMASI SIMPAN */}
-            {confirmOpen ? (
-              <div className="p-4 bg-emerald-50 rounded-2xl border border-emerald-200 space-y-3">
-                <p className="text-xs font-bold text-emerald-900">
-                  Apakah Anda yakin ingin menyimpan perubahan data dosen ini?
-                </p>
-                <div className="flex justify-end gap-2">
-                  <button
-                    onClick={() => setConfirmOpen(false)}
-                    disabled={isSaving}
-                    className="px-3.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-50 transition"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    onClick={handleSaveEdit}
-                    disabled={isSaving}
-                    className="px-4 py-1.5 bg-[#15803D] text-white text-xs font-bold rounded-xl shadow hover:bg-emerald-700 transition flex items-center gap-1.5"
-                  >
-                    {isSaving && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                    Ya, Simpan Perubahan
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-                <button
-                  onClick={() => setEditModalDosen(null)}
-                  className="px-4 py-2 bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-200 transition"
-                >
-                  Batal
-                </button>
-                <button
-                  onClick={() => setConfirmOpen(true)}
-                  className="px-4 py-2 bg-[#15803D] text-white text-xs font-bold rounded-xl shadow hover:bg-emerald-700 transition flex items-center gap-1.5"
-                >
-                  Simpan Perubahan
-                </button>
-              </div>
-            )}
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setEditModalDosen(null)}
+                className="px-4 py-2 bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-200 transition"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmOpen(true)}
+                className="px-4 py-2 bg-[#15803D] text-white text-xs font-bold rounded-xl shadow hover:bg-emerald-700 transition flex items-center gap-1.5"
+              >
+                Simpan Perubahan
+              </button>
+            </div>
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(editModalDosen && confirmOpen)}
+        title="Konfirmasi Perubahan Data Dosen"
+        description={
+          <>
+            Apakah Anda yakin ingin menyimpan pembaruan data untuk{" "}
+            <span className="font-bold text-slate-900">{editForm.nama_dosen}</span>{" "}
+            (NIDN: <span className="font-semibold">{editForm.NIDN}</span>)?
+          </>
+        }
+        warningText="Perubahan nama dan NIDN akan otomatis disinkronkan ke akun login dosen yang bersangkutan."
+        loading={isSaving}
+        onConfirm={handleSaveEdit}
+        onCancel={() => setConfirmOpen(false)}
+      />
     </div>
   );
 }

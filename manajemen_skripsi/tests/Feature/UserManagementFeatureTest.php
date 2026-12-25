@@ -138,4 +138,30 @@ class UserManagementFeatureTest extends TestCase
             'message' => 'Perubahan role akun tidak diizinkan demi integritas data relasi akademik.'
         ]);
     }
+
+    public function test_admin_can_update_user_email_and_enforce_uniqueness(): void
+    {
+        $adminUser = User::factory()->create(['role' => 'admin']);
+        $otherUser = User::factory()->create(['role' => 'mahasiswa', 'email' => 'taken@unuha.ac.id']);
+        $targetUser = User::factory()->create(['role' => 'mahasiswa', 'email' => 'old_mhs@unuha.ac.id']);
+
+        Sanctum::actingAs($adminUser);
+
+        // Email duplikat ditolak 422
+        $this->putJson("/api/users/{$targetUser->id}", [
+            'email' => 'taken@unuha.ac.id',
+        ])->assertStatus(422)->assertJsonValidationErrors(['email']);
+
+        // Email unik baru diterima 200
+        $this->putJson("/api/users/{$targetUser->id}", [
+            'email'          => 'NEW_MHS@unuha.ac.id',
+            'email_verified' => true,
+        ])->assertOk();
+
+        $this->assertDatabaseHas('users', [
+            'id'    => $targetUser->id,
+            'email' => 'new_mhs@unuha.ac.id',
+        ]);
+        $this->assertNotNull($targetUser->fresh()->email_verified_at);
+    }
 }

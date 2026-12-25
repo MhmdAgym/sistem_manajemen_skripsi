@@ -261,6 +261,7 @@ jobs:
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/DatabaseIsolationTest.php
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/Auth/
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/UserManagementFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/ProfileFeatureTest.php
 
       - name: Run Security & Master Feature Tests
         run: |

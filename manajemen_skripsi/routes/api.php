@@ -17,6 +17,7 @@ use App\Http\Controllers\UjianSkripsiController;
 use App\Http\Controllers\DosenPengujiSkripsiController;
 use App\Http\Controllers\NilaiSkripsiController;
 use App\Http\Controllers\UserController;
+use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\PengajuanJudulController;
 use App\Http\Controllers\KaprodiPengajuanJudulController;
 use App\Http\Controllers\Admin\PenugasanKaprodiController;
@@ -54,6 +55,10 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::get('/user', function (Request $request) {
         return $request->user();
     });
+
+    Route::get('/profile', [ProfileController::class, 'show']);
+    Route::patch('/profile', [ProfileController::class, 'update']);
+    Route::patch('/profile/password', [ProfileController::class, 'updatePassword']);
 
     Route::get('/notifications', [NotificationController::class, 'index']);
     Route::get('/notifications/unread-count', [NotificationController::class, 'unreadCount']);

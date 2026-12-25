@@ -27,13 +27,13 @@ class LoginRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'email' => ['required', 'string', 'email'],
+            'email' => ['required', 'string', 'max:255'],
             'password' => ['required', 'string'],
         ];
     }
 
     /**
-     * Attempt to authenticate the request's credentials.
+     * Attempt to authenticate the request's credentials via email or nomor_induk (NIM/NIDN).
      *
      * @throws \Illuminate\Validation\ValidationException
      */
@@ -41,11 +41,21 @@ class LoginRequest extends FormRequest
     {
         $this->ensureIsNotRateLimited();
 
-        if (! Auth::attempt($this->only('email', 'password'), $this->boolean('remember'))) {
+        $loginIdentifier = trim((string) $this->input('email'));
+        $isEmail = filter_var($loginIdentifier, FILTER_VALIDATE_EMAIL) !== false;
+        $credentialField = $isEmail ? 'email' : 'nomor_induk';
+        $credentialValue = $isEmail ? Str::lower($loginIdentifier) : $loginIdentifier;
+
+        $authenticated = $credentialValue !== '' && Auth::attempt(
+            [$credentialField => $credentialValue, 'password' => (string) $this->input('password')],
+            $this->boolean('remember')
+        );
+
+        if (! $authenticated) {
             RateLimiter::hit($this->throttleKey());
 
             throw ValidationException::withMessages([
-                'email' => __('auth.failed'),
+                'email' => 'Email / NIM / NIDN atau kata sandi yang Anda masukkan salah.',
             ]);
         }
 
@@ -68,10 +78,7 @@ class LoginRequest extends FormRequest
         $seconds = RateLimiter::availableIn($this->throttleKey());
 
         throw ValidationException::withMessages([
-            'email' => trans('auth.throttle', [
-                'seconds' => $seconds,
-                'minutes' => ceil($seconds / 60),
-            ]),
+            'email' => "Terlalu banyak percobaan masuk. Silakan coba lagi dalam {$seconds} detik.",
         ]);
     }
 
@@ -80,6 +87,6 @@ class LoginRequest extends FormRequest
      */
     public function throttleKey(): string
     {
-        return Str::transliterate(Str::lower($this->input('email')).'|'.$this->ip());
+        return Str::transliterate(Str::lower(trim((string) $this->input('email'))).'|'.$this->ip());
     }
 }

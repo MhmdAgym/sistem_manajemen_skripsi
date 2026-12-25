@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
 class UserController extends Controller
@@ -113,8 +114,13 @@ class UserController extends Controller
             ], 422);
         }
 
+        if ($request->filled('email')) {
+            $request->merge(['email' => Str::lower(trim((string) $request->input('email')))]);
+        }
+
         $validatedData = $request->validate([
             'name'           => 'sometimes|required|string|max:255',
+            'email'          => ['sometimes', 'required', 'string', 'email', 'max:255', Rule::unique('users', 'email')->ignore($id)],
             'nomor_induk'    => ['sometimes', 'nullable', 'string', 'max:20', Rule::unique('users', 'nomor_induk')->ignore($id)],
             'email_verified' => 'sometimes|boolean',
         ]);
@@ -126,6 +132,16 @@ class UserController extends Controller
                 $userUpdates['name'] = $validatedData['name'];
             }
 
+            if (isset($validatedData['email'])) {
+                $normalizedEmail = Str::lower(trim((string) $validatedData['email']));
+                if ($normalizedEmail !== Str::lower((string) $user->email)) {
+                    $userUpdates['email'] = $normalizedEmail;
+                    if (!$request->has('email_verified')) {
+                        $userUpdates['email_verified_at'] = null;
+                    }
+                }
+            }
+
             if (array_key_exists('nomor_induk', $validatedData)) {
                 $userUpdates['nomor_induk'] = $validatedData['nomor_induk'];
             }
@@ -135,7 +151,7 @@ class UserController extends Controller
             }
 
             if (!empty($userUpdates)) {
-                $user->update($userUpdates);
+                $user->forceFill($userUpdates)->save();
             }
 
             // Sinkronkan ke profil akademik terkait

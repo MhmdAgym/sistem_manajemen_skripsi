@@ -18,6 +18,7 @@ import {
   Check, 
   Clock 
 } from "lucide-react";
+import { ConfirmActionModal } from "@/components/ui/ConfirmActionModal";
 
 interface ProfilAkademik {
   tipe: "mahasiswa" | "dosen" | "admin";
@@ -61,6 +62,7 @@ export default function ManajemenAkunPage() {
   // Edit Form
   const [editForm, setEditForm] = useState({
     name: "",
+    email: "",
     nomor_induk: "",
     email_verified: false,
   });
@@ -124,6 +126,7 @@ export default function ManajemenAkunPage() {
     setEditUser(u);
     setEditForm({
       name: u.name || "",
+      email: u.email || "",
       nomor_induk: u.nomor_induk || "",
       email_verified: !!u.email_verified_at,
     });
@@ -556,14 +559,16 @@ export default function ManajemenAkunPage() {
               </div>
 
               <div>
-                <label className="font-semibold text-slate-700 block mb-1">Email Pengguna (Login)</label>
+                <label className="font-semibold text-slate-700 block mb-1">Email Pengguna (Login) *</label>
                 <input 
                   type="email"
-                  disabled
-                  value={editUser.email}
-                  className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-100 font-medium text-slate-500 cursor-not-allowed"
+                  value={editForm.email}
+                  onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
+                  placeholder="Masukkan alamat email pengguna..."
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-200 focus:outline-none focus:border-emerald-600 font-medium text-slate-800"
+                  required
                 />
-                <span className="text-[10px] text-slate-400 mt-0.5 block">Email digunakan untuk kredensial login dan verifikasi.</span>
+                <span className="text-[10px] text-slate-400 mt-0.5 block">Digunakan untuk login, reset kata sandi, dan verifikasi email.</span>
               </div>
 
               <div>
@@ -598,49 +603,42 @@ export default function ManajemenAkunPage() {
               </div>
             </div>
 
-            {/* KONFIRMASI SIMPAN */}
-            {confirmOpen ? (
-              <div className="p-4 bg-emerald-50 rounded-2xl border border-emerald-200 space-y-3">
-                <p className="text-xs font-bold text-emerald-900">
-                  Apakah Anda yakin ingin menyimpan perubahan akun pengguna ini?
-                </p>
-                <div className="flex justify-end gap-2">
-                  <button
-                    onClick={() => setConfirmOpen(false)}
-                    disabled={isSaving}
-                    className="px-3.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-50 transition"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    onClick={handleSaveEdit}
-                    disabled={isSaving}
-                    className="px-4 py-1.5 bg-[#15803D] text-white text-xs font-bold rounded-xl shadow hover:bg-emerald-700 transition flex items-center gap-1.5"
-                  >
-                    {isSaving && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                    Ya, Simpan Perubahan
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-                <button
-                  onClick={() => setEditUser(null)}
-                  className="px-4 py-2 bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-200 transition"
-                >
-                  Batal
-                </button>
-                <button
-                  onClick={() => setConfirmOpen(true)}
-                  className="px-4 py-2 bg-[#15803D] text-white text-xs font-bold rounded-xl shadow hover:bg-emerald-700 transition flex items-center gap-1.5"
-                >
-                  Simpan Perubahan
-                </button>
-              </div>
-            )}
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setEditUser(null)}
+                className="px-4 py-2 bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-200 transition"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmOpen(true)}
+                className="px-4 py-2 bg-[#15803D] text-white text-xs font-bold rounded-xl shadow hover:bg-emerald-700 transition flex items-center gap-1.5"
+              >
+                Simpan Perubahan
+              </button>
+            </div>
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(editUser && confirmOpen)}
+        title="Konfirmasi Perubahan Akun Pengguna"
+        description={
+          <>
+            Apakah Anda yakin ingin menyimpan pembaruan akun{" "}
+            <span className="font-bold text-slate-900">{editForm.name}</span>{" "}
+            (<span className="font-semibold">{editForm.email}</span> • Nomor Induk:{" "}
+            <span className="font-semibold">{editForm.nomor_induk || "-"}</span>)?
+          </>
+        }
+        warningText="Perubahan nama, email, nomor induk, dan status verifikasi akan memengaruhi akses login serta sinkronisasi profil akademik pengguna."
+        loading={isSaving}
+        onConfirm={handleSaveEdit}
+        onCancel={() => setConfirmOpen(false)}
+      />
     </div>
   );
 }

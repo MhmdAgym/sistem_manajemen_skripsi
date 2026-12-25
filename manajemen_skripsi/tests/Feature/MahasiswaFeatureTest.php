@@ -31,6 +31,8 @@ class MahasiswaFeatureTest extends TestCase
                 'no_handphone',
                 'jenis_kelamin',
                 'active_skripsi',
+                'dosen_pa_id',
+                'dosen_pa_object',
                 'dosen_pa_list',
                 'dosen_pembimbing_list',
                 'user',
@@ -119,6 +121,7 @@ class MahasiswaFeatureTest extends TestCase
         $response->assertJson([
             'id_mahasiswa' => $mahasiswa->id_mahasiswa,
             'nama_mahasiswa' => 'Mahasiswa Test Feature',
+            'dosen_pa_id' => $dosen1->id_dosen,
             'dosen_pa_list' => ['Dosen Pembimbing Akademik'],
             'dosen_pembimbing_list' => ['Dosen Pembimbing Skripsi'],
             'active_skripsi' => [

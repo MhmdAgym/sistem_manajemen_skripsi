@@ -24,6 +24,7 @@ import {
   isValidFakultasProdi,
   normalizeFakultas,
 } from "@/constants/academic";
+import { ConfirmActionModal } from "@/components/ui/ConfirmActionModal";
 
 interface UserProfile {
   id: number;
@@ -58,7 +59,11 @@ interface MahasiswaData {
   no_handphone: string | null;
   jenis_kelamin: string | null;
   dosen_pa_id?: number | null;
-  active_skripsi: ActiveSkripsi | null;
+  dosen_pa_object?: { id_dosen?: number; nama_dosen?: string; NIDN?: string } | null;
+  active_skripsi: (ActiveSkripsi & {
+    dosen_p_a?: { id_dosen?: number } | null;
+    dosenPA?: { id_dosen?: number } | null;
+  }) | null;
   dosen_pa_list: string[];
   dosen_pembimbing_list: string[];
   user: UserProfile | null;
@@ -148,15 +153,22 @@ export default function DataMahasiswaPage() {
     return Array.from(setProdi);
   }, [mahasiswaList]);
 
-  // Handle open edit modal (Diperbarui agar membaca dosen_pa_id dengan benar)
+  // Handle open edit modal (memastikan dosen_pa_id aktif ikut terisi)
   const handleOpenEdit = (m: MahasiswaData) => {
     setEditModalData(m);
 
-    // Mendapatkan ID dosen PA dari data mahasiswa atau relasi skripsi aktifnya
-    let currentDosenPaId = m.dosen_pa_id || "";
-    if (!currentDosenPaId && m.active_skripsi && (m.active_skripsi as any).dosen_pa_id) {
-      currentDosenPaId = (m.active_skripsi as any).dosen_pa_id;
-    }
+    // Mendapatkan ID dosen PA dari data mahasiswa, objek dosen PA, atau relasi skripsi aktif
+    const rawDosenPaId =
+      m.dosen_pa_id ??
+      m.dosen_pa_object?.id_dosen ??
+      m.active_skripsi?.dosen_p_a?.id_dosen ??
+      m.active_skripsi?.dosenPA?.id_dosen ??
+      (m.active_skripsi as { dosen_pa_id?: number } | null)?.dosen_pa_id ??
+      "";
+    const currentDosenPaId =
+      rawDosenPaId !== null && rawDosenPaId !== undefined && String(rawDosenPaId) !== ""
+        ? String(rawDosenPaId)
+        : "";
 
     const normalizedFakultas = normalizeFakultas(m.fakultas);
 
@@ -785,11 +797,19 @@ export default function DataMahasiswaPage() {
 
               {/* DROPDOWN PENETAPAN DOSEN PA */}
               <div className="p-4 bg-emerald-50/60 rounded-2xl border border-emerald-200 space-y-2">
-                <label className="font-bold text-emerald-900 block flex items-center gap-1.5">
-                  <UserCheck className="w-4 h-4 text-emerald-700" /> Tetapkan Dosen Pembimbing Akademik (PA)
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <label className="font-bold text-emerald-900 flex items-center gap-1.5">
+                    <UserCheck className="w-4 h-4 text-emerald-700" /> Tetapkan Dosen Pembimbing Akademik (PA)
+                  </label>
+                  <span className="px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-[10px] font-semibold text-emerald-800">
+                    Saat ini:{" "}
+                    {editModalData.dosen_pa_list && editModalData.dosen_pa_list.length > 0
+                      ? editModalData.dosen_pa_list[0]
+                      : "Belum ditetapkan"}
+                  </span>
+                </div>
                 <select
-                  value={editForm.dosen_pa_id}
+                  value={String(editForm.dosen_pa_id ?? "")}
                   onChange={(e) => setEditForm({ ...editForm, dosen_pa_id: e.target.value })}
                   className="w-full px-3.5 py-2.5 rounded-xl border border-emerald-300 bg-white focus:outline-none focus:border-emerald-600 font-medium text-slate-800 shadow-sm"
                 >
@@ -799,7 +819,7 @@ export default function DataMahasiswaPage() {
                     const dosenName = dosen.nama_dosen ?? dosen.name;
                     const dosenNidn = dosen.NIDN ? `(NIDN: ${dosen.NIDN})` : "";
                     return (
-                      <option key={dosenId} value={dosenId}>
+                      <option key={dosenId} value={String(dosenId ?? "")}>
                         {dosenName} {dosenNidn}
                       </option>
                     );
@@ -815,49 +835,49 @@ export default function DataMahasiswaPage() {
               </div>
             </div>
 
-            {/* KONFIRMASI SIMPAN */}
-            {confirmOpen ? (
-              <div className="p-4 bg-emerald-50 rounded-2xl border border-emerald-200 space-y-3">
-                <p className="text-xs font-bold text-emerald-900">
-                  Apakah Anda yakin ingin menyimpan perubahan data mahasiswa ini?
-                </p>
-                <div className="flex justify-end gap-2">
-                  <button
-                    onClick={() => setConfirmOpen(false)}
-                    disabled={isSaving}
-                    className="px-3.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-50 transition"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    onClick={handleSaveEdit}
-                    disabled={isSaving}
-                    className="px-4 py-1.5 bg-[#15803D] text-white text-xs font-bold rounded-xl shadow hover:bg-emerald-700 transition flex items-center gap-1.5"
-                  >
-                    {isSaving && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                    Ya, Simpan Perubahan
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-                <button
-                  onClick={() => setEditModalData(null)}
-                  className="px-4 py-2 bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-200 transition"
-                >
-                  Batal
-                </button>
-                <button
-                  onClick={handleInitiateConfirm}
-                  className="px-4 py-2 bg-[#15803D] text-white text-xs font-bold rounded-xl shadow hover:bg-emerald-700 transition flex items-center gap-1.5"
-                >
-                  Simpan Perubahan
-                </button>
-              </div>
-            )}
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setEditModalData(null)}
+                className="px-4 py-2 bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-200 transition"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleInitiateConfirm}
+                className="px-4 py-2 bg-[#15803D] text-white text-xs font-bold rounded-xl shadow hover:bg-emerald-700 transition flex items-center gap-1.5"
+              >
+                Simpan Perubahan
+              </button>
+            </div>
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(editModalData && confirmOpen)}
+        title="Konfirmasi Perubahan Data Mahasiswa"
+        description={
+          <>
+            Anda akan memperbarui data mahasiswa{" "}
+            <span className="font-bold text-slate-900">{editForm.nama_mahasiswa}</span>{" "}
+            (NIM: <span className="font-semibold">{editForm.NIM}</span>, Prodi:{" "}
+            <span className="font-semibold">{editForm.prodi}</span>).
+          </>
+        }
+        warningText={
+          editForm.dosen_pa_id
+            ? `Dosen PA yang dipilih: ${
+                dosenList.find((d) => String(d.id_dosen ?? d.id) === String(editForm.dosen_pa_id))
+                  ?.nama_dosen ?? "Terpilih"
+              }. Nama & NIM juga akan disinkronkan ke akun login mahasiswa.`
+            : "Perhatian: Opsi Dosen PA berada pada posisi Belum Ditetapkan. Jika mahasiswa sebelumnya memiliki Dosen PA, penetapannya akan dikosongkan!"
+        }
+        loading={isSaving}
+        onConfirm={handleSaveEdit}
+        onCancel={() => setConfirmOpen(false)}
+      />
     </div>
   );
 }
