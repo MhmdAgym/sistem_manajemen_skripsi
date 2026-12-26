@@ -264,6 +264,10 @@ Route::middleware(['auth:sanctum', 'role:dosen'])->group(function () {
     Route::get('/dosen/jadwal-sidang', [JadwalSidangDosenController::class, 'index']);
     Route::get('/dosen/sempro/{id}/proposal/download', [JadwalSidangDosenController::class, 'downloadProposal']);
     Route::get('/dosen/sempro/{id}/proposal/preview', [JadwalSidangDosenController::class, 'previewProposal']);
+    Route::get('/dosen/sempro/{id}/pelaksanaan', [JadwalSidangDosenController::class, 'showPelaksanaan']);
+    Route::put('/dosen/sempro/{id}/penilaian', [JadwalSidangDosenController::class, 'simpanPenilaian']);
+    Route::put('/dosen/sempro/{id}/notulen', [JadwalSidangDosenController::class, 'simpanNotulen']);
+    Route::post('/dosen/sempro/{id}/berita-acara/finalisasi', [JadwalSidangDosenController::class, 'finalisasiBeritaAcara']);
 });
 
 // [KAPRODI] Antrean & persetujuan judul program studi
@@ -327,6 +331,9 @@ Route::middleware(['auth:sanctum', 'admin'])->group(function () {
     Route::patch('/admin/sempro/{id}/hasil', [SemproAdminController::class, 'hasil']);
     Route::get('/admin/sempro/{id}/dokumen/{dokumenId}/download', [SemproAdminController::class, 'downloadDokumen']);
     Route::get('/admin/sempro/{id}/dokumen/{dokumenId}/preview', [SemproAdminController::class, 'previewDokumen']);
+    Route::get('/admin/berita-acara', [SemproAdminController::class, 'beritaAcaraIndex']);
+    Route::get('/admin/sempro/{id}/pelaksanaan', [SemproAdminController::class, 'pelaksanaanShow']);
+    Route::get('/admin/sempro/{id}/dokumen-pelaksanaan/{jenis}/docx', [SemproAdminController::class, 'downloadDokumenPelaksanaanDocx']);
 
     // Admin & Penetapan Dosen PA
     Route::apiResource('admin', AdminController::class);

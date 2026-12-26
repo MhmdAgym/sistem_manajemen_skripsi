@@ -282,6 +282,7 @@ jobs:
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/AdminPenugasanKaprodiFeatureTest.php
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/PenggantianPembimbingFeatureTest.php
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/SemproPendaftaranFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/SemproPelaksanaanFeatureTest.php
 
       - name: Run B-CHAT End-to-End & Security Tests
         run: php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/Bchat tests/Unit/Services tests/Unit/BchatPhase5b1SchemaAndRelationsTest.php

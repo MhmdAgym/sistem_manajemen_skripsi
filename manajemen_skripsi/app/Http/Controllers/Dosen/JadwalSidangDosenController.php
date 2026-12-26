@@ -3,6 +3,9 @@
 namespace App\Http\Controllers\Dosen;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Dosen\FinalisasiBeritaAcaraSemproRequest;
+use App\Http\Requests\Dosen\StoreSemproNotulenRequest;
+use App\Http\Requests\Dosen\StoreSemproPenilaianRequest;
 use App\Models\Dosen;
 use App\Models\DosenPembimbing;
 use App\Models\PengujiSempro;
@@ -11,6 +14,7 @@ use App\Models\Sempro;
 use App\Models\SemproDokumen;
 use App\Models\UjianSkripsi;
 use App\Models\User;
+use App\Services\SemproPelaksanaanService;
 use App\Services\SemproPendaftaranService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,8 +26,14 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 class JadwalSidangDosenController extends Controller
 {
     public function __construct(
-        private readonly SemproPendaftaranService $semproService
+        private readonly SemproPendaftaranService $semproService,
+        private readonly ?SemproPelaksanaanService $pelaksanaanService = null
     ) {
+    }
+
+    private function resolvePelaksanaanService(): SemproPelaksanaanService
+    {
+        return $this->pelaksanaanService ?? app(SemproPelaksanaanService::class);
     }
 
     /**
@@ -40,6 +50,9 @@ class JadwalSidangDosenController extends Controller
             'skripsi.mahasiswa',
             'skripsi.penugasanPembimbingAktif.dosen',
             'pengujiSempro.dosen',
+            'penilaian',
+            'notulen',
+            'beritaAcara',
             'dokumenTerkini' => fn ($q) => $q->where('slot_kode', SemproDokumen::SLOT_PROPOSAL),
         ])
             ->whereHas('pengujiSempro', fn ($q) => $q->where('id_dosen', $dosen->id_dosen))
@@ -54,7 +67,7 @@ class JadwalSidangDosenController extends Controller
                 $myPenguji = $sempro->pengujiSempro->firstWhere('id_dosen', $dosen->id_dosen);
                 $peranLabel = $myPenguji?->peran === 'penguji 1' ? 'Penguji 1' : 'Penguji 2';
 
-                return $this->formatSemproScheduleItem($sempro, $peranLabel);
+                return $this->formatSemproScheduleItem($sempro, $peranLabel, (int) $dosen->id_dosen);
             })
             ->values();
 
@@ -65,6 +78,9 @@ class JadwalSidangDosenController extends Controller
                 'skripsi.mahasiswa',
                 'skripsi.penugasanPembimbingAktif.dosen',
                 'pengujiSempro.dosen',
+                'penilaian',
+                'notulen',
+                'beritaAcara',
                 'dokumenTerkini' => fn ($q) => $q->where('slot_kode', SemproDokumen::SLOT_PROPOSAL),
             ])
                 ->whereIn('id_skripsi', $supervisedSkripsiIds)
@@ -85,7 +101,7 @@ class JadwalSidangDosenController extends Controller
                         ? ('Pembimbing ' . $assignment->pembimbing_ke . ' (' . ucfirst((string) $assignment->tahap) . ')')
                         : 'Pembimbing';
 
-                    return $this->formatSemproScheduleItem($sempro, $peranLabel);
+                    return $this->formatSemproScheduleItem($sempro, $peranLabel, (int) $dosen->id_dosen);
                 })
                 ->values();
         }
@@ -348,13 +364,101 @@ class JadwalSidangDosenController extends Controller
     }
 
     /**
+     * [DOSEN] Menampilkan lembar pelaksanaan Sempro (Penilaian blind/rekap, Notulen, Berita Acara).
+     */
+    public function showPelaksanaan(Request $request, int|string $id): JsonResponse
+    {
+        try {
+            return response()->json([
+                'status' => 'success',
+                'data'   => $this->resolvePelaksanaanService()->getPelaksanaanForDosen($request->user(), $id),
+            ]);
+        } catch (\DomainException $e) {
+            return $this->domainErrorResponse($e);
+        }
+    }
+
+    /**
+     * [DOSEN] Menyimpan Lembar Penilaian Ujian (Penguji 1, Penguji 2, atau Pembimbing Proposal aktif).
+     */
+    public function simpanPenilaian(StoreSemproPenilaianRequest $request, int|string $id): JsonResponse
+    {
+        try {
+            return response()->json([
+                'status'  => 'success',
+                'message' => 'Lembar Penilaian Ujian Seminar Proposal berhasil disimpan.',
+                'data'    => $this->resolvePelaksanaanService()->simpanPenilaianDosen(
+                    $request->user(),
+                    $id,
+                    $request->validated()
+                ),
+            ]);
+        } catch (\DomainException $e) {
+            return $this->domainErrorResponse($e);
+        }
+    }
+
+    /**
+     * [DOSEN] Menyimpan Hasil Notulen Ujian Proposal (Penguji 1 atau Pembimbing aktif).
+     */
+    public function simpanNotulen(StoreSemproNotulenRequest $request, int|string $id): JsonResponse
+    {
+        try {
+            return response()->json([
+                'status'  => 'success',
+                'message' => 'Hasil Notulen Ujian Seminar Proposal berhasil disimpan.',
+                'data'    => $this->resolvePelaksanaanService()->simpanNotulenDosen(
+                    $request->user(),
+                    $id,
+                    $request->validated()
+                ),
+            ]);
+        } catch (\DomainException $e) {
+            return $this->domainErrorResponse($e);
+        }
+    }
+
+    /**
+     * [DOSEN PENGUJI 1] Memfinalisasi Berita Acara Ujian Seminar Proposal.
+     */
+    public function finalisasiBeritaAcara(FinalisasiBeritaAcaraSemproRequest $request, int|string $id): JsonResponse
+    {
+        try {
+            return response()->json([
+                'status'  => 'success',
+                'message' => 'Berita Acara Ujian Seminar Proposal berhasil difinalisasi dan dikirim ke Administrator untuk pengesahan akhir.',
+                'data'    => $this->resolvePelaksanaanService()->finalisasiBeritaAcaraPenguji1(
+                    $request->user(),
+                    $id,
+                    $request->validated()
+                ),
+            ]);
+        } catch (\DomainException $e) {
+            return $this->domainErrorResponse($e);
+        }
+    }
+
+    private function domainErrorResponse(\DomainException $e): JsonResponse
+    {
+        $code = in_array($e->getCode(), [403, 404, 409, 422], true) ? $e->getCode() : 422;
+
+        return response()->json([
+            'status'  => 'error',
+            'message' => $e->getMessage(),
+        ], $code);
+    }
+
+    /**
      * @return array<string, mixed>
      */
-    private function formatSemproScheduleItem(Sempro $sempro, string $peranSaya): array
+    private function formatSemproScheduleItem(Sempro $sempro, string $peranSaya, int $dosenId): array
     {
         $mhs = $sempro->skripsi?->mahasiswa;
         /** @var SemproDokumen|null $proposalDoc */
         $proposalDoc = $sempro->dokumenTerkini->firstWhere('slot_kode', SemproDokumen::SLOT_PROPOSAL);
+        $pelaksanaanStatus = in_array($sempro->status_pendaftaran, [Sempro::STATUS_TERJADWAL, Sempro::STATUS_SELESAI], true)
+            ? $this->resolvePelaksanaanService()->summarizeForScheduleCard($sempro, $dosenId)
+            : null;
 
         return [
             'jenis'              => 'SEMPRO',
@@ -367,6 +471,7 @@ class JadwalSidangDosenController extends Controller
             'waktu'              => $sempro->waktu_sempro,
             'ruangan'            => $sempro->ruangan,
             'judul_skripsi'      => $sempro->skripsi?->judul,
+            'pelaksanaan_status' => $pelaksanaanStatus,
             'mahasiswa'          => $mhs ? [
                 'id_mahasiswa'   => $mhs->id_mahasiswa,
                 'user_id'        => $mhs->user_id,

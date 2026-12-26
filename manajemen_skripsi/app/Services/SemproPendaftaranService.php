@@ -25,6 +25,10 @@ class SemproPendaftaranService
         'dokumen',
         'pengujiSempro.dosen',
         'nilaiSempro.pengujiSempro.dosen',
+        'penilaian.dosen',
+        'notulen',
+        'beritaAcara.ketuaPenguji',
+        'beritaAcara.penguji2',
         'logs',
         'adminVerifikator',
     ];
@@ -96,6 +100,26 @@ class SemproPendaftaranService
             ->where('id_skripsi', $skripsi->id_skripsi)
             ->orderByDesc('id_sempro')
             ->get();
+
+        $pelaksanaanService = app(SemproPelaksanaanService::class);
+        $riwayatSempro->each(function (Sempro $sempro) use ($pelaksanaanService): void {
+            $sempro->setAttribute('hasil_pelaksanaan', $pelaksanaanService->buildMahasiswaHasilPelaksanaan($sempro));
+            $sempro->makeHidden(['penilaian', 'notulen', 'beritaAcara']);
+
+            // Sanitasi log audit agar informasi penilaian/notulen/berita acara internal tidak bocor ke Mahasiswa sebelum pengesahan
+            $isSelesai = $sempro->status_pendaftaran === Sempro::STATUS_SELESAI;
+            $sempro->logs->each(function (SemproLog $log) use ($isSelesai): void {
+                $log->setAttribute('metadata', null);
+                if ($log->tindakan === 'FINALISASI_BERITA_ACARA') {
+                    $log->setAttribute(
+                        'catatan',
+                        $isSelesai
+                            ? 'Berita Acara Ujian telah difinalisasi oleh Ketua Tim Penguji.'
+                            : 'Berita Acara Ujian telah difinalisasi oleh Ketua Tim Penguji dan menunggu pengesahan Administrator.'
+                    );
+                }
+            });
+        });
 
         $semproAktif = $riwayatSempro->first(fn (Sempro $s) => $this->isBlockingSempro($s));
 
@@ -813,6 +837,12 @@ class SemproPendaftaranService
                     409
                 );
             }
+
+            app(SemproPelaksanaanService::class)->assertSiapDisahkanAdminAndSync(
+                $lockedSempro,
+                $admin,
+                $statusHasil
+            );
 
             $lockedSempro->update([
                 'status_sempro'      => $statusHasil,

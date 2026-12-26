@@ -233,8 +233,21 @@ class SemproPendaftaranFeatureTest extends TestCase
             $table->timestamps();
         });
 
+        Schema::create('penugasan_kaprodi', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('dosen_id');
+            $table->string('prodi');
+            $table->date('tanggal_mulai');
+            $table->date('tanggal_selesai')->nullable();
+            $table->boolean('is_aktif')->default(true);
+            $table->timestamps();
+        });
+
         $migration = require database_path('migrations/2026_12_24_000036_extend_sempro_for_registration_and_verification.php');
         $migration->up();
+
+        $migrationPelaksanaan = require database_path('migrations/2026_12_26_000037_create_sempro_pelaksanaan_tables.php');
+        $migrationPelaksanaan->up();
     }
 
     private function seedFixtures(): void
@@ -715,7 +728,9 @@ class SemproPendaftaranFeatureTest extends TestCase
 
         $this->assertSame(2, PengujiSempro::where('id_sempro', $semproId)->count());
 
-        // 5. Admin menetapkan hasil lulus -> B-CHAT Proposal room diarsipkan otomatis & Penugasan tetap AKTIF
+        // 5. Pelaksanaan Sempro lengkap (Penilaian semua penilai, Notulen, Finalisasi BA Penguji 1) -> Admin mengesahkan lulus
+        $this->completePelaksanaanSemproViaApi($semproId);
+
         $this->patchJson("/api/admin/sempro/{$semproId}/hasil", [
             'status_sempro' => 'lulus',
             'catatan_admin' => 'Lulus dengan revisi minor.',
@@ -736,8 +751,52 @@ class SemproPendaftaranFeatureTest extends TestCase
             'SUBMIT_REVISI',
             'VERIFIKASI_DOKUMEN',
             'SETUJUI_DAN_JADWALKAN',
+            'SIMPAN_PENILAIAN',
+            'SIMPAN_PENILAIAN',
+            'SIMPAN_PENILAIAN',
+            'SIMPAN_NOTULEN',
+            'FINALISASI_BERITA_ACARA',
             'PERBARUI_HASIL',
         ], $tindakanList);
+    }
+
+    private function completePelaksanaanSemproViaApi(int $semproId): void
+    {
+        $baseScore = [
+            'a1_kualitas_topik'           => 85,
+            'a2_kedalaman_materi'         => 85,
+            'a3_metodologi'               => 85,
+            'a4_teknik_penulisan'         => 85,
+            'a5_bahasa'                   => 85,
+            'a6_kualitas_referensi'       => 85,
+            'b1_penguasaan_materi'        => 85,
+            'b2_penyajian'                => 85,
+            'b3_kemampuan_mempertahankan' => 85,
+            'b4_sikap'                    => 85,
+        ];
+
+        Sanctum::actingAs($this->penguji1->user);
+        $this->putJson("/api/dosen/sempro/{$semproId}/penilaian", $baseScore)->assertOk();
+
+        Sanctum::actingAs($this->penguji2->user);
+        $this->putJson("/api/dosen/sempro/{$semproId}/penilaian", $baseScore)->assertOk();
+
+        Sanctum::actingAs($this->pembimbing1->user);
+        $this->putJson("/api/dosen/sempro/{$semproId}/penilaian", array_merge($baseScore, [
+            'c1_proses_pembimbingan' => 90,
+        ]))->assertOk();
+
+        Sanctum::actingAs($this->penguji1->user);
+        $this->putJson("/api/dosen/sempro/{$semproId}/notulen", [
+            'notulen_penguji_1' => 'Perjelas rumusan masalah pada BAB I.',
+            'notulen_penguji_2' => 'Lengkapi referensi jurnal 5 tahun terakhir.',
+        ])->assertOk();
+
+        $this->postJson("/api/dosen/sempro/{$semproId}/berita-acara/finalisasi", [
+            'lokasi_sidang' => 'Ruang Sidang 2',
+        ])->assertOk();
+
+        Sanctum::actingAs($this->adminUser);
     }
 
     // =========================================================================
@@ -1013,6 +1072,8 @@ class SemproPendaftaranFeatureTest extends TestCase
         $this->assertSame(0, SemproLog::where('sempro_id', $semproId)->where('tindakan', 'PERBARUI_JADWAL_DAN_PENGUJI')->count());
 
         // 5. Setelah status menjadi SELESAI, koreksi jadwal & penguji wajib ditolak 409
+        $this->completePelaksanaanSemproViaApi($semproId);
+
         $this->patchJson("/api/admin/sempro/{$semproId}/hasil", [
             'status_sempro' => 'lulus',
             'catatan_admin' => 'Selesai ujian.',
@@ -1382,6 +1443,8 @@ class SemproPendaftaranFeatureTest extends TestCase
             'penguji_1_id'   => $this->penguji1->id_dosen,
             'penguji_2_id'   => $this->penguji2->id_dosen,
         ])->assertOk();
+
+        $this->completePelaksanaanSemproViaApi($semproId);
 
         $this->patchJson("/api/admin/sempro/{$semproId}/hasil", [
             'status_sempro' => 'lulus',

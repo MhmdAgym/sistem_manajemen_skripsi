@@ -167,6 +167,7 @@ export default function PengujiPage() {
           <DosenScheduleCardList
             items={combinedExaminerSchedules}
             emptyMessage="Belum ada jadwal Seminar Proposal atau Ujian Skripsi dengan Anda sebagai Dosen Penguji."
+            onPelaksanaanUpdated={() => void fetchSchedules()}
           />
         )}
       </div>

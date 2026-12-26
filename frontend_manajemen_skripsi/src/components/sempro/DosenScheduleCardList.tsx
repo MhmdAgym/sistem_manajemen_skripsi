@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import {
   AlertCircle,
   Calendar,
+  ClipboardCheck,
   Download,
   ExternalLink,
   FileText,
@@ -13,6 +14,7 @@ import {
 } from "lucide-react";
 import axios from "@/lib/axios";
 import {
+  BERITA_ACARA_STATUS_META,
   PENDAFTARAN_STATUS_META,
   extractSemproApiErrorMessage,
   formatFileSize,
@@ -20,13 +22,19 @@ import {
   type DosenScheduleItem,
 } from "./sempro-types";
 import { DocxPreviewModal, type DocxPreviewPayload } from "./DocxPreviewModal";
+import { SemproPelaksanaanModal } from "./SemproPelaksanaanModal";
 
 interface DosenScheduleCardListProps {
   items: DosenScheduleItem[];
   emptyMessage: string;
+  onPelaksanaanUpdated?: () => void;
 }
 
-export function DosenScheduleCardList({ items, emptyMessage }: DosenScheduleCardListProps) {
+export function DosenScheduleCardList({
+  items,
+  emptyMessage,
+  onPelaksanaanUpdated,
+}: DosenScheduleCardListProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [docxOpen, setDocxOpen] = useState<boolean>(false);
   const [docxLoading, setDocxLoading] = useState<boolean>(false);
@@ -34,6 +42,7 @@ export function DosenScheduleCardList({ items, emptyMessage }: DosenScheduleCard
   const [docxTitle, setDocxTitle] = useState<string>("Naskah Proposal");
   const [docxData, setDocxData] = useState<DocxPreviewPayload | null>(null);
   const [activeSemproId, setActiveSemproId] = useState<number | null>(null);
+  const [pelaksanaanSemproId, setPelaksanaanSemproId] = useState<number | null>(null);
 
   const handleDownloadProposal = async (item: DosenScheduleItem, inline = false) => {
     if (!item.id_sempro || !item.proposal_dokumen) return;
@@ -267,10 +276,60 @@ export function DosenScheduleCardList({ items, emptyMessage }: DosenScheduleCard
                   </div>
                 </div>
               )}
+
+              {isSempro &&
+                item.id_sempro &&
+                item.status_pendaftaran &&
+                ["TERJADWAL", "SELESAI"].includes(item.status_pendaftaran) && (
+                  <div className="pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      {item.pelaksanaan_status && (
+                        <>
+                          <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 font-semibold text-slate-700">
+                            Nilai: {item.pelaksanaan_status.penilai_submitted}/{item.pelaksanaan_status.penilai_total}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full border font-semibold ${
+                              item.pelaksanaan_status.notulen_terisi
+                                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                : "bg-amber-50 text-amber-700 border-amber-200"
+                            }`}
+                          >
+                            Notulen: {item.pelaksanaan_status.notulen_terisi ? "Terisi" : "Belum"}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full border font-semibold ${
+                              BERITA_ACARA_STATUS_META[item.pelaksanaan_status.status_berita_acara].badgeClass
+                            }`}
+                          >
+                            {BERITA_ACARA_STATUS_META[item.pelaksanaan_status.status_berita_acara].label}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPelaksanaanSemproId(item.id_sempro ?? null)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shadow-sm transition"
+                    >
+                      <ClipboardCheck className="w-3.5 h-3.5" />
+                      {item.status_pendaftaran === "SELESAI"
+                        ? "Lihat Hasil Pelaksanaan"
+                        : "Pelaksanaan & Penilaian"}
+                    </button>
+                  </div>
+                )}
             </div>
           );
         })}
       </div>
+
+      <SemproPelaksanaanModal
+        open={pelaksanaanSemproId !== null}
+        semproId={pelaksanaanSemproId}
+        onClose={() => setPelaksanaanSemproId(null)}
+        onSaved={onPelaksanaanUpdated}
+      />
 
       <DocxPreviewModal
         open={docxOpen}

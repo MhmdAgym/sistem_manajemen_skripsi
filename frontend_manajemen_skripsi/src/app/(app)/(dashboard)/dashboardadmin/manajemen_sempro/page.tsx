@@ -1207,9 +1207,39 @@ export default function ManajemenSemproPage() {
                 {/* Pembaruan Hasil Akhir Sempro */}
                 {["TERJADWAL", "SELESAI"].includes(detail.sempro.status_pendaftaran) && (
                   <div className="p-5 rounded-2xl border border-blue-200 bg-blue-50/30 space-y-3">
-                    <h3 className="text-xs font-bold uppercase tracking-wide text-blue-900">
-                      Hasil Akhir Seminar Proposal (Otomatis Arsip Ruang B-CHAT Proposal saat Lulus)
-                    </h3>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-xs font-bold uppercase tracking-wide text-blue-900">
+                        Hasil Akhir Seminar Proposal (Otomatis Arsip Ruang B-CHAT Proposal saat Lulus)
+                      </h3>
+                      <a
+                        href="/dashboardadmin/berita_acara"
+                        className="text-[11px] font-bold text-emerald-700 hover:underline"
+                      >
+                        Buka Halaman Berita Acara & Cetak →
+                      </a>
+                    </div>
+                    {detail.sempro.berita_acara ? (
+                      <div className="p-3 rounded-xl bg-white border border-blue-100 text-xs flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          Status Berita Acara:{" "}
+                          <strong className="text-indigo-800">
+                            {detail.sempro.berita_acara.status_berita_acara}
+                          </strong>{" "}
+                          • Nilai Akhir:{" "}
+                          <strong className="text-emerald-700">
+                            {Number(detail.sempro.berita_acara.nilai_akhir).toFixed(2)} (
+                            {detail.sempro.berita_acara.nilai_huruf})
+                          </strong>
+                        </span>
+                        <span className="uppercase font-bold text-slate-700">
+                          Usulan: {detail.sempro.berita_acara.rekomendasi_hasil}
+                        </span>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-3 py-2 rounded-xl">
+                        Pengesahan hasil akhir mewajibkan Penguji 1, Penguji 2, dan Pembimbing mengisi Lembar Penilaian, Notulen terisi, serta Penguji 1 memfinalisasi Berita Acara Ujian.
+                      </p>
+                    )}
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                       <select
                         value={statusHasil}
@@ -1230,7 +1260,11 @@ export default function ManajemenSemproPage() {
                     <button
                       type="button"
                       onClick={handleUpdateResult}
-                      disabled={submittingResult}
+                      disabled={
+                        submittingResult ||
+                        !detail.sempro.berita_acara ||
+                        detail.sempro.berita_acara.status_berita_acara === "DRAFT"
+                      }
                       className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold disabled:opacity-50"
                     >
                       {submittingResult ? "Menyimpan..." : "Simpan Hasil Akhir Sempro"}

@@ -1028,11 +1028,12 @@ class AcademicNotificationDispatcher
     {
         DB::afterCommit(function () use ($sempro, $log, $statusHasil) {
             try {
-                $fresh = Sempro::with(['skripsi.mahasiswa.user'])->find($sempro->id_sempro) ?? $sempro;
+                $fresh = Sempro::with(['skripsi.mahasiswa.user', 'pengujiSempro.dosen.user'])->find($sempro->id_sempro) ?? $sempro;
                 $mahasiswa = $fresh->skripsi?->mahasiswa;
                 $mahasiswaNama = $mahasiswa?->nama_mahasiswa ?? 'Mahasiswa';
                 $mahasiswaNim = $mahasiswa?->NIM ?? '-';
                 $isLulus = $statusHasil === 'lulus';
+                $hasilLabel = $isLulus ? 'LULUS' : 'TIDAK LULUS';
                 $catatan = $log->catatan ? " Catatan: \"{$log->catatan}\"" : '';
                 $identity = "sempro:{$fresh->id_sempro}:hasil:log_{$log->id}";
 
@@ -1058,7 +1059,6 @@ class AcademicNotificationDispatcher
                 }
 
                 foreach ($this->resolveActiveProposalAdvisorUsers((int) $fresh->id_skripsi) as $advisorUser) {
-                    $hasilLabel = $isLulus ? 'LULUS' : 'TIDAK LULUS';
                     $this->notificationService->send(
                         $advisorUser,
                         'sempro',
@@ -1076,8 +1076,114 @@ class AcademicNotificationDispatcher
                         ]
                     );
                 }
+
+                foreach ($fresh->pengujiSempro as $penguji) {
+                    $pengujiUser = $penguji->dosen?->user;
+                    if (!$pengujiUser) {
+                        continue;
+                    }
+                    $this->notificationService->send(
+                        $pengujiUser,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => 'Hasil Sempro Disahkan Admin',
+                            'message'  => "Hasil Seminar Proposal {$mahasiswaNama} ({$mahasiswaNim}) telah disahkan Admin dengan keputusan {$hasilLabel}.{$catatan}",
+                            'url'      => '/dashboarddosen/penguji',
+                            'metadata' => [
+                                'sempro_id'     => $fresh->id_sempro,
+                                'status_sempro' => $statusHasil,
+                                'log_id'        => $log->id,
+                                'event_code'    => 'EVT-SEMPRO-08',
+                            ],
+                        ]
+                    );
+                }
             } catch (\Throwable $e) {
                 Log::error("Gagal mengirim notifikasi EVT-SEMPRO-08 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SEMPRO-09: Seluruh penilai wajib (Penguji 1, Penguji 2, Pembimbing) telah mengirim nilai.
+     * Penerima: Penguji 1 (Ketua Tim Penguji) untuk menyusun/memfinalisasi Berita Acara.
+     */
+    public function dispatchEvtSemproPenilaianLengkap(Sempro $sempro, SemproLog $log): void
+    {
+        DB::afterCommit(function () use ($sempro, $log) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa', 'pengujiSempro.dosen.user'])->find($sempro->id_sempro) ?? $sempro;
+                $mhs = $fresh->skripsi?->mahasiswa;
+                $mahasiswaNama = $mhs?->nama_mahasiswa ?? 'Mahasiswa';
+                $mahasiswaNim = $mhs?->NIM ?? '-';
+
+                $penguji1 = $fresh->pengujiSempro->firstWhere('peran', 'penguji 1');
+                $penguji1User = $penguji1?->dosen?->user;
+                if (!$penguji1User) {
+                    return;
+                }
+
+                $this->notificationService->send(
+                    $penguji1User,
+                    'sempro',
+                    "sempro:{$fresh->id_sempro}:penilaian_lengkap:log_{$log->id}",
+                    [
+                        'title'    => 'Penilaian Sempro Telah Lengkap',
+                        'message'  => "Seluruh penilai Seminar Proposal {$mahasiswaNama} ({$mahasiswaNim}) telah mengirim nilai. Silakan lengkapi notulen dan finalisasi Berita Acara Ujian.",
+                        'url'      => '/dashboarddosen/penguji',
+                        'metadata' => [
+                            'sempro_id'  => $fresh->id_sempro,
+                            'log_id'     => $log->id,
+                            'event_code' => 'EVT-SEMPRO-09',
+                        ],
+                    ]
+                );
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-09 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SEMPRO-10: Penguji 1 memfinalisasi Berita Acara Ujian Sempro.
+     * Penerima: Seluruh Admin aktif di /dashboardadmin/berita_acara.
+     */
+    public function dispatchEvtSemproBeritaAcaraFinal(Sempro $sempro, SemproLog $log): void
+    {
+        DB::afterCommit(function () use ($sempro, $log) {
+            try {
+                $fresh = Sempro::with(['skripsi.mahasiswa', 'beritaAcara'])->find($sempro->id_sempro) ?? $sempro;
+                $mhs = $fresh->skripsi?->mahasiswa;
+                $mahasiswaNama = $mhs?->nama_mahasiswa ?? 'Mahasiswa';
+                $mahasiswaNim = $mhs?->NIM ?? '-';
+                $ba = $fresh->beritaAcara;
+                $nilaiStr = $ba ? number_format((float) $ba->nilai_akhir, 2, ',', '.') . " ({$ba->nilai_huruf})" : '-';
+                $identity = "sempro:{$fresh->id_sempro}:ba_final:log_{$log->id}";
+
+                foreach ($this->resolveActiveAdminUsers() as $adminUser) {
+                    $this->notificationService->send(
+                        $adminUser,
+                        'sempro',
+                        $identity,
+                        [
+                            'title'    => 'Berita Acara Sempro Siap Disahkan',
+                            'message'  => "Berita Acara Seminar Proposal {$mahasiswaNama} ({$mahasiswaNim}) telah difinalisasi Ketua Penguji dengan nilai {$nilaiStr} dan menunggu pengesahan akhir Anda.",
+                            'url'      => '/dashboardadmin/berita_acara',
+                            'metadata' => [
+                                'sempro_id'  => $fresh->id_sempro,
+                                'log_id'     => $log->id,
+                                'event_code' => 'EVT-SEMPRO-10',
+                            ],
+                        ]
+                    );
+                }
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SEMPRO-10 untuk sempro [{$sempro->id_sempro}]: " . $e->getMessage(), [
                     'exception' => $e,
                 ]);
             }

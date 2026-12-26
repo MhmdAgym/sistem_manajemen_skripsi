@@ -29,10 +29,122 @@ import {
   formatTanggalIndonesia,
   type MahasiswaSemproStatusData,
   type SemproDokumenItem,
+  type SemproHasilPelaksanaanMahasiswa,
   type SemproItem,
   type SemproSlotDefinition,
 } from "@/components/sempro/sempro-types";
 import { DocxPreviewModal, type DocxPreviewPayload } from "@/components/sempro/DocxPreviewModal";
+
+function SemproHasilPelaksanaanBox({
+  hasil,
+  fallbackStatus,
+}: {
+  hasil: SemproHasilPelaksanaanMahasiswa;
+  fallbackStatus: "lulus" | "tidak lulus";
+}) {
+  const keputusan = hasil.keputusan_akhir ?? fallbackStatus;
+  const isLulus = keputusan === "lulus";
+
+  return (
+    <div
+      className={`p-5 rounded-2xl border space-y-4 ${
+        isLulus
+          ? "bg-emerald-50/50 border-emerald-200"
+          : "bg-rose-50/50 border-rose-200"
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3
+          className={`text-xs font-bold uppercase tracking-wide flex items-center gap-2 ${
+            isLulus ? "text-emerald-950" : "text-rose-950"
+          }`}
+        >
+          <Award className={`w-4 h-4 ${isLulus ? "text-emerald-700" : "text-rose-700"}`} />
+          Hasil Evaluasi & Notulen Seminar Proposal
+        </h3>
+        {hasil.nomor_berita_acara && (
+          <span
+            className={`text-[11px] font-semibold ${
+              isLulus ? "text-emerald-800" : "text-rose-800"
+            }`}
+          >
+            No. BA: {hasil.nomor_berita_acara}
+          </span>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+        <div className="p-3 rounded-xl bg-white border border-slate-200/80">
+          <p className="text-[11px] text-slate-500">Status Kelulusan</p>
+          <p
+            className={`font-bold uppercase mt-0.5 ${
+              isLulus ? "text-emerald-700" : "text-rose-700"
+            }`}
+          >
+            {keputusan}
+          </p>
+        </div>
+        <div className="p-3 rounded-xl bg-white border border-slate-200/80">
+          <p className="text-[11px] text-slate-500">Nilai Akhir (NA)</p>
+          <p className="font-bold text-slate-900 mt-0.5">
+            {hasil.nilai_akhir !== null && hasil.nilai_akhir !== undefined
+              ? Number(hasil.nilai_akhir).toFixed(2)
+              : "-"}
+          </p>
+        </div>
+        <div className="p-3 rounded-xl bg-white border border-slate-200/80">
+          <p className="text-[11px] text-slate-500">Huruf Mutu</p>
+          <p
+            className={`font-bold mt-0.5 ${
+              isLulus ? "text-emerald-800" : "text-rose-800"
+            }`}
+          >
+            {hasil.nilai_huruf ?? "-"}
+          </p>
+        </div>
+        <div className="p-3 rounded-xl bg-white border border-slate-200/80">
+          <p className="text-[11px] text-slate-500">Angka Mutu</p>
+          <p className="font-bold text-slate-900 mt-0.5">
+            {hasil.angka_mutu !== null && hasil.angka_mutu !== undefined
+              ? Number(hasil.angka_mutu).toFixed(2)
+              : "-"}
+          </p>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+        <div className="p-3.5 rounded-xl bg-white border border-slate-200/80 space-y-1">
+          <p className="font-bold text-slate-800">Hasil Notulen Penguji 1</p>
+          <p className="text-slate-700 whitespace-pre-line">
+            {hasil.notulen_penguji_1 || "-"}
+          </p>
+        </div>
+        <div className="p-3.5 rounded-xl bg-white border border-slate-200/80 space-y-1">
+          <p className="font-bold text-slate-800">Hasil Notulen Penguji 2</p>
+          <p className="text-slate-700 whitespace-pre-line">
+            {hasil.notulen_penguji_2 || "-"}
+          </p>
+        </div>
+      </div>
+
+      {(hasil.catatan_pembimbing || hasil.tenggat_revisi) && (
+        <div className="p-3 rounded-xl bg-white border border-slate-200/80 text-xs text-slate-700 space-y-1">
+          {hasil.catatan_pembimbing && (
+            <p>
+              <strong>Catatan Pembimbing:</strong> {hasil.catatan_pembimbing}
+            </p>
+          )}
+          {hasil.tenggat_revisi && (
+            <p>
+              <strong>Tenggat Revisi:</strong>{" "}
+              {formatTanggalIndonesia(hasil.tenggat_revisi)}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function SemproMahasiswaPage() {
   const [data, setData] = useState<MahasiswaSemproStatusData | null>(null);
@@ -80,6 +192,16 @@ export default function SemproMahasiswaPage() {
 
   const activeSempro: SemproItem | null = data?.sempro_aktif ?? null;
   const isRevisionMode = activeSempro?.status_pendaftaran === "REVISI_BERKAS";
+
+  const latestFailedSempro = useMemo<SemproItem | null>(() => {
+    if (activeSempro) return null;
+    return (
+      (data?.riwayat_sempro ?? []).find(
+        (item) =>
+          item.status_pendaftaran === "SELESAI" && item.status_sempro === "tidak lulus"
+      ) ?? null
+    );
+  }, [activeSempro, data]);
 
   const currentDocMap = useMemo(() => {
     const map: Record<string, SemproDokumenItem> = {};
@@ -363,6 +485,257 @@ export default function SemproMahasiswaPage() {
         </div>
       ) : (
         <>
+          {/* Kartu Status Pendaftaran Aktif, Jadwal, Penguji & Hasil Evaluasi (Paling Atas Saat Aktif) */}
+          {activeSempro && (
+            <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                <div>
+                  <h2 className="font-bold text-slate-800 text-sm flex items-center gap-2">
+                    <Calendar className="w-4 h-4 text-emerald-600" />
+                    Status Pendaftaran & Jadwal Sempro Anda (#{activeSempro.id_sempro})
+                  </h2>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Diajukan pada {formatTanggalIndonesia(activeSempro.diajukan_at ?? activeSempro.created_at)}
+                  </p>
+                </div>
+                {activeStatusMeta && (
+                  <span
+                    className={`px-3 py-1 rounded-full border text-xs font-bold ${activeStatusMeta.badgeClass}`}
+                  >
+                    {activeStatusMeta.label}
+                  </span>
+                )}
+              </div>
+
+              {/* Jadwal & Penguji */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 space-y-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                    Jadwal Seminar Proposal
+                  </p>
+                  {activeSempro.status_pendaftaran === "TERJADWAL" ||
+                  activeSempro.status_pendaftaran === "SELESAI" ? (
+                    <div className="space-y-1.5 text-xs">
+                      <p className="font-bold text-slate-800 flex items-center gap-2">
+                        <Calendar className="w-4 h-4 text-emerald-600" />
+                        {formatTanggalIndonesia(activeSempro.tanggal_sempro)} •{" "}
+                        {activeSempro.waktu_sempro || "-"}
+                      </p>
+                      <p className="text-slate-600 flex items-center gap-2">
+                        <MapPin className="w-4 h-4 text-teal-600" />
+                        Ruangan: {activeSempro.ruangan || "-"}
+                      </p>
+                      {activeSempro.status_pendaftaran === "SELESAI" && (
+                        <p className="pt-1">
+                          Hasil Akhir:{" "}
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-bold text-[11px] ${
+                              activeSempro.status_sempro === "lulus"
+                                ? "bg-emerald-100 text-emerald-800"
+                                : "bg-rose-100 text-rose-800"
+                            }`}
+                          >
+                            {activeSempro.status_sempro.toUpperCase()}
+                          </span>
+                        </p>
+                      )}
+                    </div>
+                  ) : activeSempro.status_pendaftaran === "BERKAS_DISETUJUI" ? (
+                    <p className="text-xs text-indigo-700 font-medium">
+                      Berkas persyaratan Anda telah disetujui Administrator. Jadwal ujian dan dosen penguji sedang disiapkan pada tahap penjadwalan.
+                    </p>
+                  ) : (
+                    <p className="text-xs text-slate-500">
+                      Jadwal resmi akan ditetapkan oleh Administrator setelah seluruh 9 berkas dinyatakan terverifikasi.
+                    </p>
+                  )}
+                </div>
+
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 space-y-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                    Dosen Penguji Sempro
+                  </p>
+                  {(activeSempro.penguji_sempro ?? []).length === 0 ? (
+                    <p className="text-xs text-slate-500">Belum ditetapkan Administrator.</p>
+                  ) : (
+                    <div className="space-y-1.5 text-xs">
+                      {(activeSempro.penguji_sempro ?? []).map((p) => (
+                        <div key={p.id_penguji_sempro} className="flex items-center justify-between">
+                          <span className="capitalize font-semibold text-slate-700">{p.peran}:</span>
+                          <span className="font-bold text-slate-800">{p.dosen?.nama_dosen ?? "-"}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Hasil Nilai Akhir & Notulen Resmi (Read-Only Khusus Mahasiswa Setelah SELESAI) */}
+              {activeSempro.status_pendaftaran === "SELESAI" && activeSempro.hasil_pelaksanaan && (
+                <SemproHasilPelaksanaanBox
+                  hasil={activeSempro.hasil_pelaksanaan}
+                  fallbackStatus={activeSempro.status_sempro}
+                />
+              )}
+
+              {activeSempro.catatan_admin && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                  <p className="font-bold">Catatan Administrator:</p>
+                  <p>{activeSempro.catatan_admin}</p>
+                </div>
+              )}
+
+              {/* Status 9 Dokumen yang Sudah Diunggah */}
+              <div className="space-y-3">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-500 flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-emerald-600" />
+                  Status 9 Dokumen Persyaratan ({(activeSempro.dokumen_terkini ?? []).length} / 9 terunggah)
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {slots.map((slot) => {
+                    const doc = currentDocMap[slot.kode];
+                    const docMeta = doc ? DOKUMEN_STATUS_META[doc.status_dokumen] : null;
+                    const needsAttention =
+                      doc?.status_dokumen === "PERLU_PERBAIKAN" || doc?.status_dokumen === "DITOLAK";
+                    const isVerifiedDoc = doc?.status_dokumen === "TERVERIFIKASI";
+                    return (
+                      <div
+                        key={slot.kode}
+                        className={`p-3.5 rounded-2xl border flex flex-col justify-between gap-2 ${
+                          needsAttention
+                            ? "border-rose-300 bg-rose-50/60"
+                            : isVerifiedDoc
+                              ? "border-emerald-200 bg-emerald-50/40"
+                              : "border-slate-200 bg-slate-50/60"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-bold text-slate-800">
+                              {slot.urutan}. {slot.nama}
+                            </p>
+                            {doc?.jenis_alternatif && (
+                              <p className="text-[11px] text-slate-600">
+                                Jenis dipilih: <span className="uppercase font-semibold">{doc.jenis_alternatif}</span>
+                              </p>
+                            )}
+                            {doc && (
+                              <p className="text-[11px] text-slate-500">
+                                Versi {doc.versi_ke} • {doc.file_ext.toUpperCase()} •{" "}
+                                {formatFileSize(doc.file_size_bytes)}
+                              </p>
+                            )}
+                          </div>
+                          {docMeta && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full border text-[10px] font-bold shrink-0 ${docMeta.badgeClass}`}
+                            >
+                              {docMeta.label}
+                            </span>
+                          )}
+                        </div>
+
+                        {doc?.catatan_admin && (
+                          <p className="text-[11px] text-rose-700 bg-rose-50 px-2.5 py-1.5 rounded-xl border border-rose-100">
+                            Catatan: {doc.catatan_admin}
+                          </p>
+                        )}
+
+                        {doc && (
+                          <div className="flex items-center gap-2 pt-1">
+                            {(doc.file_ext === "pdf" || doc.file_ext === "docx") && (
+                              <button
+                                type="button"
+                                onClick={() => handlePreviewOwnDoc(activeSempro.id_sempro, slot.nama, doc)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                              >
+                                <ExternalLink className="w-3 h-3" /> Pratinjau
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadOwnDoc(activeSempro.id_sempro, doc, false)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                            >
+                              <Download className="w-3 h-3" /> Unduh
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Ringkasan Hasil & Notulen Percobaan Sebelumnya yang TIDAK LULUS (Paling Atas Saat Siap Daftar Ulang) */}
+          {!activeSempro && latestFailedSempro && (
+            <div className="bg-white p-6 rounded-3xl border border-rose-200 shadow-sm space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-100 pb-4">
+                <div>
+                  <h2 className="font-bold text-rose-950 text-sm flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600" />
+                    Hasil Seminar Proposal Sebelumnya (#{latestFailedSempro.id_sempro}) — Perlu Mengulang
+                  </h2>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Diajukan pada{" "}
+                    {formatTanggalIndonesia(latestFailedSempro.diajukan_at ?? latestFailedSempro.created_at)}
+                  </p>
+                </div>
+                <span className="px-3 py-1 rounded-full border text-xs font-bold bg-rose-100 text-rose-800 border-rose-200">
+                  TIDAK LULUS
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 space-y-1.5 text-xs">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                    Jadwal Sempro Terakhir
+                  </p>
+                  <p className="font-bold text-slate-800 flex items-center gap-2">
+                    <Calendar className="w-4 h-4 text-emerald-600" />
+                    {formatTanggalIndonesia(latestFailedSempro.tanggal_sempro)} •{" "}
+                    {latestFailedSempro.waktu_sempro || "-"}
+                  </p>
+                  <p className="text-slate-600 flex items-center gap-2">
+                    <MapPin className="w-4 h-4 text-teal-600" />
+                    Ruangan: {latestFailedSempro.ruangan || "-"}
+                  </p>
+                </div>
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 space-y-1.5 text-xs">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                    Dosen Penguji Sempro
+                  </p>
+                  {(latestFailedSempro.penguji_sempro ?? []).map((p) => (
+                    <div key={p.id_penguji_sempro} className="flex items-center justify-between">
+                      <span className="capitalize font-semibold text-slate-700">{p.peran}:</span>
+                      <span className="font-bold text-slate-800">{p.dosen?.nama_dosen ?? "-"}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {latestFailedSempro.hasil_pelaksanaan && (
+                <SemproHasilPelaksanaanBox
+                  hasil={latestFailedSempro.hasil_pelaksanaan}
+                  fallbackStatus="tidak lulus"
+                />
+              )}
+
+              {latestFailedSempro.catatan_admin && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                  <p className="font-bold">Catatan Administrator:</p>
+                  <p>{latestFailedSempro.catatan_admin}</p>
+                </div>
+              )}
+
+              <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-xs text-blue-900">
+                Gunakan catatan hasil notulen penguji di atas untuk memperbaiki proposal bersama Pembimbing, lalu ajukan pendaftaran Sempro ulang melalui formulir di bawah ini.
+              </div>
+            </div>
+          )}
+
           {/* Checklist Kelayakan Akademik + Pembimbing Proposal Aktif */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm space-y-4">
@@ -465,182 +838,6 @@ export default function SemproMahasiswaPage() {
               </div>
             </div>
           </div>
-
-          {/* Kartu Status Pendaftaran Aktif & Jadwal / Penguji */}
-          {activeSempro && (
-            <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-                <div>
-                  <h2 className="font-bold text-slate-800 text-sm flex items-center gap-2">
-                    <Calendar className="w-4 h-4 text-emerald-600" />
-                    Status Pendaftaran & Jadwal Sempro Anda (#{activeSempro.id_sempro})
-                  </h2>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    Diajukan pada {formatTanggalIndonesia(activeSempro.diajukan_at ?? activeSempro.created_at)}
-                  </p>
-                </div>
-                {activeStatusMeta && (
-                  <span
-                    className={`px-3 py-1 rounded-full border text-xs font-bold ${activeStatusMeta.badgeClass}`}
-                  >
-                    {activeStatusMeta.label}
-                  </span>
-                )}
-              </div>
-
-              {activeSempro.catatan_admin && (
-                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
-                  <p className="font-bold">Catatan Administrator:</p>
-                  <p>{activeSempro.catatan_admin}</p>
-                </div>
-              )}
-
-              {/* Jadwal & Penguji */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 space-y-2">
-                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                    Jadwal Seminar Proposal
-                  </p>
-                  {activeSempro.status_pendaftaran === "TERJADWAL" ||
-                  activeSempro.status_pendaftaran === "SELESAI" ? (
-                    <div className="space-y-1.5 text-xs">
-                      <p className="font-bold text-slate-800 flex items-center gap-2">
-                        <Calendar className="w-4 h-4 text-emerald-600" />
-                        {formatTanggalIndonesia(activeSempro.tanggal_sempro)} •{" "}
-                        {activeSempro.waktu_sempro || "-"}
-                      </p>
-                      <p className="text-slate-600 flex items-center gap-2">
-                        <MapPin className="w-4 h-4 text-teal-600" />
-                        Ruangan: {activeSempro.ruangan || "-"}
-                      </p>
-                      {activeSempro.status_pendaftaran === "SELESAI" && (
-                        <p className="pt-1">
-                          Hasil Akhir:{" "}
-                          <span
-                            className={`px-2 py-0.5 rounded-full font-bold text-[11px] ${
-                              activeSempro.status_sempro === "lulus"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : "bg-rose-100 text-rose-800"
-                            }`}
-                          >
-                            {activeSempro.status_sempro.toUpperCase()}
-                          </span>
-                        </p>
-                      )}
-                    </div>
-                  ) : activeSempro.status_pendaftaran === "BERKAS_DISETUJUI" ? (
-                    <p className="text-xs text-indigo-700 font-medium">
-                      Berkas persyaratan Anda telah disetujui Administrator. Jadwal ujian dan dosen penguji sedang disiapkan pada tahap penjadwalan.
-                    </p>
-                  ) : (
-                    <p className="text-xs text-slate-500">
-                      Jadwal resmi akan ditetapkan oleh Administrator setelah seluruh 9 berkas dinyatakan terverifikasi.
-                    </p>
-                  )}
-                </div>
-
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 space-y-2">
-                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                    Dosen Penguji Sempro
-                  </p>
-                  {(activeSempro.penguji_sempro ?? []).length === 0 ? (
-                    <p className="text-xs text-slate-500">Belum ditetapkan Administrator.</p>
-                  ) : (
-                    <div className="space-y-1.5 text-xs">
-                      {(activeSempro.penguji_sempro ?? []).map((p) => (
-                        <div key={p.id_penguji_sempro} className="flex items-center justify-between">
-                          <span className="capitalize font-semibold text-slate-700">{p.peran}:</span>
-                          <span className="font-bold text-slate-800">{p.dosen?.nama_dosen ?? "-"}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Status 9 Dokumen yang Sudah Diunggah */}
-              <div className="space-y-3">
-                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-500 flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-emerald-600" />
-                  Status 9 Dokumen Persyaratan ({(activeSempro.dokumen_terkini ?? []).length} / 9 terunggah)
-                </h3>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {slots.map((slot) => {
-                    const doc = currentDocMap[slot.kode];
-                    const docMeta = doc ? DOKUMEN_STATUS_META[doc.status_dokumen] : null;
-                    const needsAttention =
-                      doc?.status_dokumen === "PERLU_PERBAIKAN" || doc?.status_dokumen === "DITOLAK";
-                    const isVerifiedDoc = doc?.status_dokumen === "TERVERIFIKASI";
-                    return (
-                      <div
-                        key={slot.kode}
-                        className={`p-3.5 rounded-2xl border flex flex-col justify-between gap-2 ${
-                          needsAttention
-                            ? "border-rose-300 bg-rose-50/60"
-                            : isVerifiedDoc
-                              ? "border-emerald-200 bg-emerald-50/40"
-                              : "border-slate-200 bg-slate-50/60"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <p className="text-xs font-bold text-slate-800">
-                              {slot.urutan}. {slot.nama}
-                            </p>
-                            {doc?.jenis_alternatif && (
-                              <p className="text-[11px] text-slate-600">
-                                Jenis dipilih: <span className="uppercase font-semibold">{doc.jenis_alternatif}</span>
-                              </p>
-                            )}
-                            {doc && (
-                              <p className="text-[11px] text-slate-500">
-                                Versi {doc.versi_ke} • {doc.file_ext.toUpperCase()} •{" "}
-                                {formatFileSize(doc.file_size_bytes)}
-                              </p>
-                            )}
-                          </div>
-                          {docMeta && (
-                            <span
-                              className={`px-2 py-0.5 rounded-full border text-[10px] font-bold shrink-0 ${docMeta.badgeClass}`}
-                            >
-                              {docMeta.label}
-                            </span>
-                          )}
-                        </div>
-
-                        {doc?.catatan_admin && (
-                          <p className="text-[11px] text-rose-700 bg-rose-50 px-2.5 py-1.5 rounded-xl border border-rose-100">
-                            Catatan: {doc.catatan_admin}
-                          </p>
-                        )}
-
-                        {doc && (
-                          <div className="flex items-center gap-2 pt-1">
-                            {(doc.file_ext === "pdf" || doc.file_ext === "docx") && (
-                              <button
-                                type="button"
-                                onClick={() => handlePreviewOwnDoc(activeSempro.id_sempro, slot.nama, doc)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-                              >
-                                <ExternalLink className="w-3 h-3" /> Pratinjau
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => handleDownloadOwnDoc(activeSempro.id_sempro, doc, false)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-                            >
-                              <Download className="w-3 h-3" /> Unduh
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          )}
 
           {/* Form Pengajuan Baru ATAU Form Revisi Berkas */}
           {((!activeSempro && data?.layak_mendaftar) || isRevisionMode) && (
@@ -801,8 +998,18 @@ export default function SemproMahasiswaPage() {
                         </div>
                         <span className={`px-2.5 py-0.5 rounded-full border text-[11px] font-bold ${meta.badgeClass}`}>
                           {meta.label}
+                          {item.status_pendaftaran === "SELESAI"
+                            ? ` (${item.status_sempro.toUpperCase()})`
+                            : ""}
                         </span>
                       </div>
+
+                      {item.hasil_pelaksanaan && (
+                        <SemproHasilPelaksanaanBox
+                          hasil={item.hasil_pelaksanaan}
+                          fallbackStatus={item.status_sempro}
+                        />
+                      )}
 
                       {(item.logs ?? []).length > 0 && (
                         <div className="space-y-1.5 border-l-2 border-emerald-200 pl-3">

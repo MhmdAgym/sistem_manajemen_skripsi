@@ -9,8 +9,11 @@ use App\Http\Requests\Admin\UpdateHasilSemproRequest;
 use App\Http\Requests\Admin\UpdateJadwalPengujiSemproRequest;
 use App\Http\Requests\Admin\VerifySemproDokumenRequest;
 use App\Models\Sempro;
+use App\Models\SemproBeritaAcara;
 use App\Models\SemproDokumen;
+use App\Services\SemproPelaksanaanService;
 use App\Services\SemproPendaftaranService;
+use App\Services\SemproTemplateDocxService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -21,8 +24,20 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 class SemproAdminController extends Controller
 {
     public function __construct(
-        private readonly SemproPendaftaranService $service
+        private readonly SemproPendaftaranService $service,
+        private readonly ?SemproPelaksanaanService $pelaksanaanService = null,
+        private readonly ?SemproTemplateDocxService $docxTemplateService = null
     ) {
+    }
+
+    private function resolvePelaksanaanService(): SemproPelaksanaanService
+    {
+        return $this->pelaksanaanService ?? app(SemproPelaksanaanService::class);
+    }
+
+    private function resolveDocxTemplateService(): SemproTemplateDocxService
+    {
+        return $this->docxTemplateService ?? app(SemproTemplateDocxService::class);
     }
 
     /**
@@ -282,6 +297,110 @@ class SemproAdminController extends Controller
         } catch (\DomainException $e) {
             return $this->domainErrorResponse($e);
         }
+    }
+
+    /**
+     * [ADMIN] Menampilkan daftar antrean & arsip Berita Acara Ujian Seminar Proposal.
+     */
+    public function beritaAcaraIndex(Request $request): JsonResponse
+    {
+        Gate::authorize('adminAction', Sempro::class);
+
+        $data = $this->resolvePelaksanaanService()->listBeritaAcaraAdmin([
+            'status_berita_acara' => $request->query('status_berita_acara'),
+            'fakultas'            => $request->query('fakultas'),
+            'prodi'               => $request->query('prodi'),
+            'search'              => $request->query('search'),
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'data'   => $data,
+        ]);
+    }
+
+    /**
+     * [ADMIN] Mengambil detail lengkap pelaksanaan Sempro (penilaian semua penilai, notulen, berita acara) untuk pratinjau cetak & pengesahan.
+     */
+    public function pelaksanaanShow(int|string $id): JsonResponse
+    {
+        Gate::authorize('adminAction', Sempro::class);
+
+        try {
+            return response()->json([
+                'status' => 'success',
+                'data'   => $this->resolvePelaksanaanService()->getPelaksanaanForAdmin($id),
+            ]);
+        } catch (\DomainException $e) {
+            return $this->domainErrorResponse($e);
+        }
+    }
+
+    /**
+     * [ADMIN] Mengunduh berkas DOCX resmi UNUHA yang terisi otomatis dari pelaksanaan Sempro (TTD tetap kosong).
+     */
+    public function downloadDokumenPelaksanaanDocx(int|string $id, string $jenis): BinaryFileResponse|JsonResponse
+    {
+        Gate::authorize('adminAction', Sempro::class);
+
+        if (!in_array($jenis, SemproTemplateDocxService::VALID_TYPES, true)) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Jenis dokumen pelaksanaan tidak valid.',
+            ], 422);
+        }
+
+        $pelaksanaanService = $this->resolvePelaksanaanService();
+        $sempro = $pelaksanaanService->loadSemproPelaksanaan($id);
+
+        if (!in_array($sempro->status_pendaftaran, [Sempro::STATUS_TERJADWAL, Sempro::STATUS_SELESAI], true)) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Dokumen pelaksanaan hanya tersedia untuk Sempro berstatus TERJADWAL atau SELESAI.',
+            ], 409);
+        }
+
+        if ($jenis === 'penilaian') {
+            $mandatory = $pelaksanaanService->resolveMandatoryAssessors($sempro);
+            $submittedIds = $sempro->penilaian->whereNotNull('submitted_at')->pluck('dosen_id')->all();
+            if ($mandatory->whereIn('dosen_id', $submittedIds)->count() < $mandatory->count()) {
+                return response()->json([
+                    'status'  => 'error',
+                    'message' => 'Lembar Penilaian DOCX hanya dapat diunduh setelah seluruh penilai mengirim nilai.',
+                ], 409);
+            }
+        } else {
+            $ba = $sempro->beritaAcara;
+            if (!$ba || !in_array($ba->status_berita_acara, [
+                SemproBeritaAcara::STATUS_DIFINALISASI_PENGUJI,
+                SemproBeritaAcara::STATUS_DISAHKAN_ADMIN,
+            ], true)) {
+                return response()->json([
+                    'status'  => 'error',
+                    'message' => 'Dokumen DOCX hanya dapat diunduh setelah Berita Acara difinalisasi Penguji 1.',
+                ], 409);
+            }
+        }
+
+        $prodi = $sempro->skripsi?->mahasiswa?->prodi;
+        $kaprodiAktif = $pelaksanaanService->resolveActiveKaprodi($prodi);
+        $pembimbingAktif = $this->service->resolveActiveProposalAdvisors((int) $sempro->id_skripsi);
+
+        $tempPath = $this->resolveDocxTemplateService()->generatePopulatedDocx(
+            $sempro,
+            $jenis,
+            $kaprodiAktif,
+            $pembimbingAktif
+        );
+
+        $nimSafe = preg_replace('/[^A-Za-z0-9_\-]/', '_', (string) ($sempro->skripsi?->mahasiswa?->NIM ?: $sempro->id_sempro));
+        $jenisSafe = strtoupper(str_replace('-', '_', $jenis));
+        $filename = "UNUHA_SEMPRO_{$jenisSafe}_{$nimSafe}.docx";
+
+        return response()->download($tempPath, $filename, [
+            'Content-Type'           => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'X-Content-Type-Options' => 'nosniff',
+        ])->deleteFileAfterSend(true);
     }
 
     private function domainErrorResponse(\DomainException $e): JsonResponse

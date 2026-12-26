@@ -298,6 +298,7 @@ export default function PembimbingSkripsiPage() {
           <DosenScheduleCardList
             items={combinedBimbinganSchedules}
             emptyMessage="Belum ada jadwal Seminar Proposal atau Ujian Skripsi untuk mahasiswa bimbingan Anda."
+            onPelaksanaanUpdated={() => void fetchDosenBimbinganData()}
           />
         )}
       </div>

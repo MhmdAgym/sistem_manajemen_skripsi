@@ -109,4 +109,19 @@ class Sempro extends Model
     {
         return $this->belongsTo(User::class, 'admin_verifikator_id', 'id');
     }
+
+    public function penilaian(): HasMany
+    {
+        return $this->hasMany(SemproPenilaian::class, 'sempro_id', 'id_sempro');
+    }
+
+    public function notulen(): HasOne
+    {
+        return $this->hasOne(SemproNotulen::class, 'sempro_id', 'id_sempro');
+    }
+
+    public function beritaAcara(): HasOne
+    {
+        return $this->hasOne(SemproBeritaAcara::class, 'sempro_id', 'id_sempro');
+    }
 }

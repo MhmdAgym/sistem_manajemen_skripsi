@@ -81,6 +81,202 @@ export interface SemproPembimbingItem {
   dosen?: SemproDosenSummary | null;
 }
 
+export interface SemproHasilPelaksanaanMahasiswa {
+  nilai_akhir?: number | null;
+  nilai_huruf?: string | null;
+  angka_mutu?: number | null;
+  keputusan_akhir?: 'lulus' | 'tidak lulus' | null;
+  tanggal_pelaksanaan?: string | null;
+  lokasi_sidang?: string | null;
+  nomor_berita_acara?: string | null;
+  notulen_penguji_1?: string | null;
+  notulen_penguji_2?: string | null;
+  catatan_pembimbing?: string | null;
+  tenggat_revisi?: string | null;
+}
+
+export interface SemproPenilaianItem {
+  id: number;
+  dosen_id: number;
+  peran_penilai: 'penguji_1' | 'penguji_2' | 'pembimbing_1' | 'pembimbing_2';
+  a1_kualitas_topik: number;
+  a2_kedalaman_materi: number;
+  a3_metodologi: number;
+  a4_teknik_penulisan: number;
+  a5_bahasa: number;
+  a6_kualitas_referensi: number;
+  rerata_a: number;
+  b1_penguasaan_materi: number;
+  b2_penyajian: number;
+  b3_kemampuan_mempertahankan: number;
+  b4_sikap: number;
+  rerata_b: number;
+  c1_proses_pembimbingan?: number | null;
+  skor_akhir: number;
+  catatan_penilai?: string | null;
+  submitted_at?: string | null;
+  locked_at?: string | null;
+}
+
+export interface SemproPenilaiEntry {
+  dosen_id: number;
+  peran_penilai: 'penguji_1' | 'penguji_2' | 'pembimbing_1' | 'pembimbing_2';
+  peran_label: string;
+  nama_dosen: string;
+  NIDN: string;
+  is_saya: boolean;
+  sudah_submit: boolean;
+  submitted_at?: string | null;
+  penilaian?: SemproPenilaianItem | null;
+}
+
+export interface SemproRekapNilai {
+  rerata_sapj: number;
+  rerata_sapb: number;
+  nilai_akhir: number;
+  nilai_huruf: string;
+  angka_mutu: number;
+  rekomendasi_hasil: 'lulus' | 'tidak lulus';
+}
+
+export interface SemproNotulenItem {
+  id?: number;
+  notulen_penguji_1: string;
+  notulen_penguji_2: string;
+  catatan_pembimbing?: string | null;
+  tenggat_revisi?: string | null;
+  peran_pengisi?: string | null;
+  locked_at?: string | null;
+  updated_at?: string | null;
+}
+
+export type SemproBeritaAcaraStatus =
+  | 'BELUM_DISUSUN'
+  | 'DRAFT'
+  | 'DIFINALISASI_PENGUJI'
+  | 'DISAHKAN_ADMIN';
+
+export interface SemproBeritaAcaraItem {
+  id?: number;
+  nomor_berita_acara?: string | null;
+  tanggal_pelaksanaan: string;
+  waktu_mulai?: string | null;
+  waktu_selesai?: string | null;
+  lokasi_sidang: string;
+  nilai_akhir: number;
+  nilai_huruf: string;
+  angka_mutu: number;
+  rekomendasi_hasil: 'lulus' | 'tidak lulus';
+  keputusan_akhir?: 'lulus' | 'tidak lulus' | null;
+  status_berita_acara: Exclude<SemproBeritaAcaraStatus, 'BELUM_DISUSUN'>;
+  ketua_penguji?: string | null;
+  penguji_2?: string | null;
+  kaprodi_nama?: string | null;
+  kaprodi_nidn?: string | null;
+  catatan_berita_acara?: string | null;
+  difinalisasi_penguji_at?: string | null;
+  disahkan_admin_at?: string | null;
+}
+
+export interface SemproPelaksanaanData {
+  sempro: {
+    id_sempro: number;
+    id_skripsi: number;
+    status_pendaftaran: SemproPendaftaranStatus;
+    status_sempro: 'lulus' | 'tidak lulus';
+    tanggal_sempro?: string | null;
+    waktu_sempro?: string | null;
+    ruangan?: string | null;
+    judul_skripsi?: string | null;
+    mahasiswa?: {
+      id_mahasiswa: number;
+      NIM: string;
+      nama_mahasiswa: string;
+      prodi?: string | null;
+      fakultas?: string | null;
+    } | null;
+    kaprodi?: {
+      nama_dosen: string;
+      NIDN: string;
+    } | null;
+  };
+  peran_saya?: {
+    dosen_id: number;
+    peran_penilai: 'penguji_1' | 'penguji_2' | 'pembimbing_1' | 'pembimbing_2';
+    peran_label: string;
+    nama_dosen: string;
+    NIDN: string;
+  } | null;
+  progress: {
+    submitted_count: number;
+    total_required: number;
+    semua_submit: boolean;
+    blind_terbuka: boolean;
+    notulen_terisi: boolean;
+    siap_finalisasi: boolean;
+  };
+  penilaian_saya: SemproPenilaianItem | null;
+  daftar_penilai: SemproPenilaiEntry[];
+  rekap_nilai: SemproRekapNilai | null;
+  notulen: SemproNotulenItem | null;
+  berita_acara: SemproBeritaAcaraItem | null;
+  hak_akses: {
+    boleh_menilai: boolean;
+    boleh_notulen: boolean;
+    boleh_finalisasi_berita_acara: boolean;
+    boleh_sahkan_admin: boolean;
+    boleh_cetak_dan_docx: boolean;
+  };
+}
+
+export interface AdminBeritaAcaraSummaryItem {
+  id_sempro: number;
+  id_skripsi: number;
+  status_pendaftaran: SemproPendaftaranStatus;
+  status_sempro: 'lulus' | 'tidak lulus';
+  tanggal_sempro?: string | null;
+  waktu_sempro?: string | null;
+  ruangan?: string | null;
+  mahasiswa?: {
+    id_mahasiswa: number;
+    NIM: string;
+    nama_mahasiswa: string;
+    prodi?: string | null;
+    fakultas?: string | null;
+  } | null;
+  judul_skripsi?: string | null;
+  penguji: Array<{
+    id_dosen: number;
+    peran: string;
+    nama_dosen?: string | null;
+    NIDN?: string | null;
+  }>;
+  penilai_submitted: number;
+  penilai_total: number;
+  notulen_terisi: boolean;
+  status_berita_acara: SemproBeritaAcaraStatus;
+  berita_acara?: SemproBeritaAcaraItem | null;
+}
+
+export interface AdminBeritaAcaraListResponse {
+  items: AdminBeritaAcaraSummaryItem[];
+  ringkasan: {
+    total: number;
+    menunggu_pelaksanaan: number;
+    siap_disahkan: number;
+    sudah_disahkan: number;
+  };
+  fakultas_prodi_options: Record<string, string[]>;
+}
+
+export interface SemproSchedulePelaksanaanStatus {
+  penilai_submitted: number;
+  penilai_total: number;
+  saya_sudah_menilai: boolean;
+  notulen_terisi: boolean;
+  status_berita_acara: SemproBeritaAcaraStatus;
+}
+
 export interface SemproItem {
   id_sempro: number;
   id_skripsi: number;
@@ -114,6 +310,9 @@ export interface SemproItem {
   penguji_sempro?: SemproPengujiItem[];
   logs?: SemproLogItem[];
   pembimbing_proposal?: SemproPembimbingItem[];
+  notulen?: SemproNotulenItem | null;
+  berita_acara?: SemproBeritaAcaraItem | null;
+  hasil_pelaksanaan?: SemproHasilPelaksanaanMahasiswa | null;
 }
 
 export interface MahasiswaSemproStatusData {
@@ -293,6 +492,71 @@ export interface DosenScheduleItem {
     file_size_bytes: number;
     versi_ke: number;
   } | null;
+  pelaksanaan_status?: SemproSchedulePelaksanaanStatus | null;
+}
+
+export const BERITA_ACARA_STATUS_META: Record<
+  SemproBeritaAcaraStatus,
+  { label: string; badgeClass: string }
+> = {
+  BELUM_DISUSUN: {
+    label: 'Belum Disusun',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+  },
+  DRAFT: {
+    label: 'Draft',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
+  DIFINALISASI_PENGUJI: {
+    label: 'Siap Disahkan Admin',
+    badgeClass: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+  },
+  DISAHKAN_ADMIN: {
+    label: 'Sah & Selesai',
+    badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  },
+};
+
+export function convertNilaiAkhirUnuha(nilaiAkhir: number): {
+  nilai_huruf: string;
+  angka_mutu: number;
+  rekomendasi_hasil: 'lulus' | 'tidak lulus';
+} {
+  const na = Math.round(nilaiAkhir * 100) / 100;
+  let nilai_huruf = 'E';
+  let angka_mutu = 0.0;
+
+  if (na >= 85) {
+    nilai_huruf = 'A';
+    angka_mutu = 4.0;
+  } else if (na >= 80) {
+    nilai_huruf = 'A-';
+    angka_mutu = 3.75;
+  } else if (na >= 75) {
+    nilai_huruf = 'B+';
+    angka_mutu = 3.5;
+  } else if (na >= 70) {
+    nilai_huruf = 'B';
+    angka_mutu = 3.0;
+  } else if (na >= 65) {
+    nilai_huruf = 'B-';
+    angka_mutu = 2.75;
+  } else if (na >= 60) {
+    nilai_huruf = 'C+';
+    angka_mutu = 2.5;
+  } else if (na >= 55) {
+    nilai_huruf = 'C';
+    angka_mutu = 2.0;
+  } else if (na >= 40) {
+    nilai_huruf = 'D';
+    angka_mutu = 1.0;
+  }
+
+  return {
+    nilai_huruf,
+    angka_mutu,
+    rekomendasi_hasil: na >= 55 ? 'lulus' : 'tidak lulus',
+  };
 }
 
 export interface DosenBimbinganAktifItem {
