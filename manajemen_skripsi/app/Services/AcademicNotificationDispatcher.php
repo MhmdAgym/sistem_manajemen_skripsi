@@ -11,6 +11,7 @@ use App\Models\PenugasanKaprodi;
 use App\Models\PenugasanPembimbing;
 use App\Models\Sempro;
 use App\Models\SemproLog;
+use App\Models\SkSkripsiDokumen;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
@@ -1231,5 +1232,170 @@ class AcademicNotificationDispatcher
         $ruangan = $sempro->ruangan ?: '-';
 
         return "{$tanggal} pukul {$waktu} di {$ruangan}";
+    }
+
+    /**
+     * EVT-SK-01: Mahasiswa mengunggah dokumen SK Pembimbing Skripsi (baru atau revisi).
+     * Penerima: Seluruh Admin aktif.
+     */
+    public function dispatchEvtSkDokumenDiupload(SkSkripsiDokumen $dokumen, bool $isRevision = false): void
+    {
+        DB::afterCommit(function () use ($dokumen, $isRevision) {
+            try {
+                $fresh = SkSkripsiDokumen::with(['mahasiswa', 'dosen1Usulan', 'dosen2Usulan'])->find($dokumen->id) ?? $dokumen;
+                $mhsNama = $fresh->mahasiswa?->nama_mahasiswa ?? 'Mahasiswa';
+                $mhsNim = $fresh->mahasiswa?->NIM ?? '-';
+                $labelAction = $isRevision ? "Revisi SK Pembimbing Skripsi (v{$fresh->versi_ke})" : 'Pengajuan SK Pembimbing Skripsi Baru';
+                $msgPrefix = $isRevision
+                    ? "Mahasiswa {$mhsNama} ({$mhsNim}) mengunggah revisi v{$fresh->versi_ke} SK Pembimbing Skripsi"
+                    : "Mahasiswa {$mhsNama} ({$mhsNim}) mengunggah SK Pembimbing Skripsi baru";
+
+                $identity = "sk_dokumen:{$fresh->id}:upload:v{$fresh->versi_ke}";
+                foreach ($this->resolveActiveAdminUsers() as $adminUser) {
+                    $this->notificationService->send(
+                        $adminUser,
+                        'pengajuan_dospem_skripsi',
+                        $identity,
+                        [
+                            'title'    => $labelAction,
+                            'message'  => "{$msgPrefix} (No. {$fresh->nomor_sk}) dan menunggu verifikasi Administrator.",
+                            'url'      => '/dashboardadmin/penetapan_dospem',
+                            'metadata' => [
+                                'sk_dokumen_id' => $fresh->id,
+                                'skripsi_id'    => $fresh->skripsi_id,
+                                'versi_ke'      => $fresh->versi_ke,
+                                'is_revision'   => $isRevision,
+                                'event_code'    => 'EVT-SK-01',
+                            ],
+                        ]
+                    );
+                }
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SK-01 untuk sk_dokumen [{$dokumen->id}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SK-02: Admin mengembalikan (PERLU_PERBAIKAN) atau menolak (DITOLAK) dokumen SK Pembimbing Skripsi.
+     * Penerima: Mahasiswa pemilik SK.
+     */
+    public function dispatchEvtSkDokumenDikembalikan(SkSkripsiDokumen $dokumen): void
+    {
+        DB::afterCommit(function () use ($dokumen) {
+            try {
+                $fresh = SkSkripsiDokumen::with(['mahasiswa.user'])->find($dokumen->id) ?? $dokumen;
+                $mahasiswaUser = $fresh->mahasiswa?->user;
+                if (!$mahasiswaUser) {
+                    return;
+                }
+
+                $isRejected = $fresh->status_dokumen === 'DITOLAK';
+                $title = $isRejected
+                    ? 'Dokumen SK Pembimbing Skripsi Ditolak'
+                    : 'Dokumen SK Pembimbing Skripsi Perlu Perbaikan';
+                $catatan = $fresh->catatan_admin ? " Catatan Admin: {$fresh->catatan_admin}" : '';
+                $message = $isRejected
+                    ? "Dokumen SK nomor {$fresh->nomor_sk} ditolak oleh Administrator.{$catatan}"
+                    : "Dokumen SK nomor {$fresh->nomor_sk} dikembalikan untuk perbaikan. Silakan unggah ulang revisi SK sesuai catatan Administrator.{$catatan}";
+
+                $this->notificationService->send(
+                    $mahasiswaUser,
+                    'pengajuan_dospem_skripsi',
+                    "sk_dokumen:{$fresh->id}:status:{$fresh->status_dokumen}:v{$fresh->versi_ke}",
+                    [
+                        'title'    => $title,
+                        'message'  => $message,
+                        'url'      => '/dashboardmahasiswa/pengajuan_dospem',
+                        'metadata' => [
+                            'sk_dokumen_id'  => $fresh->id,
+                            'skripsi_id'     => $fresh->skripsi_id,
+                            'status_dokumen' => $fresh->status_dokumen,
+                            'event_code'     => 'EVT-SK-02',
+                        ],
+                    ]
+                );
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SK-02 untuk sk_dokumen [{$dokumen->id}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * EVT-SK-03: Admin mengesahkan SK Pembimbing Skripsi & menetapkan Dospem 1 dan Dospem 2 secara atomik.
+     * Penerima: Mahasiswa, Dosen Pembimbing 1, dan Dosen Pembimbing 2.
+     */
+    public function dispatchEvtDospemSkripsiDitetapkan(
+        SkSkripsiDokumen $dokumen,
+        PenugasanPembimbing $pembimbing1,
+        PenugasanPembimbing $pembimbing2
+    ): void {
+        DB::afterCommit(function () use ($dokumen, $pembimbing1, $pembimbing2) {
+            try {
+                $fresh = SkSkripsiDokumen::with(['mahasiswa.user'])->find($dokumen->id) ?? $dokumen;
+                $p1 = PenugasanPembimbing::with('dosen.user')->find($pembimbing1->id) ?? $pembimbing1;
+                $p2 = PenugasanPembimbing::with('dosen.user')->find($pembimbing2->id) ?? $pembimbing2;
+
+                $mhsNama = $fresh->mahasiswa?->nama_mahasiswa ?? 'Mahasiswa';
+                $mhsNim = $fresh->mahasiswa?->NIM ?? '-';
+                $d1Nama = $p1->dosen?->nama_dosen ?? 'Pembimbing 1';
+                $d2Nama = $p2->dosen?->nama_dosen ?? 'Pembimbing 2';
+
+                $mhsUser = $fresh->mahasiswa?->user;
+                if ($mhsUser) {
+                    $this->notificationService->send(
+                        $mhsUser,
+                        'pengajuan_dospem_skripsi',
+                        "sk_dokumen:{$fresh->id}:verified:mhs",
+                        [
+                            'title'    => 'Dosen Pembimbing Skripsi Ditetapkan',
+                            'message'  => "SK No. {$fresh->nomor_sk} telah disahkan. Pembimbing Skripsi Anda: 1) {$d1Nama}, 2) {$d2Nama}. Ruang B-CHAT Skripsi kini tersedia untuk bimbingan.",
+                            'url'      => '/dashboardmahasiswa/bimbingan',
+                            'metadata' => [
+                                'sk_dokumen_id'   => $fresh->id,
+                                'skripsi_id'      => $fresh->skripsi_id,
+                                'pembimbing_1_id' => $p1->dosen_id,
+                                'pembimbing_2_id' => $p2->dosen_id,
+                                'event_code'      => 'EVT-SK-03',
+                            ],
+                        ]
+                    );
+                }
+
+                foreach ([1 => $p1, 2 => $p2] as $ke => $assignment) {
+                    $dosenUser = $assignment->dosen?->user;
+                    if (!$dosenUser) {
+                        continue;
+                    }
+
+                    $peranLabel = $ke === 1 ? 'Dosen Pembimbing 1 (Utama)' : 'Dosen Pembimbing 2 (Pendamping)';
+                    $this->notificationService->send(
+                        $dosenUser,
+                        'pengajuan_dospem_skripsi',
+                        "sk_dokumen:{$fresh->id}:verified:dosen_ke_{$ke}",
+                        [
+                            'title'    => "Penetapan {$peranLabel} Skripsi",
+                            'message'  => "Anda telah ditetapkan sebagai {$peranLabel} untuk mahasiswa {$mhsNama} ({$mhsNim}) berdasarkan SK No. {$fresh->nomor_sk}. Ruang bimbingan E2EE telah aktif.",
+                            'url'      => '/dashboarddosen/pembimbing_skripsi',
+                            'metadata' => [
+                                'sk_dokumen_id' => $fresh->id,
+                                'skripsi_id'    => $fresh->skripsi_id,
+                                'pembimbing_ke' => $ke,
+                                'penugasan_id'  => $assignment->id,
+                                'event_code'    => 'EVT-SK-03',
+                            ],
+                        ]
+                    );
+                }
+            } catch (\Throwable $e) {
+                Log::error("Gagal mengirim notifikasi EVT-SK-03 untuk sk_dokumen [{$dokumen->id}]: " . $e->getMessage(), [
+                    'exception' => $e,
+                ]);
+            }
+        });
     }
 }

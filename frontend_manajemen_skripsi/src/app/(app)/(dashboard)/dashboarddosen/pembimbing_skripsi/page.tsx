@@ -49,31 +49,35 @@ export interface StudentIdentityTarget {
 
 function matchProposalRoomForStudent(
   rooms: ProposalRoomSummary[],
-  student: StudentIdentityTarget | null | undefined
+  student: StudentIdentityTarget | null | undefined,
+  targetTahap?: string | null
 ): ProposalRoomSummary | undefined {
   if (!student || rooms.length === 0) return undefined;
 
-  const targetUserId =
-    typeof student.user_id === "number" && Number.isInteger(student.user_id) && student.user_id > 0
-      ? student.user_id
+  const normalizedTahap =
+    typeof targetTahap === "string" && targetTahap.trim().length > 0
+      ? targetTahap.trim().toLowerCase()
       : null;
 
-  const rawMahasiswaId = student.id_mahasiswa ?? student.mahasiswa_id;
-  const targetMahasiswaId =
-    typeof rawMahasiswaId === "number" && Number.isInteger(rawMahasiswaId) && rawMahasiswaId > 0
-      ? rawMahasiswaId
-      : null;
-
-  const rawNim = student.nim ?? student.NIM;
-  const targetNim = typeof rawNim === "string" && rawNim.trim().length > 0 ? rawNim.trim() : null;
-
-  if (targetUserId === null && targetMahasiswaId === null && targetNim === null) {
-    return undefined;
-  }
-
-  return rooms.find((room) => {
+  const matchesForStudent = rooms.filter((room) => {
     const partner = room.partner;
     if (!partner || partner.role !== "mahasiswa") {
+      return false;
+    }
+
+    const targetUserId =
+      typeof student.user_id === "number" && Number.isInteger(student.user_id) && student.user_id > 0
+        ? student.user_id
+        : null;
+    const rawMahasiswaId = student.id_mahasiswa ?? student.mahasiswa_id;
+    const targetMahasiswaId =
+      typeof rawMahasiswaId === "number" && Number.isInteger(rawMahasiswaId) && rawMahasiswaId > 0
+        ? rawMahasiswaId
+        : null;
+    const rawNim = student.nim ?? student.NIM;
+    const targetNim = typeof rawNim === "string" && rawNim.trim().length > 0 ? rawNim.trim() : null;
+
+    if (targetUserId === null && targetMahasiswaId === null && targetNim === null) {
       return false;
     }
 
@@ -88,15 +92,9 @@ function matchProposalRoomForStudent(
     const partnerNim =
       typeof partner.nim === "string" && partner.nim.trim().length > 0 ? partner.nim.trim() : null;
 
-    if (targetUserId !== null && partnerUserId !== targetUserId) {
-      return false;
-    }
-    if (targetMahasiswaId !== null && partnerMahasiswaId !== targetMahasiswaId) {
-      return false;
-    }
-    if (targetNim !== null && partnerNim !== targetNim) {
-      return false;
-    }
+    if (targetUserId !== null && partnerUserId !== targetUserId) return false;
+    if (targetMahasiswaId !== null && partnerMahasiswaId !== targetMahasiswaId) return false;
+    if (targetNim !== null && partnerNim !== targetNim) return false;
 
     return (
       (targetUserId !== null && partnerUserId === targetUserId) ||
@@ -104,6 +102,20 @@ function matchProposalRoomForStudent(
       (targetNim !== null && partnerNim === targetNim)
     );
   });
+
+  if (matchesForStudent.length === 0) return undefined;
+
+  if (normalizedTahap) {
+    const exactStage = matchesForStudent.find(
+      (r) => (r.tahap || "").trim().toLowerCase() === normalizedTahap
+    );
+    if (exactStage) return exactStage;
+  }
+
+  return (
+    matchesForStudent.find((r) => (r.status || "").toUpperCase() !== "ARCHIVED") ??
+    matchesForStudent[0]
+  );
 }
 
 export default function PembimbingSkripsiPage() {
@@ -201,8 +213,11 @@ export default function PembimbingSkripsiPage() {
     };
   }, []);
 
-  const getRoomForStudent = (student: StudentIdentityTarget): ProposalRoomSummary | undefined => {
-    return matchProposalRoomForStudent(proposalRooms, student);
+  const getRoomForStudent = (
+    student: StudentIdentityTarget,
+    targetTahap?: string | null
+  ): ProposalRoomSummary | undefined => {
+    return matchProposalRoomForStudent(proposalRooms, student, targetTahap);
   };
 
   const handleOpenGeneralChat = () => {
@@ -245,7 +260,7 @@ export default function PembimbingSkripsiPage() {
             onClick={handleOpenGeneralChat}
             className="px-4 py-2 bg-emerald-800/80 hover:bg-emerald-800 text-white font-bold text-xs rounded-xl shadow-xs border border-emerald-500/40 transition flex items-center gap-2 cursor-pointer"
           >
-            <MessageSquare className="w-4 h-4 text-emerald-300" /> Buka Chat Proposal E2EE
+            <MessageSquare className="w-4 h-4 text-emerald-300" /> Buka Chat Bimbingan E2EE
           </button>
         </div>
       </div>
@@ -265,13 +280,13 @@ export default function PembimbingSkripsiPage() {
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="font-bold text-slate-900 text-sm">Ruang Konsultasi Proposal Mahasiswa (E2EE)</h3>
+              <h3 className="font-bold text-slate-900 text-sm">Ruang Konsultasi Proposal &amp; Skripsi Mahasiswa (E2EE)</h3>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
                 MLS RFC 9420
               </span>
             </div>
             <p className="text-xs text-slate-600 mt-1 max-w-xl leading-relaxed">
-              Konsultasi langsung dengan mahasiswa bimbingan proposal secara privat menggunakan protokol enkripsi MLS end-to-end.
+              Konsultasi langsung dengan mahasiswa bimbingan proposal maupun skripsi secara privat menggunakan protokol enkripsi MLS end-to-end.
             </p>
           </div>
         </div>
@@ -322,11 +337,14 @@ export default function PembimbingSkripsiPage() {
             {bimbinganAktif.map((item) => {
               const mhs = item.mahasiswa;
               const matchedRoom = mhs
-                ? getRoomForStudent({
-                    user_id: mhs.user_id,
-                    id_mahasiswa: mhs.id_mahasiswa,
-                    nim: mhs.NIM,
-                  })
+                ? getRoomForStudent(
+                    {
+                      user_id: mhs.user_id,
+                      id_mahasiswa: mhs.id_mahasiswa,
+                      nim: mhs.NIM,
+                    },
+                    item.tahap
+                  )
                 : undefined;
               const semproLatest = item.sempro_terbaru;
               const semproMeta = semproLatest

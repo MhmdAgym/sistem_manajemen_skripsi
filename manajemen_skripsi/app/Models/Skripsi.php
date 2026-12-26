@@ -87,4 +87,10 @@ class Skripsi extends Model
     {
         return $this->hasMany(PenugasanPembimbing::class, 'skripsi_id', 'id_skripsi')->where('status_penugasan', 'AKTIF');
     }
+
+    // Relasi ke pendaftaran Seminar Proposal
+    public function sempro()
+    {
+        return $this->hasMany(Sempro::class, 'id_skripsi', 'id_skripsi');
+    }
 }

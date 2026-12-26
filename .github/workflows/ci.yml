@@ -280,6 +280,8 @@ jobs:
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/KaprodiWorkflowFeatureTest.php
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/PengajuanJudulFeatureTest.php
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/AdminPenugasanKaprodiFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/SkSkripsiDokumenAuthorizationFeatureTest.php
+          php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/PengajuanDospemSkripsiFeatureTest.php
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/PenggantianPembimbingFeatureTest.php
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/SemproPendaftaranFeatureTest.php
           php vendor/bin/phpunit --configuration phpunit.ci.xml tests/Feature/SemproPelaksanaanFeatureTest.php

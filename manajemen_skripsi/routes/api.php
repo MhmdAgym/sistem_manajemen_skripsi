@@ -238,11 +238,15 @@ Route::middleware(['auth:sanctum', 'role:mahasiswa'])->group(function () {
 
 // [MAHASISWA] Dokumen SK Pembimbing Skripsi
 Route::middleware(['auth:sanctum', 'role:mahasiswa'])->group(function () {
+    Route::get('/mahasiswa/sk-dokumen/status-kelayakan', [SkSkripsiDokumenMahasiswaController::class, 'statusKelayakan']);
+    Route::get('/mahasiswa/sk-dokumen/dosen-options', [SkSkripsiDokumenMahasiswaController::class, 'dosenOptions']);
+    Route::get('/mahasiswa/sk-dokumen/template/{jenis}', [SkSkripsiDokumenMahasiswaController::class, 'downloadTemplate']);
     Route::get('/mahasiswa/sk-dokumen', [SkSkripsiDokumenMahasiswaController::class, 'index']);
     Route::post('/mahasiswa/sk-dokumen', [SkSkripsiDokumenMahasiswaController::class, 'store']);
     Route::get('/mahasiswa/sk-dokumen/{id}', [SkSkripsiDokumenMahasiswaController::class, 'show']);
     Route::post('/mahasiswa/sk-dokumen/{id}/revisi', [SkSkripsiDokumenMahasiswaController::class, 'update']);
     Route::get('/mahasiswa/sk-dokumen/{id}/download', [SkSkripsiDokumenMahasiswaController::class, 'download']);
+    Route::get('/mahasiswa/sk-dokumen/{id}/preview', [SkSkripsiDokumenMahasiswaController::class, 'preview']);
 
     // [MAHASISWA] Permohonan & Unggah SK Penggantian Pembimbing (OPEN-17)
     Route::get('/mahasiswa/penggantian-pembimbing', [PenggantianPembimbingMahasiswaController::class, 'index']);
@@ -307,6 +311,7 @@ Route::middleware(['auth:sanctum', 'admin'])->group(function () {
     Route::get('/admin/sk-dokumen/{id}', [SkSkripsiDokumenAdminController::class, 'show']);
     Route::patch('/admin/sk-dokumen/{id}/verifikasi', [SkSkripsiDokumenAdminController::class, 'verify']);
     Route::get('/admin/sk-dokumen/{id}/download', [SkSkripsiDokumenAdminController::class, 'download']);
+    Route::get('/admin/sk-dokumen/{id}/preview', [SkSkripsiDokumenAdminController::class, 'preview']);
 
     // [ADMIN] Penugasan Pembimbing Skripsi
     Route::get('/admin/penugasan-pembimbing', [PenugasanPembimbingAdminController::class, 'index']);

@@ -45,6 +45,15 @@ class SkSkripsiDokumen extends Model
     ];
 
     /**
+     * Atribut privat penyimpanan fisik yang wajib disembunyikan dari serialisasi JSON API.
+     *
+     * @var array<int, string>
+     */
+    protected $hidden = [
+        'file_path',
+    ];
+
+    /**
      * Tipe data casting atribut model.
      */
     protected function casts(): array

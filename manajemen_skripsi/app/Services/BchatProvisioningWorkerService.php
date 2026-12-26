@@ -121,21 +121,44 @@ class BchatProvisioningWorkerService
     {
         $connection = $connectionName ?: config('database.default');
 
-        return DB::connection($connection)->transaction(function () use ($connection) {
+        return $this->claimPendingEventFromQuery($connection);
+    }
+
+    /**
+     * Klaim spesifik 1 event PENDING berdasarkan ID secara atomik (Transaksi T1).
+     */
+    public function claimPendingEventById(int $outboxId, ?string $connectionName = null): ?BchatProvisioningOutbox
+    {
+        $connection = $connectionName ?: config('database.default');
+
+        return $this->claimPendingEventFromQuery($connection, $outboxId);
+    }
+
+    /**
+     * Helper internal klaim atomik event PENDING dari antrean outbox.
+     */
+    protected function claimPendingEventFromQuery(string $connection, ?int $outboxId = null): ?BchatProvisioningOutbox
+    {
+        return DB::connection($connection)->transaction(function () use ($connection, $outboxId) {
             $nowUtcFormatted = Carbon::now('UTC')->format('Y-m-d H:i:s.u');
 
-            $outbox = BchatProvisioningOutbox::on($connection)
+            $query = BchatProvisioningOutbox::on($connection)
                 ->where('status', 'PENDING')
                 ->whereIn('event_type', self::SUPPORTED_EVENT_TYPES)
                 ->where(function ($query) use ($nowUtcFormatted) {
                     $query->whereNull('next_attempt_at')
                         ->orWhere('next_attempt_at', '<=', $nowUtcFormatted);
                 })
-                ->where('attempts', '<', 6)
-                ->orderBy('next_attempt_at', 'asc')
-                ->orderBy('id', 'asc')
-                ->lock('for update skip locked')
-                ->first();
+                ->where('attempts', '<', 6);
+
+            if ($outboxId !== null) {
+                $query->where('id', $outboxId);
+            } else {
+                $query->orderBy('next_attempt_at', 'asc')
+                    ->orderBy('id', 'asc');
+            }
+
+            $outbox = $query->lock('for update skip locked')->first();
 
             if (! $outbox) {
                 return null;
@@ -705,6 +728,46 @@ class BchatProvisioningWorkerService
             (int) $claimed->generation_token,
             $connectionName
         );
+    }
+
+    /**
+     * Memproses 1 event outbox spesifik berdasarkan ID secara langsung & aman.
+     *
+     * @return bool|null True jika sukses, False jika gagal, Null jika event tidak/belum eligible (misal sudah diproses worker lain).
+     */
+    public function processPendingEventById(int $outboxId, ?string $connectionName = null): ?bool
+    {
+        $claimed = $this->claimPendingEventById($outboxId, $connectionName);
+
+        if (! $claimed) {
+            return null;
+        }
+
+        return $this->processClaimedEvent(
+            $claimed,
+            (int) $claimed->generation_token,
+            $connectionName
+        );
+    }
+
+    /**
+     * Memproses daftar outbox event secara langsung pasca-commit tanpa melempar exception ke caller HTTP.
+     * Jika terjadi error sementara, event tetap aman berada di outbox untuk di-retry scheduler.
+     *
+     * @param  array<int, int>  $outboxIds
+     */
+    public function processOutboxIdsSafely(array $outboxIds, ?string $connectionName = null): void
+    {
+        foreach ($outboxIds as $outboxId) {
+            try {
+                $this->processPendingEventById((int) $outboxId, $connectionName);
+            } catch (Throwable $e) {
+                Log::warning("Gagal memproses outbox B-CHAT [{$outboxId}] secara langsung pasca-commit (akan di-retry scheduler): {$e->getMessage()}", [
+                    'outbox_id' => $outboxId,
+                    'exception' => $e,
+                ]);
+            }
+        }
     }
 
     /**

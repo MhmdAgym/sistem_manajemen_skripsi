@@ -25,6 +25,7 @@ import { AxiosError } from "axios";
 import { useAuth } from "@/hooks/auth";
 import { sanitizePublicApiErrorMessage } from "@/lib/api-error-sanitizer";
 import { PenggantianPembimbingAdminPanel } from "@/components/pembimbing/PenggantianPembimbingAdminPanel";
+import { SkDospemSkripsiAdminPanel } from "@/components/pembimbing/SkDospemSkripsiAdminPanel";
 
 interface DosenOption {
   id_dosen: number;
@@ -106,7 +107,7 @@ export default function PenetapanDospemAdminPage() {
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState<string>("");
   const [filterStatus, setFilterStatus] = useState<string>("all");
   const [filterTahap, setFilterTahap] = useState<string>("proposal");
-  const [activeAdminTab, setActiveAdminTab] = useState<"proposal" | "penggantian">("proposal");
+  const [activeAdminTab, setActiveAdminTab] = useState<"proposal" | "skripsi" | "penggantian">("proposal");
 
   // Monotonic Request Sequence ID untuk perlindungan respons out-of-order
   const latestRequestIdRef = useRef<number>(0);
@@ -498,6 +499,17 @@ export default function PenetapanDospemAdminPage() {
         </button>
         <button
           type="button"
+          onClick={() => setActiveAdminTab("skripsi")}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
+            activeAdminTab === "skripsi"
+              ? "bg-[#15803D] text-white shadow-xs"
+              : "text-slate-600 hover:bg-slate-100"
+          }`}
+        >
+          SK &amp; Dospem Skripsi
+        </button>
+        <button
+          type="button"
           onClick={() => setActiveAdminTab("penggantian")}
           className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
             activeAdminTab === "penggantian"
@@ -509,7 +521,9 @@ export default function PenetapanDospemAdminPage() {
         </button>
       </div>
 
-      {activeAdminTab === "penggantian" ? (
+      {activeAdminTab === "skripsi" ? (
+        <SkDospemSkripsiAdminPanel />
+      ) : activeAdminTab === "penggantian" ? (
         <PenggantianPembimbingAdminPanel />
       ) : (
         <>

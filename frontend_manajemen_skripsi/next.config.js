@@ -10,6 +10,7 @@ const cspDirectives = [
     "default-src 'self'",
     "base-uri 'self'",
     "frame-ancestors 'self'",
+    "frame-src 'self' blob:",
     "object-src 'none'",
     scriptSrc,
     "style-src 'self' 'unsafe-inline'",

@@ -6,6 +6,7 @@ namespace Tests\Feature;
 
 use App\Models\Dosen;
 use App\Models\Mahasiswa;
+use App\Models\Sempro;
 use App\Models\Skripsi;
 use App\Models\SkSkripsiDokumen;
 use App\Models\User;
@@ -111,6 +112,12 @@ class SkSkripsiDokumenAuthorizationFeatureTest extends TestCase
             'judul'        => "Skripsi SK Auth Test {$suffix}",
             'status_judul' => 'disetujui',
         ]);
+        Sempro::create([
+            'id_skripsi'         => $this->skripsiOwner->id_skripsi,
+            'status_pendaftaran' => Sempro::STATUS_SELESAI,
+            'status_sempro'      => 'lulus',
+            'active_lock_key'    => Sempro::activeLockKeyForSkripsi((int) $this->skripsiOwner->id_skripsi),
+        ]);
 
         $this->mhsOtherUser = User::create([
             'name'              => "Mhs Other SK {$suffix}",
@@ -193,6 +200,7 @@ class SkSkripsiDokumenAuthorizationFeatureTest extends TestCase
         // Policy verify must reject re-verifying an already TERVERIFIKASI document (403)
         $this->patchJson("/api/admin/sk-dokumen/{$revId}/verifikasi", [
             'status_dokumen' => 'DITOLAK',
+            'catatan_admin'  => 'Re-verifikasi harus ditolak oleh policy.',
         ])->assertForbidden();
     }
 
@@ -204,6 +212,7 @@ class SkSkripsiDokumenAuthorizationFeatureTest extends TestCase
             'nomor_sk'          => 'SK-TEST-AUTH-002',
             'tanggal_sk'        => '2026-12-05',
             'dosen_1_usulan_id' => $this->dosen1->id_dosen,
+            'dosen_2_usulan_id' => $this->dosen2->id_dosen,
         ])->assertCreated();
         $dokumenId = (int) $storeRes->json('data.id');
 
@@ -222,17 +231,20 @@ class SkSkripsiDokumenAuthorizationFeatureTest extends TestCase
             'nomor_sk'          => 'SK-ORPHAN',
             'tanggal_sk'        => '2026-12-05',
             'dosen_1_usulan_id' => $this->dosen1->id_dosen,
+            'dosen_2_usulan_id' => $this->dosen2->id_dosen,
         ])->assertForbidden();
 
         // Another mahasiswa cannot view, download, or revise owner's SK
         Sanctum::actingAs($this->mhsOtherUser);
         $this->getJson("/api/mahasiswa/sk-dokumen/{$dokumenId}")->assertForbidden();
         $this->get("/api/mahasiswa/sk-dokumen/{$dokumenId}/download")->assertForbidden();
+        $this->get("/api/mahasiswa/sk-dokumen/{$dokumenId}/preview")->assertForbidden();
         $this->postJson("/api/mahasiswa/sk-dokumen/{$dokumenId}/revisi", [
             'file_sk'           => $this->fakePdf(),
             'nomor_sk'          => 'SK-HIJACK',
             'tanggal_sk'        => '2026-12-05',
             'dosen_1_usulan_id' => $this->dosen1->id_dosen,
+            'dosen_2_usulan_id' => $this->dosen2->id_dosen,
         ])->assertForbidden();
 
         // Owner cannot revise once TERVERIFIKASI (Policy::update forbids non-editable status)
@@ -247,12 +259,14 @@ class SkSkripsiDokumenAuthorizationFeatureTest extends TestCase
             'nomor_sk'          => 'SK-POST-VERIFY',
             'tanggal_sk'        => '2026-12-05',
             'dosen_1_usulan_id' => $this->dosen1->id_dosen,
+            'dosen_2_usulan_id' => $this->dosen2->id_dosen,
         ])->assertForbidden();
 
         // Mahasiswa and Dosen are blocked from Admin SK endpoints (middleware admin -> 403)
         $this->getJson('/api/admin/sk-dokumen')->assertForbidden();
         $this->patchJson("/api/admin/sk-dokumen/{$dokumenId}/verifikasi", [
             'status_dokumen' => 'DITOLAK',
+            'catatan_admin'  => 'Ditolak karena bukan admin.',
         ])->assertForbidden();
 
         Sanctum::actingAs($this->dosen1User);
@@ -262,6 +276,7 @@ class SkSkripsiDokumenAuthorizationFeatureTest extends TestCase
             'nomor_sk'          => 'SK-DOSEN-BLOCK',
             'tanggal_sk'        => '2026-12-05',
             'dosen_1_usulan_id' => $this->dosen1->id_dosen,
+            'dosen_2_usulan_id' => $this->dosen2->id_dosen,
         ])->assertForbidden();
     }
 }

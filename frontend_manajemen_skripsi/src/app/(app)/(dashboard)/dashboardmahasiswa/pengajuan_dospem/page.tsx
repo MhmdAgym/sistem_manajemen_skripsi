@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import axios from "@/lib/axios";
 import { AxiosError } from "axios";
+import { SkDospemSkripsiMahasiswaSection } from "@/components/pembimbing/SkDospemSkripsiMahasiswaSection";
 
 interface SkripsiInfo {
   id_skripsi: number;
@@ -78,6 +79,17 @@ interface StatusKelayakanResponse {
 }
 
 export default function PengajuanDospemMahasiswaPage() {
+  const [activeTab, setActiveTab] = useState<"proposal" | "skripsi">("proposal");
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const tabParam = new URLSearchParams(window.location.search).get("tab");
+      if (tabParam === "skripsi") {
+        setActiveTab("skripsi");
+      }
+    }
+  }, []);
+
   // State Status Kelayakan
   const [kelayakan, setKelayakan] = useState<StatusKelayakanResponse | null>(null);
   const [loadingKelayakan, setLoadingKelayakan] = useState<boolean>(true);
@@ -274,23 +286,56 @@ export default function PengajuanDospemMahasiswaPage() {
           <span className="px-3 py-1 bg-white/20 backdrop-blur-md rounded-full text-[11px] font-semibold uppercase tracking-wider text-emerald-50 border border-white/10">
             Portal Tugas Akhir
           </span>
-          <h1 className="text-2xl font-bold mt-2 tracking-tight">Pengajuan Dosen Pembimbing Proposal</h1>
+          <h1 className="text-2xl font-bold mt-2 tracking-tight">Pengajuan Dosen Pembimbing</h1>
           <p className="text-xs text-emerald-100 mt-1 max-w-xl leading-relaxed">
-            Permohonan penetapan Dosen Pembimbing Proposal kepada Administrator Program Studi setelah usulan judul skripsi resmi disetujui oleh Kaprodi.
+            Permohonan Dosen Pembimbing Proposal setelah judul disetujui, serta unggah SK Pembimbing Skripsi 1 &amp; 2 setelah lulus Seminar Proposal.
           </p>
         </div>
+        {activeTab === "proposal" && (
+          <button
+            onClick={() => {
+              fetchStatusKelayakan();
+              fetchRiwayat();
+            }}
+            disabled={loadingKelayakan || loadingRiwayat}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-white/15 hover:bg-white/25 border border-white/20 text-white rounded-2xl text-xs font-medium transition disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingKelayakan || loadingRiwayat ? "animate-spin" : ""}`} />
+            Perbarui Data
+          </button>
+        )}
+      </div>
+
+      {/* Tab Tahap Pembimbing */}
+      <div className="inline-flex p-1 rounded-2xl bg-white border border-slate-200 shadow-xs gap-1">
         <button
-          onClick={() => {
-            fetchStatusKelayakan();
-            fetchRiwayat();
-          }}
-          disabled={loadingKelayakan || loadingRiwayat}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-white/15 hover:bg-white/25 border border-white/20 text-white rounded-2xl text-xs font-medium transition disabled:opacity-50"
+          type="button"
+          onClick={() => setActiveTab("proposal")}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
+            activeTab === "proposal"
+              ? "bg-[#15803D] text-white shadow-xs"
+              : "text-slate-600 hover:bg-slate-100"
+          }`}
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loadingKelayakan || loadingRiwayat ? "animate-spin" : ""}`} />
-          Perbarui Data
+          Pembimbing Proposal
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("skripsi")}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
+            activeTab === "skripsi"
+              ? "bg-[#15803D] text-white shadow-xs"
+              : "text-slate-600 hover:bg-slate-100"
+          }`}
+        >
+          Pembimbing Skripsi (Pasca-Sempro)
         </button>
       </div>
+
+      {activeTab === "skripsi" ? (
+        <SkDospemSkripsiMahasiswaSection />
+      ) : (
+        <>
 
       {/* Perubahan F-03-A: FEEDBACK SUCCESS BANNER — diletakkan di luar conditional form */}
       {submitSuccess && (
@@ -679,6 +724,8 @@ export default function PengajuanDospemMahasiswaPage() {
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 }
